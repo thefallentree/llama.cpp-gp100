@@ -5053,14 +5053,25 @@ private:
                             {
                                 // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
                                 // (one that belongs to the conversation the slot is leaving goes back to its cache entry: a
-                                // continuation of that conversation restores from it)
+                                // continuation of that conversation restores from it).
+                                // When this request forks off origin (stale tail > cache_fork_tol), server_prompt_cache::save()
+                                // will later detach origin and allocate a new entry instead of returning slot's checkpoints to
+                                // origin: preserve origin's shared prefix checkpoints (<= pos_next) too, and detach origin now so
+                                // it stays whole and reusable for its own conversation and other forks.
+                                auto * origin = slot.prompt_origin;
+                                const bool is_fork = origin != nullptr && (origin->prompt.n_tokens() - n_prefix) > cache_fork_tol();
                                 size_t n_back = 0;
+                                size_t n_kept_copy = 0;
+                                std::unique_lock<std::mutex> cache_lk;
+                                if (origin != nullptr && prompt_cache) {
+                                    cache_lk = std::unique_lock<std::mutex>(prompt_cache->mtx);
+                                }
+                                const bool origin_writable = origin != nullptr && origin->pin_count == 0 && !origin->writing && !origin->broken;
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
-                                        auto * origin = slot.prompt_origin;
-                                        if (origin != nullptr && !cur.empty() && cur.n_tokens <= origin->prompt.n_tokens() &&
+                                        if (origin_writable && !cur.empty() && cur.n_tokens <= origin->prompt.n_tokens() &&
                                                 (origin->prompt.checkpoints.empty() || origin->prompt.checkpoints.back().n_tokens < cur.n_tokens)) {
                                             auto next = std::next(it);
                                             origin->prompt.checkpoints.splice(origin->prompt.checkpoints.end(), slot.prompt.checkpoints, it);
@@ -5070,11 +5081,20 @@ private:
                                             it = ckpt_retire(slot.prompt.checkpoints, it);
                                         }
                                     } else {
+                                        if (is_fork && origin_writable && !cur.empty() && cur.n_tokens <= origin->prompt.n_tokens() &&
+                                                (origin->prompt.checkpoints.empty() || origin->prompt.checkpoints.back().n_tokens < cur.n_tokens)) {
+                                            origin->prompt.checkpoints.push_back(cur);
+                                            n_kept_copy++;
+                                        }
                                         ++it;
                                     }
                                 }
-                                if (n_back > 0) {
-                                    SLT_DBG(slot, "%zu invalidated checkpoints back in the cache entry of their conversation\n", n_back);
+                                if (is_fork) {
+                                    origin->owner = -1;
+                                    slot.prompt_origin = nullptr;
+                                }
+                                if (n_back > 0 || n_kept_copy > 0) {
+                                    SLT_DBG(slot, "%zu invalidated + %zu shared checkpoints back in the cache entry of their conversation\n", n_back, n_kept_copy);
                                 }
                             }
                         }

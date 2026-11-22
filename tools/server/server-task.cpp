@@ -2425,6 +2425,42 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
 
     int lcp = e != nullptr ? e->prompt.tokens.get_common_prefix(prompt.tokens) : 0;
 
+    // Whenever save() detaches an existing origin entry `e` without writing back into it (fork, already-cached,
+    // n_keep == 0, or over-limit skip), copy back any shared checkpoints <= orig_lcp that prompt_load() moved out of
+    // `e` so `e` never remains in `states` missing its prefix checkpoints.
+    auto restore_detached_origin_ckpts = [&](server_prompt_cache_state * orig, int orig_lcp) {
+        if (orig == nullptr || orig->pin_count != 0 || orig->broken) {
+            return;
+        }
+        std::list<common_prompt_checkpoint> prefix_ckpts;
+        for (const auto & cur : prompt.checkpoints) {
+            if (!cur.empty() && cur.n_tokens <= orig_lcp && cur.n_tokens <= orig->prompt.n_tokens()) {
+                bool dup = false;
+                for (const auto & ex : orig->prompt.checkpoints) {
+                    if (ex.n_tokens == cur.n_tokens) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    prefix_ckpts.push_back(cur);
+                }
+            }
+        }
+        if (!prefix_ckpts.empty()) {
+            auto & dst = orig->prompt.checkpoints;
+            for (auto it = prefix_ckpts.begin(); it != prefix_ckpts.end(); ) {
+                auto next = std::next(it);
+                auto pos = dst.begin();
+                while (pos != dst.end() && pos->n_tokens < it->n_tokens) {
+                    ++pos;
+                }
+                dst.splice(pos, prefix_ckpts, it);
+                it = next;
+            }
+        }
+    };
+
     // CL1: the slot's origin entry is the conversation the slot came from; when the slot has since moved on to ANOTHER
     // conversation (prefix reuse without a cache update), the prompt shares only a prefix with the entry and the entry's
     // tail is that other conversation. Saving over it would destroy its cached state (the next request of that
@@ -2434,6 +2470,7 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
     if (e != nullptr && e->prompt.n_tokens() - lcp > fork_tol) {
         SRV_DBG("prompt cache: slot %d holds another conversation than its entry (%d of %d tokens shared): the entry stays, a new one is made\n",
                 id_slot, lcp, e->prompt.n_tokens());
+        restore_detached_origin_ckpts(e, lcp);
         e->owner = -1;
         e = nullptr;
         *origin = nullptr;
@@ -2463,6 +2500,7 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
         if (cur_lcp_len == n) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
             if (e != nullptr) {
+                restore_detached_origin_ckpts(e, lcp);
                 e->owner = -1;
                 *origin = nullptr;
             }
@@ -2508,6 +2546,7 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
         // nothing of the entry survives (the slot kept its cells, the new prompt shares only a short prefix: the
         // other conversation of a --parallel 1 node): the entry stays as it is, this prompt gets one of its own
         if (n_keep == 0) {
+            restore_detached_origin_ckpts(e, lcp);
             e->owner = -1;
             e = nullptr;
             *origin = nullptr;
@@ -2538,6 +2577,7 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
             n_keep--;
         }
         if (n_keep == 0) {
+            restore_detached_origin_ckpts(e, lcp);
             e->owner = -1;
             e = nullptr;
             *origin = nullptr;
@@ -2604,6 +2644,7 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
         if (e != nullptr) {
             std::lock_guard<std::mutex> g(mtx);
             e->writing = false;
+            restore_detached_origin_ckpts(e, lcp);
             e->owner = -1;
             *origin = nullptr;
         }

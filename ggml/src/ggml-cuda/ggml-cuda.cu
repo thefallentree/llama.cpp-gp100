@@ -3228,24 +3228,37 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
 
+    // Flatten broadcast 2D src0 x contiguous 3D/4D src1 into a single 2D GEMM (avoids batched cuBLAS overhead on tiny matrices).
+    static const bool flatten_bcast_env = getenv("GGML_CUDA_CUBLAS_FLATTEN_BCAST") == nullptr ||
+                                          atoi(getenv("GGML_CUDA_CUBLAS_FLATTEN_BCAST")) != 0;
+    const size_t dst_elem_bytes = cu_data_type == CUDA_R_32F ? sizeof(float) : sizeof(cuda_t);
+    const int64_t n_flat = ne11 * ne12 * ne13;
+    const bool flatten_bcast = flatten_bcast_env && ne02 == 1 && ne03 == 1 && (ne12 > 1 || ne13 > 1) &&
+                               n_flat <= INT32_MAX &&
+                               is_src1_cont_2 && s12 == ne11 * s11 && (ne13 == 1 || s13 == ne12 * s12) &&
+                               nbd2 == (size_t) ne1 * ldc * dst_elem_bytes &&
+                               (ne3 == 1 || nbd3 == (size_t) ne2 * nbd2);
+    const bool use_2d = (ne12 == 1 && ne13 == 1) || flatten_bcast;
+    const int64_t n_2d = flatten_bcast ? n_flat : ne11;
+
     // Theoretically cublasGemmStridedBatchedEx would always work, even for a single matrix.
     // However, for some old NVIDIA and AMD GPUs the strided/Ex GEMM is much slower,
     //     probably because the internal kernel selection logic is suboptimal.
-    if (ne12 == 1 && ne13 == 1 && ggml_cuda_lt_enabled() &&
-        ggml_cuda_lt_gemm(ctx, ne01, ne11, ne10, alpha, src0_ptr, cu_data_type_a, s01, src1_ptr, cu_data_type_b, s11,
+    if (use_2d && ggml_cuda_lt_enabled() &&
+        ggml_cuda_lt_gemm(ctx, ne01, n_2d, ne10, alpha, src0_ptr, cu_data_type_a, s01, src1_ptr, cu_data_type_b, s11,
                           beta, dst_ptr, cu_data_type, ldc, cu_compute_type)) {
         // cublasLt without the in-place split-K reduction (no memset node per GEMM)
-    } else if (compute_type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1) {
+    } else if (compute_type == GGML_TYPE_F32 && use_2d) {
         CUBLAS_CHECK(
             cublasSgemm(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    ne01, ne11, ne10,
+                    ne01, n_2d, ne10,
                     (const float *) alpha, (const float *) src0_ptr, s01,
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
-    } else if (ne12 == 1 && ne13 == 1) {
+    } else if (use_2d) {
         CUBLAS_CHECK(
             cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    ne01, ne11, ne10,
+                    ne01, n_2d, ne10,
                     alpha, src0_ptr, cu_data_type_a, s01,
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
@@ -3992,6 +4005,11 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32 && !ctx.mmid_force_fallback) {
+        if (ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst)) {
+            ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ false,
+                    scale_fold ? (const float *) fusion.x_scale->data : nullptr);
+            return scale_fold;
+        }
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
@@ -4020,8 +4038,9 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
         // not for the hot pairs of a hot/cold layer (mmid_skip_from: the ids still name the cold experts, which only the
         // sorted fallback below skips; the sm_60 GEMM would read them beyond src0 - the i-quants reach here that way)
         if (ctx.mmid_skip_from < 0 && ggml_cuda_mmid_f16_sm60_supported(src0, src1, ids, dst)) {
-            ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst);
-            return false;
+            ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ false, /*cold_vram =*/ nullptr,
+                    scale_fold ? (const float *) fusion.x_scale->data : nullptr);
+            return scale_fold;
         }
 
         if (!ctx.mmid_no_mmq && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {

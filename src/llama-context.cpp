@@ -3865,6 +3865,8 @@ uint32_t llama_context::graph_max_nodes() const {
     } else if (model.arch == LLM_ARCH_HRM_TEXT) {
         // the 128-slot looped graph needs roughly one stack per token budget
         res = std::max<uint32_t>(res, n_tokens * 80);
+    } else if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+        res = std::max<uint32_t>(res, std::max<uint32_t>(n_tokens * 80, 96u * model.n_tensors()));
     } else if (model.arch == LLM_ARCH_QWEN3NEXT ||
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_METIS16 ||

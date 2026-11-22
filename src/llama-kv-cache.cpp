@@ -2980,6 +2980,37 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.seq_id[i]   = &dest_seq_id;
         }
 
+        // Range restores append segments in position order; for SWA caches, prior segments' cells
+        // outside the incoming segment's sliding window are never attended and must be freed before
+        // find_slot(), otherwise stale cells are checked against the old seq_pos_max and overflow size_swa.
+        if (g_state_layer_filter.range_active && !sinfo_in && swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && cell_count > 0) {
+            llama_pos pos_max = ubatch.pos[0];
+            for (uint32_t i = 1; i < cell_count; ++i) {
+                pos_max = std::max(pos_max, ubatch.pos[i]);
+            }
+            if (swa_type == LLAMA_SWA_TYPE_STANDARD) {
+                const llama_pos evict_end = pos_max - (llama_pos) n_swa + 1;
+                if (evict_end > 0) {
+                    seq_rm(dest_seq_id, 0, evict_end);
+                }
+            } else if (swa_type == LLAMA_SWA_TYPE_CHUNKED) {
+                const llama_pos evict_end = (pos_max / (llama_pos) n_swa) * (llama_pos) n_swa;
+                if (evict_end > 0) {
+                    seq_rm(dest_seq_id, 0, evict_end);
+                }
+            } else {
+                const llama_pos p_ref = pos_max + 1;
+                for (uint32_t idx = 0; idx < cells.size(); ++idx) {
+                    if (cells.seq_has(idx, dest_seq_id)) {
+                        const llama_pos p0 = cells.pos_get(idx);
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p_ref)) {
+                            seq_rm(dest_seq_id, p0, p0 + 1);
+                        }
+                    }
+                }
+            }
+        }
+
         // the blob's ghost: its cells, still free and still holding its data, take the tokens back without a copy
         int32_t g = ghost_id != 0 ? ghost_find(ghost_id, strm) : -1;
         if (g >= 0) {

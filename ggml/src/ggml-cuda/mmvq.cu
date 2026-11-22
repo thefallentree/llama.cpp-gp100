@@ -1637,8 +1637,10 @@ void ggml_cuda_mul_mat_vec_q(
         ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, dst);
         return;
     }
-    if (!fusion && ids && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst)) {
-        ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst);
+    if (ids && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst) &&
+            (!fusion || (fusion->x_scale != nullptr && !fusion->x_bias && !fusion->gate && !fusion->gate_bias &&
+                         !fusion->gate_scale && !fusion->shared_up))) {
+        ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst, false, fusion ? (const float *) fusion->x_scale->data : nullptr);
         return;
     }
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;

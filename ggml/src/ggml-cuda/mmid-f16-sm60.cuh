@@ -7,8 +7,9 @@ bool ggml_cuda_mmid_f16_sm60_supported(const ggml_tensor * src0, const ggml_tens
 
 // skip_cold: leave the rows of cold experts untouched (the host computes them, see moe-host.cuh)
 // cold_vram: all cold experts already copied to VRAM in the host tensor's layout (the prefetch below)
+// expert_scale: optional per-expert F32 multiplier [n_experts] applied to outputs (NVFP4 only)
 void ggml_cuda_mmid_f16_sm60(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                             bool skip_cold = false, const char * cold_vram = nullptr);
+                             bool skip_cold = false, const char * cold_vram = nullptr, const float * expert_scale = nullptr);
 
 // Prompt batches of a hot/cold MoE read every cold expert, so all of them are copied to VRAM: by DMA on a second
 // stream into a ring of slots (GGML_CUDA_COLD_PREFETCH_SLOTS, default 3) that runs on across the graphs of a ubatch:
@@ -46,8 +47,9 @@ bool ggml_cuda_mmid_iq_prompt(const ggml_tensor * node);
 bool ggml_cuda_mmid_vec_f16_sm60_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst);
 
 // skip_cold: leave the rows of cold experts untouched (the host computes them, see moe-host.cuh)
+// expert_scale: optional per-expert F32 multiplier [n_experts] applied to outputs (NVFP4 only)
 void ggml_cuda_mmid_vec_f16_sm60(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                                 bool skip_cold = false);
+                                 bool skip_cold = false, const float * expert_scale = nullptr);
 
 // A MUL_MAT_ID whose experts [src0->ne[2], src0->ne[2] + n_cold) live in pinned host memory (read over PCIe via UVA).
 // llama sets op_params[12..15] = { magic, n_cold, data pointer } and src[3] = the cold tensor; only the kernels above

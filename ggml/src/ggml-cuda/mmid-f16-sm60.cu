@@ -1010,6 +1010,210 @@ mmid16_q4_0_gemm_p(
 #endif // FP16_AVAILABLE
 }
 
+// Decode one NVFP4 byte (lo nibble -> low half, hi nibble -> high half) into kvalues_fp4 half2 using PRMT.
+// Bits 8..31 of b are ignored by the masks so shifted words can be passed directly.
+static __device__ __forceinline__ half2 mmid16_decode_nvfp4_byte(const uint32_t b) {
+    const uint32_t sel = ((b << 4) & 0x0070u) | ((b << 8) & 0x7000u);
+    const uint32_t mag = __byte_perm(0x42403C00u, 0x4A484644u, sel);
+    const uint32_t sgn = ((b << 12) & 0x00008000u) | ((b << 24) & 0x80000000u);
+    return mmid16_h2(mag | sgn);
+}
+
+// Match ggml_cuda_ue4m3_to_fp32 on sm_60 (exponent bias 7 + 0.5x kvalues factor) without ldexpf.
+static __device__ __forceinline__ float mmid16_ue4m3_to_fp32(const uint32_t x) {
+    if (x == 0u || (x & 0x7Fu) == 0x7Fu) {
+        return 0.0f;
+    }
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    if (exp == 0u) {
+        return (float) man * (1.0f / 1024.0f);
+    }
+    return __uint_as_float(((exp + 119u) << 23) | (man << 20));
+}
+
+// Exact UE4M3 scale / 16.0f as FP16 (max product with kvalues_fp4=12 is 84.0; 64-elem sum <= 5376 << 65504,
+// min non-zero product is 2^-14 = smallest normal FP16 -> zero overflow, zero subnormal underflow).
+static __device__ __forceinline__ half mmid16_ue4m3_to_half_div16(const uint32_t x) {
+    if (x == 0u || (x & 0x7Fu) == 0x7Fu) {
+        return __ushort_as_half(0);
+    }
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    if (exp == 0u) {
+        return __float2half((float) man * (1.0f / 16384.0f));
+    }
+    return __ushort_as_half((uint16_t) (((exp + 3u) << 10) | (man << 7)));
+}
+
+// NVFP4 (64-element blocks of 36 B: 4 UE4M3 sub-block scales + 32 nibble bytes) on the pipelined HFMA2 tile.
+// Sub-block scales (/16) are baked into the FP16 weights in shared memory and restored as 16.0f * xsc in epilogue.
+template <int NT, int RPT, int NJ, int MINB = mmid16_tile_cfg<NT, RPT, NJ>::MINB>
+static __global__ void __launch_bounds__(NT, MINB)
+mmid16_nvfp4_gemm_p(
+        const char * __restrict__ w, const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+        const int32_t * __restrict__ tile_expert, const int32_t * __restrict__ tile_col0,
+        float * __restrict__ dst, const int nkb, const int64_t nb01, const int64_t nb02, const int64_t stride_dst,
+        const int e_lo, const int e_hi, const float * __restrict__ expert_scale) {
+#if defined(FP16_AVAILABLE)
+    using C = mmid16_tile_cfg<NT, RPT, NJ>;
+    constexpr int TM = C::TM, RG = C::RG, TX = C::TX, TN = C::TN, WI = C::WI, XI = C::XI;
+
+    const int e = tile_expert[blockIdx.y];
+    if (e < 0 || e < e_lo || e >= e_hi) {
+        return;
+    }
+    const int c0   = tile_col0[blockIdx.y];
+    const int cend = expert_bounds[e + 1];
+    const int row0 = blockIdx.x*TM;
+
+    __shared__ __align__(16) uint32_t ws [TM][MMID16_LDS];
+    __shared__ __align__(16) uint32_t xsm[TN][MMID16_LDS];
+    __shared__ float xsc[TN];
+
+    const int tid = threadIdx.x;
+    const int tx  = tid % TX;
+    const int ty  = tid / TX;
+    const char * wexp = w + (int64_t) e*nb02;
+
+    float acc[RPT][NJ];
+#pragma unroll
+    for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+    uint32_t rq0[WI];
+    uint32_t rq1[WI];
+    uint32_t rd [WI];
+    uint4    rx [XI];
+    float    rxs = 0.0f;
+
+    const uint32_t * wq[WI];
+    const uint4 *    xp[XI];
+    bool             xok[XI];
+#pragma unroll
+    for (int i = 0; i < WI; ++i) {
+        const int lr = (i*NT + tid) / 4;
+        wq[i] = (const uint32_t *) (wexp + (int64_t) (row0 + lr)*nb01);
+    }
+#pragma unroll
+    for (int i = 0; i < XI; ++i) {
+        const int idx = i*NT + tid; const int col = idx / 8; const int part = idx % 8; const int c = c0 + col;
+        xok[i] = idx < TN*8 && c < cend;
+        xp[i]  = (const uint4 *) (xh + (int64_t) (xok[i] ? c : c0)*nkb*32) + part;
+    }
+    const bool    xsok = tid < TN && c0 + tid < cend;
+    const float * xsp  = xs + (int64_t) (xsok ? c0 + tid : c0)*nkb;
+
+#define MMID16_NVFP4_LOAD() do { \
+        _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+            const int lq = (i*NT + tid) & 3; \
+            const uint32_t dw = wq[i][0]; \
+            rd[i]  = (dw >> (8*lq)) & 0xFFu; \
+            rq0[i] = wq[i][1 + 2*lq]; \
+            rq1[i] = wq[i][2 + 2*lq]; \
+            wq[i] += 9; \
+        } \
+        _Pragma("unroll") for (int i = 0; i < XI; ++i) { \
+            rx[i] = xok[i] ? *xp[i] : make_uint4(0, 0, 0, 0); \
+            xp[i] += 8; \
+        } \
+        rxs = xsok ? *xsp : 0.0f; xsp++; \
+    } while (0)
+#define MMID16_NVFP4_STORE() do { \
+        _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+            const int lr = (i*NT + tid) / 4; const int lq = (i*NT + tid) & 3; \
+            const half2 ds = __half2half2(mmid16_ue4m3_to_half_div16(rd[i])); \
+            const half2 h0 = __hmul2(mmid16_decode_nvfp4_byte(rq0[i]),       ds); \
+            const half2 h1 = __hmul2(mmid16_decode_nvfp4_byte(rq0[i] >> 8),  ds); \
+            const half2 h2 = __hmul2(mmid16_decode_nvfp4_byte(rq0[i] >> 16), ds); \
+            const half2 h3 = __hmul2(mmid16_decode_nvfp4_byte(rq0[i] >> 24), ds); \
+            const half2 h4 = __hmul2(mmid16_decode_nvfp4_byte(rq1[i]),       ds); \
+            const half2 h5 = __hmul2(mmid16_decode_nvfp4_byte(rq1[i] >> 8),  ds); \
+            const half2 h6 = __hmul2(mmid16_decode_nvfp4_byte(rq1[i] >> 16), ds); \
+            const half2 h7 = __hmul2(mmid16_decode_nvfp4_byte(rq1[i] >> 24), ds); \
+            uint4 * wsp = (uint4 *) &ws[lr][8*lq]; \
+            wsp[0] = make_uint4(mmid16_u32(h0), mmid16_u32(h1), mmid16_u32(h2), mmid16_u32(h3)); \
+            wsp[1] = make_uint4(mmid16_u32(h4), mmid16_u32(h5), mmid16_u32(h6), mmid16_u32(h7)); \
+        } \
+        _Pragma("unroll") for (int i = 0; i < XI; ++i) { \
+            const int idx = i*NT + tid; const int col = idx / 8; const int part = idx % 8; \
+            if (idx < TN*8) { *((uint4 *) &xsm[col][4*part]) = rx[i]; } \
+        } \
+        if (tid < TN) { xsc[tid] = rxs; } \
+    } while (0)
+
+    MMID16_NVFP4_LOAD();
+    for (int kb = 0; kb < nkb; ++kb) {
+        MMID16_NVFP4_STORE();
+        __syncthreads();
+        if (kb + 1 < nkb) {
+            MMID16_NVFP4_LOAD();
+        }
+        half2 hacc[RPT][NJ];
+#pragma unroll
+        for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                hacc[i][j] = make_half2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int p4 = 0; p4 < 8; ++p4) {
+            uint4 wv[RPT]; uint4 xv[NJ];
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) { wv[i] = *((const uint4 *) &ws[ty + RG*i][4*p4]); }
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) { xv[j] = *((const uint4 *) &xsm[tx + TX*j][4*p4]); }
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].x), mmid16_h2(xv[j].x), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].y), mmid16_h2(xv[j].y), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].z), mmid16_h2(xv[j].z), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].w), mmid16_h2(xv[j].w), hacc[i][j]);
+                }
+            }
+        }
+        float xsc_j[NJ];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            xsc_j[j] = 16.0f * xsc[tx + TX*j];
+        }
+#pragma unroll
+        for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                acc[i][j] += xsc_j[j]*__half2float(__hadd(__low2half(hacc[i][j]), __high2half(hacc[i][j])));
+            }
+        }
+        __syncthreads();
+    }
+#undef MMID16_NVFP4_LOAD
+#undef MMID16_NVFP4_STORE
+
+    const float es = expert_scale != nullptr ? expert_scale[e] : 1.0f;
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const int c = c0 + tx + TX*j;
+        if (c < cend) {
+            float * d = dst + (int64_t) ids_dst[c]*stride_dst + row0;
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) {
+                d[ty + RG*i] = es * acc[i][j];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids_dst, expert_bounds, tile_expert, tile_col0, dst, nkb, nb01, nb02, stride_dst, e_lo, e_hi, expert_scale);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
 // Mat-vec for up to MMVQ_MAX_BATCH_SIZE tokens: one token slot per blockIdx.y, MMID16V_RW rows per warp.
 // A lane owns one 16-weight word of a block at a time for all rows of its warp, so the activation load is
 // shared by the rows and every row adds independent loads in flight (the kernel is latency bound otherwise).
@@ -1092,6 +1296,80 @@ mmid16_q2_0_vec(
 #endif // FP16_AVAILABLE
 }
 
+// NVFP4 mat-vec for up to MMVQ_MAX_BATCH_SIZE tokens: one token slot per blockIdx.y, MMID16V_RW rows per warp.
+static __global__ void __launch_bounds__(128, 4)
+mmid16_nvfp4_vec(
+        const char * __restrict__ w, const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int nkb, const int64_t nb01, const int64_t nb02,
+        const int ne11, const int n_used, const int si1, const int64_t stride_dst,
+        const float * __restrict__ expert_scale) {
+#if defined(FP16_AVAILABLE)
+    const int c = blockIdx.y;
+    const int t = c / n_used;
+    const int s = c % n_used;
+    const int e = ids[t*si1 + s];
+    const int r = t*ne11 + s % ne11;
+
+    const half2 * xr   = xh + (int64_t) r*nkb*32;
+    const float * xsr  = xs + (int64_t) r*nkb;
+    const int     lane = threadIdx.x;
+    const int     row0 = blockIdx.x*MMID16V_ROWS + threadIdx.y*MMID16V_RW;
+    const char *  wr   = w + (int64_t) e*nb02 + (int64_t) row0*nb01;
+
+    float acc[MMID16V_RW];
+#pragma unroll
+    for (int i = 0; i < MMID16V_RW; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    for (int it = lane; it < 4*nkb; it += WARP_SIZE) {
+        const int kb = it >> 2;
+        const int q  = it &  3;
+
+        const uint4 * xp  = (const uint4 *) (xr + kb*32 + 8*q);
+        const uint4   a0  = xp[0];
+        const uint4   a1  = xp[1];
+        const float   xsk = xsr[kb];
+
+        uint32_t q0[MMID16V_RW];
+        uint32_t q1[MMID16V_RW];
+        float    dd[MMID16V_RW];
+#pragma unroll
+        for (int i = 0; i < MMID16V_RW; ++i) {
+            const uint32_t * blk = (const uint32_t *) (wr + (int64_t) i*nb01 + (int64_t) kb*36);
+            dd[i] = mmid16_ue4m3_to_fp32((blk[0] >> (8*q)) & 0xFFu);
+            q0[i] = blk[1 + 2*q];
+            q1[i] = blk[2 + 2*q];
+        }
+#pragma unroll
+        for (int i = 0; i < MMID16V_RW; ++i) {
+            half2 sacc = make_half2(0.0f, 0.0f);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q0[i]),       mmid16_h2(a0.x), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q0[i] >> 8),  mmid16_h2(a0.y), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q0[i] >> 16), mmid16_h2(a0.z), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q0[i] >> 24), mmid16_h2(a0.w), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q1[i]),       mmid16_h2(a1.x), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q1[i] >> 8),  mmid16_h2(a1.y), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q1[i] >> 16), mmid16_h2(a1.z), sacc);
+            sacc = __hfma2(mmid16_decode_nvfp4_byte(q1[i] >> 24), mmid16_h2(a1.w), sacc);
+            acc[i] += dd[i]*xsk*__half2float(__hadd(__low2half(sacc), __high2half(sacc)));
+        }
+    }
+
+    const float es = expert_scale != nullptr ? expert_scale[e] : 1.0f;
+#pragma unroll
+    for (int i = 0; i < MMID16V_RW; ++i) {
+        const float v = warp_reduce_sum(acc[i]);
+        if (lane == i) {
+            dst[(int64_t) c*stride_dst + row0 + i] = es * v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids, dst, nkb, nb01, nb02, ne11, n_used, si1, stride_dst, expert_scale);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
 // Cold experts live in pinned host memory. Reading them in place from the mat-vec/GEMM kernels uses 2-byte loads
 // spread over 18-byte blocks, which wastes most of each PCIe transaction (~2-3 GB/s measured), so the experts an op
 // needs are first copied to VRAM with 16-byte loads. Per token slot for the mat-vec, per used cold expert for the GEMM.
@@ -1150,10 +1428,13 @@ bool ggml_cuda_mmid_f16_sm60_supported(
     }
     // GGML_CUDA_SM60_MMID_Q4=0: the Q4_0 experts (the MTP layer's, all resident) stay on MMQ
     static const bool q4 = getenv("GGML_CUDA_SM60_MMID_Q4") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_Q4")) != 0;
+    // GGML_CUDA_SM60_MMID_NVFP4=0: the NVFP4 experts stay on generic MMVQ / MMQ
+    static const bool nvfp4 = getenv("GGML_CUDA_SM60_MMID_NVFP4") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_NVFP4")) != 0;
     // GGML_CUDA_SM60_MMID_IQ=0: the IQ2_XXS / IQ2_XS / IQ1_M experts stay on the generic path (dequantize + cuBLAS per expert)
     static const bool iq = getenv("GGML_CUDA_SM60_MMID_IQ") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_IQ")) != 0;
     const bool is_iq = iq && ggml_cuda_mmid_iq_type(src0->type);
-    if ((src0->type != GGML_TYPE_Q2_0 && !(q4 && src0->type == GGML_TYPE_Q4_0) && !is_iq) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    if ((src0->type != GGML_TYPE_Q2_0 && !(q4 && src0->type == GGML_TYPE_Q4_0) && !(nvfp4 && src0->type == GGML_TYPE_NVFP4) && !is_iq) ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
     if (is_iq && src0->ne[0] % QK_K != 0) {
@@ -1165,8 +1446,11 @@ bool ggml_cuda_mmid_f16_sm60_supported(
     }
     int n_cold = 0;
     ggml_cuda_mmid_cold(dst, nullptr, &n_cold);
-    if (src0->type == GGML_TYPE_Q4_0 && n_cold > 0) {
-        return false; // the cold staging and the mat-vec are Q2_0 only
+    if ((src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_NVFP4) && n_cold > 0) {
+        return false; // the cold staging and the cold mat-vec are Q2_0 only
+    }
+    if (src0->type == GGML_TYPE_NVFP4 && (src0->nb[1] % 4 != 0 || src0->nb[2] % 4 != 0 || ((uintptr_t) src0->data & 3) != 0)) {
+        return false;
     }
     if (src0->ne[0] % 64 != 0 || src0->ne[1] % MMID16_TM != 0 || src0->ne[2] + n_cold > 1024 || src0->ne[3] != 1) {
         return false;
@@ -1206,6 +1490,9 @@ struct mmid16_gemm_plan {
     ggml_type iq   = GGML_TYPE_COUNT; // the i-quant experts (mmid16_iq_gemm_p), else GGML_TYPE_COUNT
     int     iq_tile = 129;  // i-quant tile mode (GGML_CUDA_MMID16_IQ_TILE): 16 = <64,4,4> 16-slot tiles, 32 = <64,4,8> 32-slot,
                             // 128 = <128,4,4> 32-slot, 33 / 129 = mixed: <64,4,8> / <128,4,4> on the full 32-slot groups + <64,4,4> on the remainders
+    bool    nvfp4      = false;
+    int     nvfp4_tile = 129;
+    const float * expert_scale = nullptr;
     const half2 * xh_ptr = nullptr; // the converted activations: the pool allocation above or the context's cache
     const float * xs_ptr = nullptr;
     dim3    grid;
@@ -1219,7 +1506,8 @@ struct mmid16_gemm_plan {
 
 static void mmid16_gemm_setup(
         ggml_backend_cuda_context & ctx, mmid16_gemm_plan & p, const ggml_tensor * src0, const ggml_tensor * src1,
-        const ggml_tensor * ids, ggml_tensor * dst, const bool skip_cold, const char * cold_vram) {
+        const ggml_tensor * ids, ggml_tensor * dst, const bool skip_cold, const char * cold_vram,
+        const float * expert_scale = nullptr) {
     cudaStream_t stream = ctx.stream();
 
     const int64_t ne00     = src0->ne[0];
@@ -1241,7 +1529,11 @@ static void mmid16_gemm_setup(
     static const int q4tile = getenv("GGML_CUDA_MMID16_Q4TILE") != nullptr ? atoi(getenv("GGML_CUDA_MMID16_Q4TILE")) : 0;
     p.q4 = src0->type == GGML_TYPE_Q4_0 ? 1 + q4tile : 0;
     p.iq = ggml_cuda_mmid_iq_type(src0->type) ? src0->type : GGML_TYPE_COUNT;
+    p.nvfp4 = src0->type == GGML_TYPE_NVFP4;
+    p.expert_scale = expert_scale;
     GGML_ASSERT(p.q4 == 0 || n_cold == 0);
+    GGML_ASSERT(!p.nvfp4 || n_cold == 0);
+    GGML_ASSERT(expert_scale == nullptr || p.nvfp4);
 
     p.ids_src1.alloc(n_assign);
     p.ids_dst.alloc(n_assign);
@@ -1340,8 +1632,18 @@ static void mmid16_gemm_setup(
             p.tile16 = false; p.narrow = true;
         }
     }
-    const bool    iq_mixed = p.iq != GGML_TYPE_COUNT && (p.iq_tile == 33 || p.iq_tile == 129);
-    const int     tn     = iq_mixed ? 32 : p.tile16 ? 16 : p.narrow ? 32 : 64;
+    static const int nvfp4_tile_env = getenv("GGML_CUDA_MMID16_NVFP4_TILE") != nullptr ? atoi(getenv("GGML_CUDA_MMID16_NVFP4_TILE")) : 129;
+    if (p.nvfp4) {
+        p.mixed = false; p.narrow = false; p.tile16 = true; p.narrow128 = false;
+        p.nvfp4_tile = nvfp4_tile_env;
+        if (p.nvfp4_tile == 128) {
+            p.tile16 = false; p.narrow = true;
+        }
+    }
+    const bool    iq_mixed    = p.iq != GGML_TYPE_COUNT && (p.iq_tile == 33 || p.iq_tile == 129);
+    const bool    nvfp4_mixed = p.nvfp4 && p.nvfp4_tile == 129;
+    const bool    mixed32     = iq_mixed || nvfp4_mixed;
+    const int     tn     = mixed32 ? 32 : p.tile16 ? 16 : p.narrow ? 32 : 64;
     const int64_t t_max  = (n_assign + tn - 1)/tn + ne02;
     GGML_ASSERT(t_max <= 65535);
 
@@ -1355,7 +1657,7 @@ static void mmid16_gemm_setup(
     }
     p.grid = dim3(ne01/MMID16_TM, t_max, 1);
     const int ph = ctx.mmid_part_h, pk = ctx.mmid_part_k;
-    if (iq_mixed) {
+    if (mixed32) {
         // 32-slot tiles on the full groups of 32 slots of every expert, 16-slot tiles on the remainders (at most 2 per expert)
         const int64_t t_max2 = 2*ne02;
         p.tile_expert2.alloc(t_max2);
@@ -1439,6 +1741,23 @@ static void mmid16_gemm_launch(
                 break;
         }
         GGML_UNUSED(w_cold); GGML_UNUSED(cold_base);
+    } else if (p.nvfp4) {
+#define MMID16_NVFP4_ARGS(TE, TC) (const char *) src0->data, p.xh_ptr, p.xs_ptr, p.ids_dst.get(), p.bounds.get(), TE, TC, \
+            (float *) dst->data, p.nkb, src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), e_lo, e_hi, p.expert_scale
+        switch (p.nvfp4_tile) {
+            case 128:
+                mmid16_nvfp4_gemm_p<128, 4, 4><<<p.grid, 128, 0, stream>>>(MMID16_NVFP4_ARGS(p.tile_expert.get(), p.tile_col0.get()));
+                break;
+            case 129:
+                mmid16_nvfp4_gemm_p<128, 4, 4><<<p.grid, 128, 0, stream>>>(MMID16_NVFP4_ARGS(p.tile_expert.get(), p.tile_col0.get()));
+                mmid16_nvfp4_gemm_p<64, 4, 4><<<p.grid2, 64, 0, stream>>>(MMID16_NVFP4_ARGS(p.tile_expert2.get(), p.tile_col02.get()));
+                break;
+            default:
+                mmid16_nvfp4_gemm_p<64, 4, 4><<<p.grid, 64, 0, stream>>>(MMID16_NVFP4_ARGS(p.tile_expert.get(), p.tile_col0.get()));
+                break;
+        }
+#undef MMID16_NVFP4_ARGS
+        GGML_UNUSED(w_cold); GGML_UNUSED(cold_base);
     } else if (p.mixed) {
         mmid16_q2_0_gemm<4><<<p.grid, MMID16_THREADS, 0, stream>>>(
             (const char *) src0->data, p.xh_ptr, p.xs_ptr, p.ids_dst.get(), p.bounds.get(), p.tile_expert.get(), p.tile_col0.get(),
@@ -1474,16 +1793,16 @@ static void mmid16_gemm_launch(
 
 void ggml_cuda_mmid_f16_sm60(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst, const bool skip_cold, const char * cold_vram) {
+        ggml_tensor * dst, const bool skip_cold, const char * cold_vram, const float * expert_scale) {
     mmid16_gemm_plan p(ctx);
-    mmid16_gemm_setup(ctx, p, src0, src1, ids, dst, skip_cold, cold_vram);
+    mmid16_gemm_setup(ctx, p, src0, src1, ids, dst, skip_cold, cold_vram, expert_scale);
     mmid16_gemm_launch(ctx, p, 0, (int) p.ne02, p.w_cold, p.n_hot);
 }
 
 bool ggml_cuda_mmid_vec_f16_sm60_supported(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     static const bool enabled = getenv("GGML_CUDA_SM60_MMID_VEC_F16") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_VEC_F16")) != 0;
-    if (!enabled || src0->type != GGML_TYPE_Q2_0 || !ggml_cuda_mmid_f16_sm60_supported(src0, src1, ids, dst)) {
+    if (!enabled || (src0->type != GGML_TYPE_Q2_0 && src0->type != GGML_TYPE_NVFP4) || !ggml_cuda_mmid_f16_sm60_supported(src0, src1, ids, dst)) {
         return false;
     }
     return src0->ne[1] % MMID16V_ROWS == 0 && src1->nb[2] % 16 == 0;
@@ -1491,8 +1810,9 @@ bool ggml_cuda_mmid_vec_f16_sm60_supported(
 
 void ggml_cuda_mmid_vec_f16_sm60(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst, const bool skip_cold) {
+        ggml_tensor * dst, const bool skip_cold, const float * expert_scale) {
     cudaStream_t stream = ctx.stream();
+    GGML_ASSERT(expert_scale == nullptr || src0->type == GGML_TYPE_NVFP4);
 
     const int64_t ne00   = src0->ne[0];
     const int64_t ne01   = src0->ne[1];
@@ -1527,8 +1847,10 @@ void ggml_cuda_mmid_vec_f16_sm60(
             ctx.retire_mem(ctx.mmid16_cache_mem, ctx.mmid16_cache_cap);
             ctx.mmid16_cache_clear();
             ggml_cuda_set_device(ctx.device);
-            CUDA_CHECK(cudaMalloc((void **) &ctx.mmid16_cache_mem, total));
-            ctx.mmid16_cache_cap = total;
+            // Floor initial alloc at 1 MiB so b=1 warmup covers b=2..8 inside captured CUDA graph windows.
+            const size_t alloc_size = std::max(total, (size_t) (1024 * 1024));
+            CUDA_CHECK(cudaMalloc((void **) &ctx.mmid16_cache_mem, alloc_size));
+            ctx.mmid16_cache_cap = alloc_size;
         }
         mmid16_convert_rows<<<nrows1, nkb <= 32 ? 32 : 64, 0, stream>>>(
             (const float *) src1->data, (half2 *) ctx.mmid16_cache_mem, (float *) (ctx.mmid16_cache_mem + xh_size),
@@ -1541,9 +1863,15 @@ void ggml_cuda_mmid_vec_f16_sm60(
     const float * xs = (const float *) (ctx.mmid16_cache_mem + xh_size);
 
     const dim3 grid(ne01/MMID16V_ROWS, ne12*n_used, 1);
-    mmid16_q2_0_vec<<<grid, dim3(WARP_SIZE, 4, 1), 0, stream>>>(
-        (const char *) src0->data, xh, xs, (const int32_t *) ids->data, (float *) dst->data, nkb,
-        src0->nb[1], src0->nb[2], ne11, n_used, si1, sd, w_cold, (int) src0->ne[2], (int) skip_cold);
+    if (src0->type == GGML_TYPE_NVFP4) {
+        mmid16_nvfp4_vec<<<grid, dim3(WARP_SIZE, 4, 1), 0, stream>>>(
+            (const char *) src0->data, xh, xs, (const int32_t *) ids->data, (float *) dst->data, nkb,
+            src0->nb[1], src0->nb[2], ne11, n_used, si1, sd, expert_scale);
+    } else {
+        mmid16_q2_0_vec<<<grid, dim3(WARP_SIZE, 4, 1), 0, stream>>>(
+            (const char *) src0->data, xh, xs, (const int32_t *) ids->data, (float *) dst->data, nkb,
+            src0->nb[1], src0->nb[2], ne11, n_used, si1, sd, w_cold, (int) src0->ne[2], (int) skip_cold);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -27,6 +27,16 @@ mmid_iq_vec(
         const int32_t * __restrict__ ids, float * __restrict__ dst, const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
         const int ne11, const int n_used, const int si1, const int n_hot, const int64_t dst_nb1, const int64_t dst_nb2) {
 #if defined(FP16_AVAILABLE)
+    const int c = blockIdx.y;
+    const int t = c / n_used;
+    const int s = c % n_used;
+    if (ids[t*si1 + s] < 0) {
+        const int row0 = blockIdx.x*KQ_ROWS + threadIdx.y*8 + (threadIdx.x >> 2);
+        if ((threadIdx.x & 3) == 0 && row0 < ne01) {
+            *((float *) ((char *) dst + (int64_t) t*dst_nb2 + (int64_t) s*dst_nb1) + row0) = 0.0f;
+        }
+        return;
+    }
     // the half2 sign masks by sign byte (IQ2_S, IQ3_S) or by the 7-bit sign index (IQ3_XXS, IQ2_XXS, IQ2_XS); IQ1_S and IQ1_M have no signs
     constexpr bool sgn7 = IQ_T == 1 || IQ_T == 3 || IQ_T == 4;
     constexpr int  n_sgn = IQ_T >= 5 ? 0 : sgn7 ? 128 : 256;
@@ -42,10 +52,13 @@ mmid_iq_vec(
                         IQ_T == 2 ? (const void *) iq3s_grid   : IQ_T == 3 ? (const void *) iq2xxs_grid :
                         IQ_T == 4 ? (const void *) iq2xs_grid  :             (const void *) iq1s_grid_gpu;   // IQ1_S, IQ1_M
     float sum;
-    int t, s, row0;
-    if (!iq_vec_lane<IQ_T>(w, x, ids, blockIdx.x, blockIdx.y, threadIdx.y, threadIdx.x, nsb, ne01, nb01, nb02,
-            ne11, n_used, si1, n_hot, sgn, grid, sum, t, s, row0)) {
-        return;
+    int row0;
+    {
+        int t_out, s_out;
+        if (!iq_vec_lane<IQ_T>(w, x, ids, blockIdx.x, c, threadIdx.y, threadIdx.x, nsb, ne01, nb01, nb02,
+                ne11, n_used, si1, n_hot, sgn, grid, sum, t_out, s_out, row0)) {
+            return;
+        }
     }
     sum += __shfl_xor_sync(0xffffffff, sum, 1);
     sum += __shfl_xor_sync(0xffffffff, sum, 2);

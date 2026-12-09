@@ -44,9 +44,12 @@ static __device__ __forceinline__ void mmid16_convert_block(const float * __rest
 // one compact (expert-sorted) slot per block, one 64-value block per thread (GGML_CUDA_MMID16_CONV=1: strided
 // 256-byte reads and 128-byte writes per thread, ~95 GB/s)
 static __global__ void mmid16_convert_act_v1(
-        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, half2 * __restrict__ xh,
-        float * __restrict__ xs, const int64_t stride_row, const int nkb) {
-    const int     c = blockIdx.x;
+        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ bounds_end,
+        half2 * __restrict__ xh, float * __restrict__ xs, const int64_t stride_row, const int nkb) {
+    const int c = blockIdx.x;
+    if (c >= *bounds_end) {
+        return;
+    }
     const float * x = src1 + (int64_t) ids_src1[c]*stride_row;
     for (int kb = threadIdx.x; kb < nkb; kb += blockDim.x) {
         mmid16_convert_block(x + kb*64, xh + ((int64_t) c*nkb + kb)*32, xs + (int64_t) c*nkb + kb);
@@ -62,9 +65,12 @@ static __device__ __forceinline__ uint32_t mmid16_u32(const half2 v) {
 // halves, lane l+4's as the high halves: pair 8g + j = elements (16g + j, 16g + j + 8)), 128 B coalesced. 4.9x the
 // bandwidth of v1 (0.59 vs 2.9 ms for 15360 slots x 2560), bit-identical output.
 static __global__ void mmid16_convert_act(
-        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, half2 * __restrict__ xh,
-        float * __restrict__ xs, const int64_t stride_row, const int nkb) {
-    const int     c    = blockIdx.x;
+        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ bounds_end,
+        half2 * __restrict__ xh, float * __restrict__ xs, const int64_t stride_row, const int nkb) {
+    const int c = blockIdx.x;
+    if (c >= *bounds_end) {
+        return;
+    }
     const float * x    = src1 + (int64_t) ids_src1[c]*stride_row;
     const int     lane = threadIdx.x % WARP_SIZE;
     const int     wid  = threadIdx.x / WARP_SIZE;
@@ -168,9 +174,12 @@ static __device__ __forceinline__ void mmid16_decode_q4_0(const uint32_t q, half
 // one compact slot per block, one 64-value k-block per warp; even lane l pairs with lane l+1: A = (2l, 2l+2) and
 // B = (2l+1, 2l+3); with 2l = 32b + 16h + 4m: A is pair t = h of word 4b + m, B is pair t = 2 + h
 static __global__ void mmid16_convert_act_q4(
-        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, half2 * __restrict__ xh,
-        float * __restrict__ xs, const int64_t stride_row, const int nkb) {
-    const int     c    = blockIdx.x;
+        const float * __restrict__ src1, const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ bounds_end,
+        half2 * __restrict__ xh, float * __restrict__ xs, const int64_t stride_row, const int nkb) {
+    const int c = blockIdx.x;
+    if (c >= *bounds_end) {
+        return;
+    }
     const float * x    = src1 + (int64_t) ids_src1[c]*stride_row;
     const int     lane = threadIdx.x % 32;
     const int     wid  = threadIdx.x / 32;
@@ -1230,6 +1239,13 @@ mmid16_q2_0_vec(
     const int t = c / n_used;
     const int s = c % n_used;
     const int e = ids[t*si1 + s];
+    if (e < 0) {
+        const int row0 = blockIdx.x*MMID16V_ROWS + threadIdx.y*MMID16V_RW;
+        if (threadIdx.x < MMID16V_RW) {
+            dst[(int64_t) c*stride_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
     const int r = t*ne11 + s % ne11;
     if (skip_cold && e >= n_hot) {
         return;
@@ -1308,6 +1324,13 @@ mmid16_nvfp4_vec(
     const int t = c / n_used;
     const int s = c % n_used;
     const int e = ids[t*si1 + s];
+    if (e < 0) {
+        const int row0 = blockIdx.x*MMID16V_ROWS + threadIdx.y*MMID16V_RW;
+        if (threadIdx.x < MMID16V_RW) {
+            dst[(int64_t) c*stride_dst + row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
     const int r = t*ne11 + s % ne11;
 
     const half2 * xr   = xh + (int64_t) r*nkb*32;
@@ -1542,7 +1565,8 @@ static void mmid16_gemm_setup(
     const int si1  = ids->nb[1]/sizeof(int32_t);
     const int sis1 = src1->nb[2]/src1->nb[1];
     ggml_cuda_launch_mm_ids_bounds_helper((const int32_t *) ids->data, p.ids_src1.get(), p.ids_dst.get(), p.bounds.get(),
-        ne02, ne12, n_used, ne11, si1, sis1, /*write_inverse =*/ false, stream);
+        ne02, ne12, n_used, ne11, si1, sis1, /*write_inverse =*/ false,
+        (float *) dst->data, (int) ne01, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), stream);
 
     if (n_cold > 0 && skip_cold) {
         w_cold = nullptr; // the GEMM skips the cold experts' tiles
@@ -1566,15 +1590,16 @@ static void mmid16_gemm_setup(
     static const bool share    = getenv("GGML_CUDA_MMID16_SHARE") != nullptr && atoi(getenv("GGML_CUDA_MMID16_SHARE")) != 0;
     static const int  conv_env = getenv("GGML_CUDA_MMID16_CONV") != nullptr ? atoi(getenv("GGML_CUDA_MMID16_CONV")) : 2;
     const auto convert = [&](half2 * xh, float * xs) {
+        const int32_t * bounds_end = p.bounds.get() + ne02;
         if (p.q4) {
             mmid16_convert_act_q4<<<n_assign, 128, 0, stream>>>(
-                (const float *) src1->data, p.ids_src1.get(), xh, xs, src1->nb[1]/sizeof(float), nkb);
+                (const float *) src1->data, p.ids_src1.get(), bounds_end, xh, xs, src1->nb[1]/sizeof(float), nkb);
         } else if (conv_env == 1) {
             mmid16_convert_act_v1<<<n_assign, nkb <= 32 ? 32 : 64, 0, stream>>>(
-                (const float *) src1->data, p.ids_src1.get(), xh, xs, src1->nb[1]/sizeof(float), nkb);
+                (const float *) src1->data, p.ids_src1.get(), bounds_end, xh, xs, src1->nb[1]/sizeof(float), nkb);
         } else {
             mmid16_convert_act<<<n_assign, 128, 0, stream>>>(
-                (const float *) src1->data, p.ids_src1.get(), xh, xs, src1->nb[1]/sizeof(float), nkb);
+                (const float *) src1->data, p.ids_src1.get(), bounds_end, xh, xs, src1->nb[1]/sizeof(float), nkb);
         }
     };
     if (share) {

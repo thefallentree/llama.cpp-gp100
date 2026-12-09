@@ -68,11 +68,24 @@ mmid_kq_vec(
         const int32_t * __restrict__ ids, float * __restrict__ dst, const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
         const int ne11, const int n_used, const int si1, const int n_hot, const int64_t dst_nb1, const int64_t dst_nb2) {
 #if defined(FP16_AVAILABLE)
-    float sum;
-    int t, s, row0;
-    if (!kq_vec_lane<type == GGML_TYPE_Q3_K>(w, x, ids, blockIdx.x, blockIdx.y, threadIdx.y, threadIdx.x, nsb, ne01, nb01, nb02,
-            ne11, n_used, si1, n_hot, sum, t, s, row0)) {
+    const int c = blockIdx.y;
+    const int t = c / n_used;
+    const int s = c % n_used;
+    if (ids[t*si1 + s] < 0) {
+        const int row0 = blockIdx.x*KQ_ROWS + threadIdx.y*8 + (threadIdx.x >> 2);
+        if ((threadIdx.x & 3) == 0 && row0 < ne01) {
+            *((float *) ((char *) dst + (int64_t) t*dst_nb2 + (int64_t) s*dst_nb1) + row0) = 0.0f;
+        }
         return;
+    }
+    float sum;
+    int row0;
+    {
+        int t_out, s_out;
+        if (!kq_vec_lane<type == GGML_TYPE_Q3_K>(w, x, ids, blockIdx.x, c, threadIdx.y, threadIdx.x, nsb, ne01, nb01, nb02,
+                ne11, n_used, si1, n_hot, sum, t_out, s_out, row0)) {
+            return;
+        }
     }
     sum += __shfl_xor_sync(0xffffffff, sum, 1);
     sum += __shfl_xor_sync(0xffffffff, sum, 2);

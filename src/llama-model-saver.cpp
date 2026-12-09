@@ -9,6 +9,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-vocab.h"
+#include "models/models.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -338,7 +339,7 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,        hparams.dsv4_o_lora_rank);
     add_kv(LLM_KV_ATTENTION_PASS_LORA_RANK,          hparams.metis_pass_lora_rank);
     add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE, hparams.dsv4_compress_rope_base);
-    if (model->arch == LLM_ARCH_DEEPSEEK4 || (hparams.dsv4_hc_mult > 0 && model->arch != LLM_ARCH_XING4_0)) {
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41 || (hparams.dsv4_hc_mult > 0 && model->arch != LLM_ARCH_XING4_0)) {
         // the loader requires one compress ratio per layer, including nextn layers
         const std::vector<uint32_t> compress_ratios(
                 hparams.dsv4_compress_ratios.begin(), hparams.dsv4_compress_ratios.begin() + hparams.n_layer_all);
@@ -352,29 +353,20 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_HYPER_CONNECTION_MAGNITUDE,           hparams.hc_magnitude);
     add_kv(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
     add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,             hparams.hc_low_rank);
-
+    add_kv(LLM_KV_ENGRAM_HEAD_COUNT,                     hparams.engram_n_head);
+    add_kv(LLM_KV_ENGRAM_KEY_LENGTH,                     hparams.engram_key_length);
+    add_kv(LLM_KV_ENGRAM_MAX_NGRAM_SIZE,                 hparams.engram_max_ngram_size);
     if (model->arch == LLM_ARCH_DEEPSEEK41) {
-        std::vector<uint32_t> kv_src;
-        std::vector<uint32_t> idx_src;
-        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-            if (hparams.dsv41_kv_src[il] == (int32_t) il) {
-                kv_src.push_back(il);
-            }
-            if (hparams.dsv41_topk_src[il] == (int32_t) il) {
-                idx_src.push_back(il);
-            }
-        }
-        add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,      kv_src);
-        add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS, idx_src);
-        if (hparams.dsv41_cand_src >= 0) {
-            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, hparams.dsv41_cand_src);
-            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, hparams.dsv41_cand_topk_blocks);
-            add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   hparams.dsv41_cand_block_size);
-        }
-        if (hparams.ple_n_heads > 0) {
-            add_kv(LLM_KV_ENGRAM_PAD_TOKEN_ID, hparams.engram_pad_id);
-            add_kv(LLM_KV_ENGRAM_TOKEN_MAP,    model->engram_token_map);
-        }
+        // the engram constants of V4.1 live in the model, only as many layer ids as there are engram layers
+        const auto * model41 = static_cast<const llama_model_deepseek41 *>(model);
+        add_kv(LLM_KV_ENGRAM_LAYER_IDS,   std::vector<uint32_t>(hparams.engram_layer_ids.begin(), hparams.engram_layer_ids.begin() + model41->engram_n_layer));
+        add_kv(LLM_KV_ENGRAM_PAD_ID,      model41->engram_pad_id);
+        add_kv(LLM_KV_ENGRAM_MULTIPLIERS, model41->engram_multipliers);
+        add_kv(LLM_KV_ENGRAM_PRIMES,      model41->engram_primes);
+        add_kv(LLM_KV_ENGRAM_OFFSETS,     model41->engram_offsets);
+        add_kv(LLM_KV_ENGRAM_TOKEN_MAP,   model41->engram_token_map);
+    } else {
+        add_kv(LLM_KV_ENGRAM_LAYER_IDS,                  hparams.engram_layer_ids, true);
     }
 
     if (model->arch == LLM_ARCH_HY_V4_FLASH && hparams.ple_n_heads > 0) {
@@ -405,10 +397,10 @@ void llama_model_saver::add_kv_from_model() {
         }
         add_kv(LLM_KV_PLE_HEAD_OFFSETS,      std::vector<uint64_t>(
                 hparams.ple_head_offsets.begin(),
-                hparams.ple_head_offsets.begin() + hparams.ple_n_modules*hparams.ple_n_heads));
+                hparams.ple_head_offsets.begin() + hparams.ple_n_heads));
         add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES,  std::vector<uint64_t>(
                 hparams.ple_head_vocab_sizes.begin(),
-                hparams.ple_head_vocab_sizes.begin() + hparams.ple_n_modules*hparams.ple_n_heads));
+                hparams.ple_head_vocab_sizes.begin() + hparams.ple_n_heads));
     }
 
     const float rope_scaling_factor = hparams.rope_freq_scale_train == 1.0f ? 0.0f : 1.0f/hparams.rope_freq_scale_train;

@@ -17,10 +17,17 @@ struct llama_cparams {
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
+    uint32_t n_graph_slots;
     int32_t  n_threads;       // number of threads to use for generation
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+
+    // pipelined prefill over two nodes (llama_set_layer_range): the graph runs layers [layer_begin, layer_end) only
+    // (layer_end < 0: to the last); from layer_begin > 0 the residual comes in through llama_set_hc_input, and up to
+    // layer_end < n_layer the residual after layer_end - 1 goes out as the nextn embeddings (no head, no logits)
+    int32_t  layer_begin = 0;
+    int32_t  layer_end   = -1;
 
     float rope_freq_base;
     float rope_freq_scale;

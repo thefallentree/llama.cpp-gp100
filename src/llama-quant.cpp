@@ -321,6 +321,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("altup")  == std::string::npos;
     quantize &= name.find("laurel") == std::string::npos;
 
+    // DeepSeek-V4.1 engram gate scales: one value per channel, applied with ggml_mul, which has
+    // no quantized path. They are two vectors per engram layer, so keeping them costs nothing.
+    quantize &= name.find("engram_q.weight") == std::string::npos;
+    quantize &= name.find("engram_k.weight") == std::string::npos;
+
     // these are not too big so keep them as it is
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
 
@@ -477,6 +482,10 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
+        // Q4_1_G64 is 64-wide. Tensors whose K is only 32-aligned (common
+        // on non-Qwen heads, some MoE experts, odd vocab) must not abort
+        // the whole file — demote to Q4_1 (same affine nibbles, 32-block).
+        case GGML_TYPE_Q4_1_G64: return GGML_TYPE_Q4_1;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
@@ -795,9 +804,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
         const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+        if (!named) { return tensor_type_fallback(qs, tensor, params->token_embedding_type); }
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return tensor_type_fallback(qs, tensor, params->output_tensor_type); }
 
     ggml_type new_type = default_type;
 
@@ -3157,6 +3166,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: return GGML_TYPE_Q4_0;
         case LLAMA_FTYPE_MOSTLY_Q4_1: return GGML_TYPE_Q4_1;
+        case LLAMA_FTYPE_MOSTLY_Q4_1_G64: return GGML_TYPE_Q4_1_G64;
         case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;

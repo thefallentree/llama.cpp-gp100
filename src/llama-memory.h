@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-graph.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <functional>
@@ -14,6 +15,30 @@ class llama_batch_allocr;
 
 class llama_io_write_i;
 class llama_io_read_i;
+
+// a sequence state restricted to some layers (llama_state_seq_*_layers): the memories write and read only the data
+// of the layers [il_lo, il_hi); data_only = a read checks the saved cells against the ones the sequence holds and
+// writes into those, instead of re-allocating them (the layers outside the range keep their data)
+struct llama_state_layer_filter {
+    bool    active    = false;
+    int32_t il_lo     = 0;
+    int32_t il_hi     = INT32_MAX;
+    bool    data_only = false;
+    bool    adopt_pos = false; // a data-only read takes the saved recurrent position instead of requiring the sequence's own
+
+    bool skip(int32_t il) const { return active && (il < il_lo || il >= il_hi); }
+
+    // a range state (llama_state_seq_*_range): the attention cells with a position in [pos_lo, pos_hi) only, no
+    // recurrent state; a read appends the cells to the sequence instead of replacing it (M2: the prompt cache saves a
+    // conversation's new cells only)
+    bool      range_active = false;
+    llama_pos pos_lo       = 0;
+    llama_pos pos_hi       = INT32_MAX;
+
+    bool in_range(llama_pos p) const { return !range_active || (p >= pos_lo && p < pos_hi); }
+};
+
+extern thread_local llama_state_layer_filter g_state_layer_filter;
 
 struct llama_memory_params {
     // kv cache
@@ -95,6 +120,15 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // launch-ahead (llama_decode_prepare/commit): the current ubatch's token ids were placeholders when apply() ran
+    // and are known now, in the ubatch: store them again where the memory keeps tokens (the cells' ext.tok)
+    virtual void reapply_tokens() {}
+
+    // the current ubatch builds a graph far larger than its token count suggests (a hybrid-idx context that re-pools
+    // the whole k-pool table after a state restore): it belongs on the main scheduler, whose reserve covers it, and
+    // not on a small-ubatch graph slot that would allocate a compute buffer of its own
+    virtual bool graph_is_large() const { return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

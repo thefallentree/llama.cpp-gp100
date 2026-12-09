@@ -550,7 +550,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_kv_cache_dsv4_context *>(params.mctx)->get_raw();
         const int64_t n_cols = (pmodel.hparams.engram_max_ngram_size - 1) * pmodel.hparams.engram_n_head;
-        return rows->ne[0] == n_cols * params.ubatch.n_tokens;
+        return params.ubatch.token != nullptr && rows->ne[0] == n_cols * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [n_cols * n_tokens]
@@ -580,8 +580,8 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     const uint64_t * prime = pmodel.engram_primes.data()  + (size_t) eg*n_cols;
     const uint64_t * offset = pmodel.engram_offsets.data() + (size_t) eg*n_cols;
 
-    // an image arrives as an embd batch, so ubatch->token is null; the reference gives those
-    // positions no engram contribution at all, which the padding token stands in for here
+    // Mixed batches can contain embedding (image) rows alongside tokens: mask those out so they get
+    // no Engram n-gram context and trigger no bleed-over into subsequent text tokens.
     const int32_t pad = (int32_t) pmodel.engram_pad_id;
     auto map_of = [&](llama_token t) -> uint64_t {
         if (t < 0 || (size_t) t >= pmodel.engram_token_map.size()) {
@@ -603,10 +603,11 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
 
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // look-back stops at the start of the sequence; everything from there on reads as padding
+        // look-back stops at the start of the sequence or an embedding position; everything from there on reads as padding
         std::vector<uint64_t> ctx(n_gram);
-        ctx[0] = ubatch->token ? map_of(ubatch->token[i]) : (uint64_t) pad;
-        bool blocked = false;
+        const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
+        bool blocked = is_embd;
+        ctx[0] = blocked ? (uint64_t) pad : map_of(ubatch->token[i]);
         for (int64_t s = 1; s < n_gram; ++s) {
             // predecessor s positions back; prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
             const llama_token t = blocked ? LLAMA_TOKEN_NULL : prev[i*n_prev + (n_prev - s)];
@@ -633,6 +634,31 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     // prompt ubatch reads ~2K random rows; on a SATA disk the serial faults cost ~18% of the prompt time (2-node DeepSeek)
     llama_prefetch_rows(pmodel.layers[pmodel.hparams.engram_layer_ids[eg]].engram_embd, idx.data(), idx.size());
 }
+
+// Per-token mask for mixed batches (tokens + image embeddings): zeros Engram's gate on embedding positions.
+class llm_graph_input_engram_keep : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!keep || !keep->buffer) {
+            return;
+        }
+        std::vector<float> vals(ubatch->n_tokens);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
+            vals[i] = is_embd ? 0.0f : 1.0f;
+        }
+        ggml_backend_tensor_set(keep, vals.data(), 0, vals.size()*sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return keep != nullptr &&
+               params.ubatch.token != nullptr &&
+               params.ubatch.embd != nullptr &&
+               keep->ne[2] == (int64_t) params.ubatch.n_tokens;
+    }
+
+    ggml_tensor * keep = nullptr; // F32 [1, 1, n_tokens]
+};
 
 ggml_tensor * llama_model_deepseek41::graph::build_inp_engram(
         const llama_model & model,
@@ -663,6 +689,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
         const llama_model & model,
         ggml_tensor * x,
         ggml_tensor * emb,
+        ggml_tensor * keep,
         int il) const {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc*n_embd;
@@ -709,6 +736,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_engram(
     // the same way.
     ggml_tensor * mag  = ggml_sqrt(ctx0, ggml_clamp(ctx0, ggml_abs(ctx0, s), 1e-6f, INFINITY));
     ggml_tensor * gate = ggml_sigmoid(ctx0, ggml_mul(ctx0, ggml_sgn(ctx0, s), mag));
+    if (keep != nullptr) {
+        gate = ggml_mul(ctx0, gate, keep);
+    }
     cb(gate, "engram_gate", il);
 
     // the value is shared across the copies, only the gate differs
@@ -1259,6 +1289,25 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inpL);
     ggml_build_forward_expand(gf, pre_mix);
 
+    ggml_tensor * engram_keep = nullptr;
+    if (ubatch.token != nullptr && ubatch.embd != nullptr) {
+        bool has_engram = false;
+        for (int il = il_begin; il < il_end; ++il) {
+            if (pmodel.engram_index(il) >= 0) {
+                has_engram = true;
+                break;
+            }
+        }
+        if (has_engram) {
+            auto inp_keep = std::make_unique<llm_graph_input_engram_keep>();
+            inp_keep->keep = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
+            ggml_set_input(inp_keep->keep);
+            ggml_set_name(inp_keep->keep, "engram_keep");
+            engram_keep = inp_keep->keep;
+            res->add_input(std::move(inp_keep));
+        }
+    }
+
     for (int il = il_begin; il < il_end; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = dsv41_hc_mean(ctx0, inpL);
@@ -1266,9 +1315,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
-        // the engram sits before the block and writes straight into the stream
-        if (pmodel.engram_index(il) >= 0) {
-            inpL = build_engram(model, inpL, build_inp_engram(model, il), il);
+        // embedding (image) ubatches have no token ids: skip Engram like the reference's masked positions
+        if (ubatch.token != nullptr && pmodel.engram_index(il) >= 0) {
+            inpL = build_engram(model, inpL, build_inp_engram(model, il), engram_keep, il);
             cb(inpL, "engram_out", il);
         }
 

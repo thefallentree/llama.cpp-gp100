@@ -1607,6 +1607,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 const llama_model & model,
                 ggml_tensor * x,
                 ggml_tensor * emb,
+                ggml_tensor * keep,
                 int il) const;
 
         struct dsv41_rope_cfg rope_cfg(int il) const;

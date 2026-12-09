@@ -495,41 +495,6 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
             if (message.contains("tool_call_id")) {
                 msg.tool_call_id = message.at("tool_call_id");
             }
-            {
-                json extra = json::object();
-                for (const auto & [k, v] : message.items()) {
-                    if (k != "role" && k != "content" && k != "tool_calls" && k != "reasoning_content" &&
-                        k != "name" && k != "tool_call_id") {
-                        extra[k] = v;
-                    }
-                }
-                if (has_tool_calls) {
-                    // per tool call: keys besides type/function/id, and function keys besides name/arguments
-                    json tc_extra = json::array();
-                    bool any      = false;
-                    for (const auto & tool_call : message.at("tool_calls")) {
-                        json e = json::object();
-                        for (const auto & [k, v] : tool_call.items()) {
-                            if (k != "type" && k != "function" && k != "id") {
-                                e[k] = v;
-                            }
-                        }
-                        for (const auto & [k, v] : tool_call.at("function").items()) {
-                            if (k != "name" && k != "arguments") {
-                                e["function"][k] = v;
-                            }
-                        }
-                        any = any || !e.empty();
-                        tc_extra.push_back(e);
-                    }
-                    if (any) {
-                        extra["__tool_call_extras"] = tc_extra;
-                    }
-                }
-                if (!extra.empty()) {
-                    msg.extra_json = extra.dump();
-                }
-            }
 
             msgs.push_back(msg);
         }
@@ -614,50 +579,6 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
     json messages = json::array();
     for (const auto & msg : msgs) {
         messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
-    }
-    return messages_inp_normalizer(c).normalize(messages);
-}
-
-// DeepSeek V4.1 reads non-OpenAI message keys and joins content blocks with "\n\n" around images,
-// so keep media markers as separate text parts and restore the extra keys
-static json render_message_to_json_deepseek_v4_1(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
-    json messages = json::array();
-    for (const auto & msg : msgs) {
-        json jmsg;
-        if (msg.contains_media() && msg.content.empty()) {
-            common_chat_msg typed = msg;
-            for (auto & part : typed.content_parts) {
-                part.type = "text";
-            }
-            jmsg = typed.to_json_oaicompat(/* concat_typed_text= */ false);
-        } else {
-            jmsg = msg.to_json_oaicompat(/* concat_typed_text= */ false);
-        }
-        if (!msg.extra_json.empty()) {
-            const json extra = json::parse(msg.extra_json);
-            for (const auto & [k, v] : extra.items()) {
-                if (k == "__tool_call_extras") {
-                    if (!jmsg.contains("tool_calls")) {
-                        continue;
-                    }
-                    auto & tcs = jmsg.at("tool_calls");
-                    for (size_t i = 0; i < tcs.size() && i < v.size(); i++) {
-                        for (const auto & [tk, tv] : v[i].items()) {
-                            if (tk == "function") {
-                                for (const auto & [fk, fv] : tv.items()) {
-                                    tcs[i]["function"][fk] = fv;
-                                }
-                            } else {
-                                tcs[i][tk] = tv;
-                            }
-                        }
-                    }
-                } else if (!jmsg.contains(k)) {
-                    jmsg[k] = v;
-                }
-            }
-        }
-        messages.push_back(std::move(jmsg));
     }
     return messages_inp_normalizer(c).normalize(messages);
 }
@@ -1589,13 +1510,11 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
     // DeepSeek V3.2/V4 format detection: template defines dsml_token and uses it for tool calls.
     // The template source contains the token as a variable assignment, not as a literal in markup.
     // V3.2 names the tool call block "function_calls", V4 names it "tool_calls".
-    // V4.1 tag names have a leading space and its template does not name the dsml_token variable.
-    if ((src.find("dsml_token") != std::string::npos &&
-         src.find("DSML") != std::string::npos &&
-         (src.find("function_calls") != std::string::npos ||
-          src.find("tool_calls") != std::string::npos)) ||
-        src.find("｜DSML｜ calls>") != std::string::npos) {
-        LOG_DBG("Using specialized template: DeepSeek V3.2/V4/V4.1\n");
+    if (src.find("dsml_token") != std::string::npos &&
+        src.find("DSML") != std::string::npos &&
+        (src.find("function_calls") != std::string::npos ||
+         src.find("tool_calls") != std::string::npos)) {
+        LOG_DBG("Using specialized template: DeepSeek V3.2/V4\n");
         return common_chat_params_init_deepseek_v3_2;
     }
 
@@ -1698,9 +1617,7 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         messages_to_render = &trimmed_messages;
     }
     params.media_markers = chat_collect_media_markers(*messages_to_render);
-    params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
-                                       render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
-                                       render_message_to_json(*messages_to_render, tmpl.original_caps());
+    params.messages              = render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
     params.enable_thinking       = inputs.enable_thinking;
@@ -1976,6 +1893,32 @@ std::string common_chat_prompt::str() const {
     return out;
 }
 
+std::string common_chat_prompt::str(std::vector<std::pair<size_t, size_t>> & input_ranges) const {
+    input_ranges.clear();
+    std::string out;
+    for (const auto & part : parts) {
+        if (part.is_input() && !part.is_media() && !part.text.empty()) {
+            if (!input_ranges.empty() && input_ranges.back().second == out.size()) {
+                input_ranges.back().second += part.text.size();
+            } else {
+                input_ranges.emplace_back(out.size(), out.size() + part.text.size());
+            }
+        }
+        out += part.text;
+    }
+    return out;
+}
+
+std::vector<llama_token> common_chat_prompt_tokenize(const llama_vocab * vocab, const common_chat_prompt & prompt,
+                                                     bool add_special, bool input_special) {
+    if (input_special) {
+        return common_tokenize(vocab, prompt.str(), add_special, true);
+    }
+    std::vector<std::pair<size_t, size_t>> input_ranges;
+    const std::string text = prompt.str(input_ranges);
+    return common_tokenize_with_literals(vocab, text, input_ranges, add_special, true);
+}
+
 void common_chat_prompt::append(const std::string & text, uint32_t mark) {
     if (text.empty()) {
         return;
@@ -2059,14 +2002,16 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
 
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
-                                  const common_chat_parser_params & params) {
-    return common_chat_peg_parse(params.parser, input, is_partial, params);
+                                  const common_chat_parser_params & params,
+                                  bool                              is_truncated) {
+    return common_chat_peg_parse(params.parser, input, is_partial, params, is_truncated);
 }
 
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+                                      const common_chat_parser_params & params,
+                                      bool                              is_truncated) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -2084,12 +2029,16 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+        if (is_truncated) {
+            flags |= COMMON_PEG_PARSE_FLAG_TRUNCATED;
+        }
     }
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
+    ctx.set_special_tokens(params.special_tokens);
     auto result = parser.parse(ctx);
 
     if (result.fail()) {
@@ -2185,6 +2134,8 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         grammar_triggers = std::move(resolved.grammar_triggers);
 
         delimiters.tokenize(vocab);
+
+        parser_params.special_tokens = std::make_shared<const common_peg_special_tokens>(vocab);
     } else {
         grammar_triggers = std::move(applied.grammar_triggers);
     }
@@ -2221,11 +2172,11 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     return result;
 }
 
-const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
+const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk, bool truncated) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+    auto msg = common_chat_parse(input, false, parser_params, truncated);
     if (!msg.empty()) {
         result = std::move(msg);
     }

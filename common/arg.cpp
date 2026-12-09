@@ -236,6 +236,24 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        // pinned host memory: CPU-resident weights that are offloaded for large batches copy faster from it
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (host_buft) {
+            buft_list[ggml_backend_buft_name(host_buft)] = host_buft;
+        }
+    }
+    // the RPC devices' pinned memory on their server ("RPC<i>[host:port]_Host"): the cold experts of a remote layer
+    if (ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC")) {
+        typedef ggml_backend_buffer_type_t (*rpc_dev_host_buft_t)(ggml_backend_dev_t dev);
+        auto rpc_dev_host_buft_fn = (rpc_dev_host_buft_t) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_device_host_buffer_type");
+        // every server registers its devices under its own registry: walk the global device list (the function
+        // answers nullptr for a device that is not an RPC one)
+        for (size_t i = 0; rpc_dev_host_buft_fn && i < ggml_backend_dev_count(); ++i) {
+            auto * buft = rpc_dev_host_buft_fn(ggml_backend_dev_get(i));
+            if (buft) {
+                buft_list[ggml_backend_buft_name(buft)] = buft;
+            }
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {
@@ -1657,6 +1675,57 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_PREDICT"));
     add_opt(common_arg(
+        {"--n-predict-max"}, "N",
+        string_format("upper bound on the tokens any request may generate: a request asking for more, or for no limit, "
+                      "is clamped to N and stops with finish_reason \"length\" (default: %d, -1 = no bound)", params.n_predict_max),
+        [](common_params & params, int value) {
+            params.n_predict_max = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_N_PREDICT_MAX"));
+    add_opt(common_arg(
+        {"--deadline-s"}, "N",
+        string_format("default deadline of a request in seconds (a request's \"deadline_s\" overrides it): the reply ends "
+                      "with the tokens produced so far and finish_reason \"deadline\" (default: %g, 0 = none)", params.deadline_s),
+        [](common_params & params, const std::string & value) {
+            const double v = std::stod(value);
+            if (!(v >= 0.0) || v > 1e6) {
+                throw std::invalid_argument("--deadline-s must be between 0 and 1000000");
+            }
+            params.deadline_s = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_DEADLINE_S"));
+    add_opt(common_arg(
+        {"--loop-guard"},
+        {"--no-loop-guard"},
+        string_format("default of a request's \"loop_guard\": a degenerate repetition in the thinking closes the think block "
+                      "and the answer follows, one in the answer ends the reply with finish_reason \"length\"; reported in "
+                      "usage.loop_guard (default: %s)", params.loop_guard ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.loop_guard = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_GUARD"));
+    add_opt(common_arg(
+        {"--loop-guard-span"}, "N",
+        string_format("loop guard: a loop is periodic over at least N tokens (default: %d)", params.loop_guard_span),
+        [](common_params & params, int value) {
+            params.loop_guard_span = std::max(1, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_GUARD_SPAN"));
+    add_opt(common_arg(
+        {"--loop-guard-reps"}, "N",
+        string_format("loop guard: a loop repeats its period at least N times (default: %d)", params.loop_guard_reps),
+        [](common_params & params, int value) {
+            params.loop_guard_reps = std::max(2, value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_GUARD_REPS"));
+    add_opt(common_arg(
+        {"--loop-guard-period"}, "N",
+        string_format("loop guard: the longest period checked, in tokens (default: %d)", params.loop_guard_period),
+        [](common_params & params, int value) {
+            params.loop_guard_period = std::max(1, std::min(value, 4096));
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_LOOP_GUARD_PERIOD"));
+    add_opt(common_arg(
         {"-b", "--batch-size"}, "N",
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
@@ -1703,6 +1772,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.checkpoint_min_step = value;
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-every"}, "N",
+        string_format("also create a context checkpoint every N tokens of a long prompt, so that a prompt diverging in its middle\n"
+            "re-processes at most about N tokens (default: %d, 0 = only at user messages and near the end of the prompt)", params.checkpoint_every),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-every must be non-negative");
+            }
+            params.checkpoint_every = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_EVERY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--checkpoint-spread"},
+        "when the checkpoint list is full, evict the checkpoint whose removal leaves the smallest gap for its distance from the newest\n"
+        "(kept points thin out geometrically back from the end, so a client rewriting its history N tokens back re-reads about N tokens)\n"
+        "(default: evict the oldest, except the restore point with the lowest pos_min)",
+        [](common_params & params) {
+            params.checkpoint_spread = true;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_SPREAD").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
@@ -3888,8 +3977,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--chat-input-special"},
         {"--no-chat-input-special"},
-        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
-                      "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
+        string_format("whether special tokens in the user input of chat messages (message content, tool results, tool call arguments) are parsed as special tokens; "
+                      "when disabled their text is tokenized as plain text, also user-defined tokens such as <think> or <tool_call>, while the chat template's own markup stays special; "
+                      "does not affect the raw /completions endpoint; a request may override it with \"chat_input_special\" (default: %s)",
+                      params.chat_input_special ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.chat_input_special = value;
         }
@@ -4249,6 +4340,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
+        {"--graph-slots"}, "N",
+        string_format("graphs kept for reuse per context (default: %d, 0 = auto: 8 with speculative decoding, 1 otherwise)", params.n_graph_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_graph_slots = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_GRAPH_SLOTS"));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
         [](common_params & params, int value) {
@@ -4256,7 +4357,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
-        {"--spec-draft-n-ubatch"}, "N",
+        {"--spec-draft-n-ubatch", "--spec-draft-ubatch-size", "-ubd"}, "N",
         string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: %d - same as --n-ubatch)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
             if (value < 0) {
@@ -4312,6 +4413,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-p-cum"}, "P",
+        string_format("DSpark: cut the draft block where the product of the drafts' confidences drops below P, 0 = off (default: %.2f)", (double)params.speculative.draft.p_cum),
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.p_cum = std::stof(value);
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_CUM"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},

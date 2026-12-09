@@ -353,6 +353,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float p_cum   = 0.0f; // DSpark: stop the block where the product of the draft confidences drops below this (0: off)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -481,6 +482,12 @@ struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
+    int32_t n_predict_max         =    -1; // server: upper bound on the tokens of any request, -1 == no bound
+    double  deadline_s            =     0; // server: default deadline of a request in seconds, 0 = none
+    bool    loop_guard            = false; // server: default of a request's loop_guard (cut a degenerate repetition)
+    int32_t loop_guard_span       =   512; // server: a loop is periodic over at least this many tokens ...
+    int32_t loop_guard_reps       =     8; // ... and at least this many repetitions ...
+    int32_t loop_guard_period     =   512; // ... of a period of at most this many tokens
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
@@ -490,6 +497,7 @@ struct common_params {
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
+    int32_t n_graph_slots         =     0; // graphs kept for reuse per context (0 = auto: 8 when speculating, else 1)
     int32_t grp_attn_n            =     1; // group-attention factor
     int32_t grp_attn_w            =   512; // group-attention width
     int32_t n_print               =    -1; // print token count every n tokens (-1 = disabled)
@@ -667,6 +675,8 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_every    = 0;     // a long prompt also gets a checkpoint every N tokens (0 = only at user messages and the end)
+    bool    checkpoint_spread   = false; // evict the checkpoint that leaves the smallest gap (spread back from the newest), not the oldest
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
@@ -692,7 +702,7 @@ struct common_params {
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
-    bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
+    bool chat_input_special = false; // if false, special tokens in the user input of chat messages are tokenized as plain text (upstream default: true, PR #32033)
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
@@ -1229,6 +1239,16 @@ std::vector<llama_token> common_tokenize(
                         bool   add_special,
                         bool   parse_special = false);
 
+// like common_tokenize(), but no special token, not even a user-defined one, is matched inside the literal
+// [begin, end) byte ranges (sorted, not overlapping): e.g. the user input inside a rendered chat template.
+// The text between special tokens is tokenized as a whole, across the range borders
+std::vector<llama_token> common_tokenize_with_literals(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+    const std::vector<std::pair<size_t, size_t>> & literal,
+                        bool   add_special,
+                        bool   parse_special);
+
 // tokenizes a token into a piece, optionally renders special/control tokens
 // should work similar to Python's `tokenizer.id_to_piece`
 std::string common_token_to_piece(
@@ -1373,8 +1393,8 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
-    common_state_data data_tgt;
-    common_state_data data_dft;
+    std::vector<uint8_t> data_tgt;
+    std::vector<uint8_t> data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)

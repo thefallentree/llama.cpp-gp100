@@ -1641,7 +1641,7 @@ done:
 static void common_context_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     auto * mem = llama_get_memory(ctx);
     if (!llama_memory_seq_rm(mem, seq_id, p0, p1)) {
-        GGML_ABORT("%s", string_format("failed to remove sequence %d with p0=%d, p1=%d\n", seq_id, p0, p1).c_str());
+        GGML_ABORT("%s", string_format("failed to remove sequence %d with p0=%d, p1=%d (n_rs_seq=%u, pos_max=%d)\n", seq_id, p0, p1, llama_n_rs_seq(ctx), llama_memory_seq_pos_max(mem, seq_id)).c_str());
     }
 }
 
@@ -1750,9 +1750,19 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
-    cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    // the recurrent-state rollback must cover the longest draft any configured drafter can produce, not only the
+    // block drafter's: an ngram draft longer than n_rs_seq forces the server onto its checkpoint path every round
+    cparams.n_rs_seq          = params.speculative.need_n_rs_seq() > 0
+                                    ? (uint32_t) std::max<int32_t>(1, common_speculative_n_max(&params.speculative))
+                                    : 0u;
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+    // speculative decoding alternates verify widths (n-gram drafts, block drafts, plain decode) from
+    // round to round; keep a few small graphs so the target does not rebuild and re-allocate on each switch
+    // speculative decoding alternates the verify width from round to round (n-gram drafts of 1..N
+    // tokens, the block draft's fixed width, plain decode); with one retained graph the context rebuilds
+    // and re-allocates on every switch, so keep enough graphs for all of them by default
+    cparams.n_graph_slots     = params.n_graph_slots > 0 ? params.n_graph_slots : (params.speculative.types.empty() ? 1 : 8);
     cparams.n_batch           = params.n_batch;
     cparams.n_ubatch          = params.n_ubatch;
     cparams.n_threads         = params.cpuparams.n_threads;
@@ -1888,6 +1898,39 @@ std::vector<llama_token> common_tokenize(
     if (n_tokens < 0) {
         result.resize(-n_tokens);
         int check = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+        GGML_ASSERT(check == -n_tokens);
+    } else {
+        result.resize(n_tokens);
+    }
+    return result;
+}
+
+std::vector<llama_token> common_tokenize_with_literals(
+    const struct llama_vocab * vocab,
+           const std::string & text,
+    const std::vector<std::pair<size_t, size_t>> & literal,
+                        bool   add_special,
+                        bool   parse_special) {
+    if (literal.empty()) {
+        return common_tokenize(vocab, text, add_special, parse_special);
+    }
+    std::vector<int32_t> ranges;
+    ranges.reserve(2*literal.size());
+    for (const auto & r : literal) {
+        ranges.push_back((int32_t) r.first);
+        ranges.push_back((int32_t) r.second);
+    }
+    const int32_t n_ranges = (int32_t) literal.size();
+    // upper limit for the number of tokens
+    int n_tokens = text.length() + 2 * add_special;
+    std::vector<llama_token> result(n_tokens);
+    n_tokens = llama_tokenize_with_literals(vocab, text.data(), text.length(), ranges.data(), n_ranges, result.data(), result.size(), add_special, parse_special);
+    if (n_tokens == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Tokenization failed: input text too large or invalid literal ranges");
+    }
+    if (n_tokens < 0) {
+        result.resize(-n_tokens);
+        int check = llama_tokenize_with_literals(vocab, text.data(), text.length(), ranges.data(), n_ranges, result.data(), result.size(), add_special, parse_special);
         GGML_ASSERT(check == -n_tokens);
     } else {
         result.resize(n_tokens);

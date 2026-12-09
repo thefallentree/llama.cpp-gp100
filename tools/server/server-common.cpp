@@ -9,6 +9,7 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "../../src/llama-ext.h" // llama_memory_seq_pos_gap
 
 #include <cpp-httplib/httplib.h>
 
@@ -148,6 +149,7 @@ json format_error_response(const std::string & message, const enum error_type ty
 json server_slot_stats::to_json() const {
     json base = {
         {"cache_n",                n_prompt_cached},
+        {"cache_reusable_n",       n_prompt_reusable},
 
         {"prompt_n",               n_prompt_processed},
         {"prompt_ms",              t_prompt_ms()},
@@ -793,6 +795,59 @@ llama_tokens server_tokens::get_text_tokens() const {
     return res;
 }
 
+llama_tokens server_tokens::get_tokens_by_pos() const {
+    if (map_idx_to_media.empty()) {
+        return get_text_tokens();
+    }
+    llama_tokens res;
+    res.reserve(tokens.size());
+    size_t idx = 0;
+    while (idx < tokens.size()) {
+        const auto it = map_idx_to_media.find(idx);
+        if (it != map_idx_to_media.end()) {
+            const llama_pos n_pos = mtmd_input_chunk_get_n_pos(it->second.get());
+            res.insert(res.end(), (size_t) n_pos, LLAMA_TOKEN_NULL);
+            idx += mtmd_input_chunk_get_n_tokens(it->second.get());
+        } else {
+            res.push_back(tokens[idx]);
+            idx++;
+        }
+    }
+    return res;
+}
+
+llama_pos server_tokens::media_span_end(llama_pos p) const {
+    // the first position of a media chunk is its start index minus what the earlier chunks saved (n_tokens - n_pos each)
+    llama_pos shift = 0;
+    for (const auto & [start_idx, chunk] : map_idx_to_media) {
+        const llama_pos p0    = (llama_pos) start_idx - shift;
+        const llama_pos n_pos = mtmd_input_chunk_get_n_pos(chunk.get());
+        if (p0 >= p) {
+            break;
+        }
+        if (p < p0 + n_pos) {
+            return p0 + n_pos;
+        }
+        shift += (llama_pos) mtmd_input_chunk_get_n_tokens(chunk.get()) - n_pos;
+    }
+    return -1;
+}
+
+llama_pos server_tokens_pos_gap(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, const server_tokens & tokens) {
+    llama_pos p = p0;
+    while (true) {
+        const llama_pos gap = llama_memory_seq_pos_gap(ctx, seq_id, p);
+        if (gap < 0) {
+            return gap;
+        }
+        const llama_pos end = tokens.media_span_end(gap);
+        if (end < 0) {
+            return gap;
+        }
+        p = end; // end > gap: every round moves forward
+    }
+}
+
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
@@ -1210,7 +1265,6 @@ server_tokens tokenize_chat_prompt(
     }
     return server_tokens(chunks, true);
 }
-
 /**
  * tokenize a single input "prompt" object
  * use tokenize_input_prompts() if the input could be an array.
@@ -1725,7 +1779,9 @@ json oaicompat_chat_params_parse(
             llama_params["reasoning_budget_start_tag"] = out_session.thinking_start_tag();
             llama_params["reasoning_budget_end_tags"] = out_session.thinking_end_tags();
             llama_params["reasoning_budget_message"] = json_value(body, "reasoning_budget_message", opt.reasoning_budget_message);
-            llama_params["reasoning_control"] = json_value(body, "reasoning_control", false);
+            // the loop guard closes a looping think block through the budget sampler, which then must exist
+            const bool lg = body.contains("loop_guard") && body.at("loop_guard").is_boolean() ? body.at("loop_guard").get<bool>() : opt.loop_guard;
+            llama_params["reasoning_control"] = json_value(body, "reasoning_control", false) || lg;
         }
     }
 

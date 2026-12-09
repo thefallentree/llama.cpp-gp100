@@ -116,6 +116,11 @@ struct common_sampler {
     struct llama_sampler * rbudget;
     struct llama_sampler * chain;
 
+    // the grammar over the backend's pre-selected candidates (common_sampler_init): the chain runs on the valid
+    // candidates when at least preselect_needed of them are valid, else on the whole row (its raw logits are copied)
+    bool    grammar_preselect = false;
+    int32_t preselect_needed  = 0;
+
     ring_buffer<llama_token> prev;
 
     std::vector<llama_token_data> cur;
@@ -162,6 +167,22 @@ struct common_sampler {
             }
         }
 
+        cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
+    // the whole row from its raw logits (the grammar's fallback when too few pre-selected candidates are valid).
+    // llama_get_raw_logits_ith, not llama_get_logits_ith: the latter returns the backend's sampled logits first (the
+    // k_pre candidate logits in candidate order, not a row), and the fallback then ran on a garbage row (r22c).
+    void set_logits_raw(struct llama_context * ctx, int idx) {
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+        const auto * logits = llama_get_raw_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr && "the grammar's fallback needs the row's raw logits (preselect_raw)");
+        cur.resize(n_vocab);
+        for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+            cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+        }
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
@@ -335,6 +356,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    int32_t n_bias = 0; // the tokens a bias may lower (the candidate pre-selection below counts them)
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -346,10 +368,23 @@ struct common_sampler * common_sampler_init(
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+            n_bias = (int32_t) merged.size();
         }
     }
 
-    if (params.mirostat == 0) {
+    // Temperature 0 is an argmax however the chain is spelled.  Spelled as one
+    // greedy sampler it is a single terminal op, which lets a backend -- a
+    // tensor-split one included -- reduce it without the truncation samplers in
+    // between, none of which can move the argmax.  Anything that can move it
+    // (penalties, DRY, XTC, adaptive-p) keeps the ordinary chain.
+    const bool greedy_only = params.backend_sampling && params.temp <= 0.0f && params.mirostat == 0 &&
+        params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+        std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
+
+    if (greedy_only) {
+        samplers.push_back(llama_sampler_init_greedy());
+    } else if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
 
@@ -427,13 +462,88 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
+    // On a backend that cannot run the chain (a vocabulary sharded over devices) the chain samples on the CPU from
+    // the candidates the backend pre-selects, when that is exact: the first truncation is a top-k, and before it
+    // only samplers that lower logits (penalties of the usual sign, non-positive biases) or none: a lowered token
+    // can leave the top-k but no token outside the top-(k + lowered) can enter it. Otherwise the CPU runs on every
+    // logit of the row as before (248K of them: ~1 ms per token).
+    static const bool preselect_on = getenv("LLAMA_SAMPLER_PRESELECT") == nullptr || atoi(getenv("LLAMA_SAMPLER_PRESELECT")) != 0;
+    // GS1: with a grammar the same pre-selection serves, over a wider set (LLAMA_SAMPLER_GRAMMAR_PRESELECT_K, 64): the
+    // grammar masks candidates, the chain runs on the valid ones when enough are left (exact: a valid token outside the
+    // set has a logit below every candidate), else on the whole row, whose raw logits are copied too. The host no
+    // longer builds and filters a 248K-entry candidate array per sampled row (12-15 ms per round for tool-calling
+    // agents, 2026-11-16 finding). LLAMA_SAMPLER_GRAMMAR_PRESELECT=0 keeps the old host path.
+    static const bool    grammar_preselect_on = getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT") == nullptr || atoi(getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT")) != 0;
+    static const int32_t grammar_preselect_k  = getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_K") != nullptr ? std::max(1, atoi(getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_K"))) : 64;
+    // fewer valid candidates than the chain's top-k: the valid tokens outside the set are the tail; it is ignored when
+    // the best valid candidate stands at least this many logits above the lowest candidate (the tail's mass is then
+    // below ~k_pre x e^-margin of the best token's), else the whole row is sampled
+    static const float grammar_preselect_margin = getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_MARGIN") != nullptr ? (float) atof(getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_MARGIN")) : 8.0f;
+    (void) grammar_preselect_margin;
+    bool    grammar_preselect = false;
+    int32_t preselect_needed  = 0;
+    // (a lazy tool-call grammar comes with the reasoning-budget sampler even without a budget: it joins the same path, a
+    // forced token outside the candidates leaves none valid and the row falls back to the raw logits)
+    if (preselect_on && params.backend_sampling && params.mirostat == 0 && ((!grmr && !rbudget) || grammar_preselect_on)) {
+        int32_t k_pre = 0;
+        bool    ok    = true;
+        for (const auto & b : params.logit_bias) {
+            ok = ok && b.bias <= 0.0f;
+        }
+        int32_t n_lowered = n_bias;
+        if (greedy_only) {
+            // [logit biases, greedy]: the argmax among the candidates not lowered; a bare greedy runs on the backend,
+            // under a grammar or a reasoning budget it needs the candidates (the best valid one)
+            if (n_bias > 0 || grmr || rbudget) {
+                k_pre = 1 + n_bias;
+            }
+        } else for (const auto & cnstr : params.samplers) {
+            if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                if (params.top_k > 0 && params.top_k <= 1024) {
+                    k_pre = params.top_k + n_lowered;
+                }
+                break;
+            }
+            if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
+                const bool active = params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f);
+                if (active) {
+                    ok = ok && params.penalty_repeat >= 1.0f && params.penalty_freq >= 0.0f && params.penalty_present >= 0.0f && params.penalty_last_n > 0;
+                    n_lowered += params.penalty_last_n;
+                }
+                continue;
+            }
+            if (cnstr == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier == 0.0f) {
+                continue;
+            }
+            if (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma < 0.0f) {
+                continue;
+            }
+            if (cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp > 0.0f) {
+                continue; // a positive scale keeps the order
+            }
+            ok = false; // another truncation or an unbounded change of the logits before the top-k
+            break;
+        }
+        if (ok && k_pre > 0 && (grmr || rbudget)) {
+            // the chain needs k_pre valid candidates (greedy: the one best, after the biased ones); the set is wider
+            // so that the grammar's rejections seldom force the whole row
+            preselect_needed  = k_pre;
+            k_pre             = std::max(k_pre, grammar_preselect_k);
+            grammar_preselect = true;
+            llama_sampler_chain_set_preselect_raw(chain, true);
+        }
+        if (ok && k_pre > 0) {
+            llama_sampler_chain_set_preselect_k(chain, k_pre);
+        }
+    }
+
+    if (grmr && params.backend_sampling && !grammar_preselect) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
 
-    if (rbudget && params.backend_sampling) {
+    if (rbudget && params.backend_sampling && !grammar_preselect) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -444,6 +554,8 @@ struct common_sampler * common_sampler_init(
         /* .grmr    = */ grmr,
         /* .rbudget = */ rbudget,
         /* .chain   = */ chain,
+        /* .grammar_preselect = */ grammar_preselect,
+        /* .preselect_needed  = */ preselect_needed,
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
@@ -529,6 +641,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+        /* .grammar_preselect = */ gsmpl->grammar_preselect,
+        /* .preselect_needed  = */ gsmpl->preselect_needed,
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
@@ -611,6 +725,74 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+static bool common_sampler_is_greedy(const common_params_sampling & params) {
+    return params.temp <= 0.0f && params.mirostat == 0 && params.n_probs == 0 && params.typ_p >= 1.0f &&
+        params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+        std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end();
+}
+
+// GS1: gsmpl->cur_p holds the pre-selected candidates of a row (ids, logits). The grammar masks them; when at least
+// preselect_needed stay valid the chain samples among them (exact: every token outside the pre-selection has a logit
+// at or below the lowest candidate, so none of them can reach the chain's top-k after the lowering samplers), else
+// load_raw() must refill cur_p with the whole row and the grammar and chain run on it. The result is always valid.
+llama_token common_sampler_sample_preselected(struct common_sampler * gsmpl, bool * used_fallback, const std::function<void()> & load_raw) {
+    static const float margin = getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_MARGIN") != nullptr ? (float) atof(getenv("LLAMA_SAMPLER_GRAMMAR_PRESELECT_MARGIN")) : 8.0f;
+    auto & cur_p = gsmpl->cur_p;
+    // the lowest raw logit of the candidates: every token outside the set is at or below it
+    float lowest = INFINITY;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        lowest = std::min(lowest, cur_p.data[i].logit);
+    }
+    llama_sampler_apply(gsmpl->rbudget, &cur_p);
+    if (grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, &cur_p);
+    }
+    int32_t n_valid    = 0;
+    float   best_valid = -INFINITY;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        if (cur_p.data[i].logit != -INFINITY) {
+            n_valid++;
+            best_valid = std::max(best_valid, cur_p.data[i].logit);
+        }
+    }
+    // exact with at least `needed` valid candidates (greedy: one); with fewer, the excluded valid tail is ignored
+    // only when it cannot matter (best_valid far above every excluded token)
+    const int32_t needed   = std::max(1, gsmpl->preselect_needed);
+    const bool    fallback = n_valid == 0 || (n_valid < needed && !(needed == 1 || best_valid - lowest >= margin));
+    if (fallback) {
+        load_raw();
+        llama_sampler_apply(gsmpl->rbudget, &cur_p);
+        if (grammar_should_apply(gsmpl)) {
+            llama_sampler_apply(gsmpl->grmr, &cur_p);
+        }
+    }
+    if (used_fallback) {
+        *used_fallback = fallback;
+    }
+    llama_sampler_apply(gsmpl->chain, &cur_p);
+    GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+    return cur_p.data[cur_p.selected].id;
+}
+
+void common_sampler_set_candidates(struct common_sampler * gsmpl, const std::vector<llama_token_data> & cands) {
+    gsmpl->cur = cands;
+    gsmpl->cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, false };
+}
+
+void common_sampler_apply_grammar(struct common_sampler * gsmpl, llama_token_data_array * cur_p) {
+    if (gsmpl->grmr) {
+        llama_sampler_apply(gsmpl->grmr, cur_p);
+    }
+}
+
+bool common_sampler_grammar_preselect(const struct common_sampler * gsmpl, int32_t * needed) {
+    if (needed) {
+        *needed = gsmpl->preselect_needed;
+    }
+    return gsmpl->grammar_preselect;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -624,10 +806,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
+    // A backend sampler may already have produced the token.  Check before
+    // set_logits(): without backend candidates that call materializes and scans
+    // a full-vocabulary array on the CPU, which is the cost the backend sampler
+    // exists to remove -- for greedy speculative verification it is paid once
+    // per draft row.
     {
         id = llama_get_sampled_token_ith(ctx, idx);
 
@@ -637,15 +820,164 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
+            // candidates are only needed by callers that inspect probabilities,
+            // which disable backend sampling; keep cur_p consistent when present.
+            // llama_get_sampled_candidates_ith() falls back to the full vocabulary when the backend
+            // produced no candidate list, so check the count: set_logits() would otherwise
+            // materialize an n_vocab-sized array for every token (~0.7 ms on a 248k vocabulary)
+            if (llama_get_sampled_candidates_count_ith(ctx, idx) > 0) {
+                gsmpl->set_logits(ctx, idx);
+                for (size_t i = 0; i < cur_p.size; ++i) {
+                    if (cur_p.data[i].id == id) {
+                        cur_p.selected = i;
+                        break;
+                    }
                 }
+            } else {
+                // leave a valid one-token candidate array behind for callers
+                // that inspect it after sampling
+                gsmpl->cur.resize(1);
+                gsmpl->cur[0] = llama_token_data{ id, 0.0f, 1.0f };
+                cur_p = { gsmpl->cur.data(), 1, 0, true };
             }
 
             return id;
         }
+    }
+
+    // Temperature 0 with nothing in the chain that can move the argmax (the greedy_only condition of
+    // common_sampler_init) and no caller interested in probabilities: scan the logits row for its maximum instead
+    // of materializing and filtering an n_vocab-sized candidate array (~1.3 ms per token on a 248k vocabulary).
+    // Logit biases (e.g. --ignore-eos) and suppressed tokens are applied to the few tokens they name.
+    // with the backend's candidates (llama_sampler_chain_set_preselect_k) the chain runs on them below
+    // the reasoning budget only changes logits while it forces its close: until then the scan picks the same token
+    const bool rbudget_idle = !rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING;
+    if (!grmr && rbudget_idle && common_sampler_is_greedy(gsmpl->params) && llama_get_sampled_candidates_count_ith(ctx, idx) == 0) {
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int     n_vocab = llama_vocab_n_tokens(vocab);
+        const float * logits  = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+
+        int32_t             n_suppress = 0;
+        const llama_token * suppress   = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        const auto & bias = gsmpl->params.logit_bias;
+        auto special = [&](llama_token t) {
+            if (std::find(suppress, suppress + n_suppress, t) != suppress + n_suppress) {
+                return true;
+            }
+            for (const auto & b : bias) {
+                if (b.token == t) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // the max first, with independent partial maxima (a single running max is a dependency chain the
+        // compiler may not vectorize without -ffast-math: ~0.8 ms on a 248k vocabulary), then its first index
+        float vm[8] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+        int t0 = 0;
+        for (; t0 + 8 <= n_vocab; t0 += 8) {
+            for (int j = 0; j < 8; ++j) {
+                vm[j] = logits[t0 + j] > vm[j] ? logits[t0 + j] : vm[j];
+            }
+        }
+        float vmax = -INFINITY;
+        for (int j = 0; j < 8; ++j) {
+            vmax = std::max(vmax, vm[j]);
+        }
+        for (int t = t0; t < n_vocab; ++t) {
+            vmax = std::max(vmax, logits[t]);
+        }
+        llama_token best = LLAMA_TOKEN_NULL;
+        for (int t = 0; t < n_vocab; ++t) {
+            if (logits[t] == vmax) {
+                best = t;
+                break;
+            }
+        }
+        if (best != LLAMA_TOKEN_NULL && special(best)) {
+            // the plain winner is biased or suppressed: take the best of the others ...
+            best = LLAMA_TOKEN_NULL;
+            vmax = -INFINITY;
+            for (llama_token t = 0; t < n_vocab; ++t) {
+                if (logits[t] > vmax && !special(t)) {
+                    vmax = logits[t];
+                    best = t;
+                }
+            }
+        }
+        // ... and let the biased tokens compete with their bias applied
+        for (const auto & b : bias) {
+            if (b.token < 0 || b.token >= n_vocab || std::find(suppress, suppress + n_suppress, b.token) != suppress + n_suppress) {
+                continue;
+            }
+            float v = logits[b.token];
+            for (const auto & b2 : bias) {
+                if (b2.token == b.token) {
+                    v += b2.bias;
+                }
+            }
+            if (v > vmax) {
+                vmax = v;
+                best = b.token;
+            }
+        }
+        if (best != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ best, vmax, 1.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best;
+        }
+    }
+
+    gsmpl->set_logits(ctx, idx);
+
+    // GS1: the grammar over the backend's pre-selected candidates (common_sampler_init): applied first, on the few
+    // candidates; the chain runs on them when enough are valid, else on the whole row
+    if (gsmpl->grammar_preselect && llama_get_sampled_candidates_count_ith(ctx, idx) > 0) {
+        bool fallback = false;
+        const int32_t n_cand = (int32_t) llama_get_sampled_candidates_count_ith(ctx, idx);
+        id = common_sampler_sample_preselected(gsmpl, &fallback, [&]() { gsmpl->set_logits_raw(ctx, idx); });
+        // LLAMA_SAMPLER_PRESELECT_CHECK=1 (a gate's diagnostic, ~1 ms per token): a greedy chain's result is compared
+        // with the host path over the row's raw logits (reasoning budget, grammar, argmax); a mismatch names the row,
+        // the tokens and the sampler states (wrong-row candidates, a stale fallback row, a budget/grammar state skew)
+        static const bool check = getenv("LLAMA_SAMPLER_PRESELECT_CHECK") != nullptr && atoi(getenv("LLAMA_SAMPLER_PRESELECT_CHECK")) != 0;
+        if (check && common_sampler_is_greedy(gsmpl->params)) {
+            const llama_model * model = llama_get_model(ctx);
+            const llama_vocab * vocab = llama_model_get_vocab(model);
+            const int n_vocab = llama_vocab_n_tokens(vocab);
+            const float * raw = llama_get_raw_logits_ith(ctx, idx);
+            if (raw != nullptr) {
+                std::vector<llama_token_data> row(n_vocab);
+                for (llama_token t = 0; t < n_vocab; ++t) {
+                    row[t] = { t, raw[t], 0.0f };
+                }
+                llama_token_data_array arr = { row.data(), row.size(), -1, false };
+                llama_sampler_apply(rbudget, &arr);
+                if (grammar_should_apply(gsmpl)) {
+                    llama_sampler_apply(grmr, &arr);
+                }
+                llama_token ref = LLAMA_TOKEN_NULL;
+                float       best = -INFINITY;
+                for (size_t k = 0; k < arr.size; ++k) {
+                    if (arr.data[k].logit > best) {
+                        best = arr.data[k].logit;
+                        ref  = arr.data[k].id;
+                    }
+                }
+                static int n_mismatch = 0;
+                if (ref != id && n_mismatch < 50) {
+                    n_mismatch++;
+                    const int state = rbudget ? (int) common_reasoning_budget_get_state(rbudget) : -1;
+                    LOG_WRN("%s: PRESELECT MISMATCH #%d row %d: candidate path %d '%s' (%d candidates, fallback %d) vs raw-row path %d '%s' (logit %.3f, candidate logit of %d: %.3f), budget state %d, grammar %d\n",
+                            __func__, n_mismatch, idx, id, common_token_to_piece(vocab, id, true).c_str(), n_cand, (int) fallback,
+                            ref, common_token_to_piece(vocab, ref, true).c_str(), best, id, id >= 0 && id < n_vocab ? raw[id] : -INFINITY, state, (int) (grmr != nullptr));
+                }
+            }
+        }
+        return id;
     }
 
     // apply reasoning budget first
@@ -866,6 +1198,14 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     }
 
     return common_reasoning_budget_force(gsmpl->rbudget);
+}
+
+common_reasoning_budget_state common_sampler_reasoning_budget_state(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->rbudget) {
+        return REASONING_BUDGET_IDLE;
+    }
+
+    return common_reasoning_budget_get_state(gsmpl->rbudget);
 }
 
 // helpers

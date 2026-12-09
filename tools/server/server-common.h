@@ -244,6 +244,10 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // the tokens indexed by position (pos_next() entries): a media chunk's positions hold LLAMA_TOKEN_NULL. For a
+    // text-only prompt this is get_text_tokens(). The MTP drafter checks its deferred rows against prompt[pos].
+    llama_tokens get_tokens_by_pos() const;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
@@ -251,6 +255,14 @@ public:
     void set_token(llama_pos pos, llama_token id);
 
     size_t size() const { return tokens.size(); }
+
+    // true if any position holds a media chunk (has_mtmd only says that the server has a multimodal context)
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
+    // if position p lies past the first position of a media chunk and inside its position span, the end of that span
+    // (the first position after the chunk), else -1. An M-RoPE image puts all its tokens at its first position and
+    // advances the text after it by max(nx, ny) positions, so the positions in between have no cells.
+    llama_pos media_span_end(llama_pos p) const;
 
     bool empty() const { return tokens.empty(); }
 
@@ -391,6 +403,7 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    bool loop_guard = false; // default of a request's loop_guard: arms the budget sampler so a loop can close the think block
 };
 
 // used by /completions endpoint
@@ -438,6 +451,7 @@ json format_response_rerank(
 // shared between server_slot and server_task_result_*
 struct server_slot_stats {
     uint64_t n_prompt_cached    = 0;
+    uint64_t n_prompt_reusable  = 0; // prompt tokens shared with the cached state (slot or cache entry), before any checkpoint restore
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
 
@@ -555,6 +569,9 @@ struct server_metrics {
 
     // tokens reused from the cache need no decode, so they only have a count
     uint64_t n_prompt_cached = 0;
+    // prompt tokens that were in a cached state (the slot's or a cache entry's common prefix with the prompt); cached /
+    // reusable is the hit share of what could have been reused (the rest was lost to the distance to a checkpoint)
+    uint64_t n_prompt_reusable = 0;
 
     uint64_t n_tokens_max = 0;
 
@@ -580,8 +597,9 @@ struct server_metrics {
         prompt_bucket.add(n_tokens, n_tokens, t_us);
     }
 
-    void add_prompt_cached(uint64_t n_tokens) {
-        n_prompt_cached += n_tokens;
+    void add_prompt_cached(uint64_t n_tokens, uint64_t n_reusable) {
+        n_prompt_cached   += n_tokens;
+        n_prompt_reusable += n_reusable;
     }
 };
 
@@ -878,3 +896,8 @@ struct server_role {
 private:
     FILE * cmd_out = nullptr; // the stdout the router reads the commands from
 };
+
+// the first position >= p0 below which every position the prompt `tokens` occupies has a cell of seq_id in ctx's attention
+// cache: llama_memory_seq_pos_gap, with the positions inside media chunks (see server_tokens::media_span_end) skipped.
+// For a text-only prompt this is llama_memory_seq_pos_gap itself.
+llama_pos server_tokens_pos_gap(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, const server_tokens & tokens);

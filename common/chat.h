@@ -95,8 +95,6 @@ struct common_chat_msg {
     std::string                               reasoning_content;
     std::string                               tool_name;
     std::string                               tool_call_id;
-    // non-OpenAI message keys as a JSON object string, only for templates that read them (DeepSeek V4.1)
-    std::string                               extra_json;
 
     common_json to_json_oaicompat(bool concat_typed_text = false) const;
 
@@ -325,6 +323,9 @@ struct common_chat_prompt {
 
     std::string str() const;
 
+    // the text, and the [begin, end) byte ranges of the user input parts in it
+    std::string str(std::vector<std::pair<size_t, size_t>> & input_ranges) const;
+
     void append(const std::string & text, uint32_t mark = 0);
 
     // replace the last occurrence of `from`, user input parts are skipped
@@ -372,6 +373,11 @@ struct common_chat_input {
 
 common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const std::string & text);
 
+// tokenize a rendered chat prompt; with input_special == false no special token is matched inside the user input
+// parts, their text is plain text, while the template text around them keeps its special tokens
+std::vector<llama_token> common_chat_prompt_tokenize(const llama_vocab * vocab, const common_chat_prompt & prompt,
+                                                     bool add_special, bool input_special);
+
 // per-message parsing syntax
 // should be derived from common_chat_params
 struct common_chat_parser_params {
@@ -379,6 +385,9 @@ struct common_chat_parser_params {
     common_chat_input  generation_prompt;
     bool               debug  = false; // Enable debug output for PEG parser
     common_peg_arena   parser = {};
+    // the vocab's special tokens: with them, a special token's text that the model generated as ordinary tokens
+    // (e.g. "<tool_call>" inside prose or a file) is text, only the special token itself is structure
+    std::shared_ptr<const common_peg_special_tokens> special_tokens;
     common_chat_parser_params() = default;
     common_chat_parser_params(const common_chat_params & chat_params) {
         format  = chat_params.format;
@@ -424,8 +433,9 @@ std::string common_chat_format_example(const struct common_chat_templates *     
                                        const std::map<std::string, std::string> & chat_template_kwargs);
 
 const char *    common_chat_format_name(common_chat_format format);
-common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
-common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params);
+// is_truncated: a complete output that was cut (token limit, stop string): a closing marker it began is dropped
+common_chat_msg common_chat_parse(const common_chat_input & input, bool is_partial, const common_chat_parser_params & params, bool is_truncated = false);
+common_chat_msg common_chat_peg_parse(const common_peg_arena & src_parser, const common_chat_input & input, bool is_partial, const common_chat_parser_params & params, bool is_truncated = false);
 
 struct common_chat_session_params {
     bool echo  = false; // include the assistant prefill in the output when continuing a message
@@ -466,7 +476,8 @@ class common_chat_session {
 
     const common_chat_msg & feed(const common_chat_input & chunk);
 
-    const common_chat_msg & finish(const common_chat_input & chunk = {});
+    // truncated: the output was cut (token limit, stop string), see common_chat_parse
+    const common_chat_msg & finish(const common_chat_input & chunk = {}, bool truncated = false);
 
   private:
     common_chat_prompt                  prompt_parts;

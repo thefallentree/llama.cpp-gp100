@@ -17,6 +17,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    server-prefill-peer.cpp
+    server-prefill-peer.h
     server-realtime.cpp
     server-realtime.h
     server-stream.cpp
@@ -27,8 +29,6 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
-    server-slot-sched.cpp
-    server-slot-sched.h
 )
 
 if (BUILD_SHARED_LIBS)

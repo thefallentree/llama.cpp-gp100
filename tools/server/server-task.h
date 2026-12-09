@@ -2,15 +2,21 @@
 
 #include "common.h"
 #include "llama.h"
+#include "ggml-backend.h"
 
 #include <string>
 #include <unordered_set>
+#include <atomic>
 #include <list>
 #include <map>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
 #include "mtmd-helper.h"
+
+struct common_speculative;
 
 
 enum server_task_type {
@@ -32,6 +38,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_PEER_PREFILL, // a head's prompt for this server's layers (server-prefill-peer.h), fd in slot_action.id_slot
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -53,6 +60,8 @@ enum stop_type {
     STOP_TYPE_LIMIT_CONTEXT,     // Context is full and context shifting is disabled.
     STOP_TYPE_LIMIT_INDENTATION, // A generated line does not meet the minimum indentation.
     STOP_TYPE_LIMIT_TIME,        // Generation time limit reached at a newline.
+    STOP_TYPE_LIMIT,             // Generic limit (e.g. loop guard)
+    STOP_TYPE_DEADLINE,          // the request's deadline_s passed: finish_reason "deadline"
 };
 
 enum server_control_action {
@@ -96,6 +105,14 @@ struct task_params {
 
     int64_t t_max_prompt_ms  = -1; // TODO: implement
     int64_t t_max_predict_ms = -1; // if positive, limit the generation phase to this time limit
+
+    double  deadline_s    = 0;  // if positive, end the reply this many seconds after the request with finish_reason "deadline"
+    int64_t t_deadline_us = -1; // the deadline in ggml_time_us(), -1 = none
+
+    bool loop_guard = false; // cut a degenerate repetition (server_loop_guard)
+
+    // S4: optional RoCE peer cache pull endpoint ("host:port") set by proxy on session move
+    std::string peer_cache_from;
 
     std::map<int, float> lora; // mapping adapter ID -> scale
 
@@ -166,7 +183,8 @@ struct task_result_state {
         const common_chat_input & added,
         bool is_partial,
         std::vector<common_chat_msg_diff> & diffs,
-        bool filter_tool_calls = false);
+        bool filter_tool_calls = false,
+        bool truncated = false); // the reply was cut (limit, stop string): drop a closer it began
 };
 
 struct server_task {
@@ -432,6 +450,7 @@ struct server_task_result_cmpl_final : server_task_result {
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;
+    json      loop_guard; // what the loop guard did, null = nothing (usage.loop_guard)
 
     bool post_sampling_probs;
     std::vector<completion_token_output> probs_output;
@@ -462,7 +481,15 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        const bool truncated =
+            stop == STOP_TYPE_LIMIT ||
+            stop == STOP_TYPE_LIMIT_TOKEN ||
+            stop == STOP_TYPE_LIMIT_CONTEXT ||
+            stop == STOP_TYPE_LIMIT_INDENTATION ||
+            stop == STOP_TYPE_LIMIT_TIME ||
+            stop == STOP_TYPE_WORD ||
+            stop == STOP_TYPE_DEADLINE;
+        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs, false, truncated);
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
@@ -694,6 +721,271 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_prompt {
+    server_tokens tokens;
+
+    std::list<common_prompt_checkpoint> checkpoints;
+
+    void clear() {
+        tokens.clear();
+        checkpoints.clear();
+    }
+
+    int n_tokens() const {
+        return tokens.size();
+    }
+
+    server_prompt clone() const {
+        return server_prompt {
+            tokens.clone(),
+            checkpoints,
+        };
+    }
+};
+
+// M2: the host prompt cache keeps a conversation as the segments of its attention cells (position ranges, saved once:
+// a later save of the same conversation appends only the new cells) plus its recurrent state (fixed size, refreshed at
+// every save) in pinned host memory from a slab pool (a few big cudaMallocHost allocations, first-fit, never freed: the
+// one-off pinning of a bigger buffer cost 0.2-2.5 s and happened 39 times in an hour). The llama side keeps the cells
+// of a saved segment in the GPU cache as ghost cells, so restoring the conversation that was just switched out copies
+// nothing (llama_state_seq_set_data_range).
+
+// pinned (the GPU's host buffer type) or plain slabs with a first-fit free list per slab
+struct server_state_pool {
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t slab_size = 512ull*1024*1024;
+    size_t limit     = 0; // the cache's size limit: no slab is pinned ahead past it (0 = none)
+
+    struct slab {
+        ggml_backend_buffer_t buf = nullptr;
+        uint8_t * base = nullptr;
+        size_t    cap  = 0;
+        std::map<size_t, size_t> free_blocks; // offset -> size, coalesced
+    };
+    std::vector<slab> slabs;
+    size_t n_used = 0;
+
+    // a slab pinned on a thread ahead of need (LLAMA_CACHE_SLAB_PREFETCH=0 off)
+    std::thread       th;
+    std::mutex        mtx;
+    std::vector<slab> pending;
+    bool              prefetching = false;
+
+    ~server_state_pool();
+
+    // HC3: the pool's capacity cap (0 = the cache limit plus two slabs; no cap without a limit) and whether the last
+    // alloc() failed on it (a skipped save, not an out-of-memory)
+    size_t cap_max     = 0;
+    bool   cap_refused = false;
+
+    // n bytes (rounded up to 256); the slab index in slab_out; nullptr when no memory could be had. Terminates on every
+    // path: at most two first-fit passes (before and after a prefetch in flight is joined) and one new slab
+    uint8_t * alloc(size_t n, int32_t & slab_out);
+    uint8_t * fit(size_t n, int32_t & slab_out);
+    void      adopt_pending();
+    size_t    max_capacity() const;
+    void      free(int32_t slab, uint8_t * p, size_t n);
+    size_t    capacity() const;
+
+    // slabs for bytes of state up front (LLAMA_CACHE_PREALLOC_MIB at the server start)
+    void prealloc(size_t bytes);
+    void prefetch();
+    bool new_slab(size_t cap, slab & s);
+
+    static size_t round(size_t n) { return (n + 255) & ~(size_t) 255; }
+};
+
+struct server_state_buf {
+    server_state_pool * pool = nullptr;
+    int32_t   slab = -1;
+    uint8_t * p    = nullptr;
+    size_t    n    = 0;
+    size_t    cap  = 0;
+
+    server_state_buf() = default;
+    server_state_buf(const server_state_buf &) = delete;
+    server_state_buf & operator=(const server_state_buf &) = delete;
+    server_state_buf(server_state_buf && o) noexcept { *this = std::move(o); }
+    server_state_buf & operator=(server_state_buf && o) noexcept {
+        if (this != &o) {
+            release();
+            pool = o.pool; slab = o.slab; p = o.p; n = o.n; cap = o.cap;
+            o.pool = nullptr; o.slab = -1; o.p = nullptr; o.n = o.cap = 0;
+        }
+        return *this;
+    }
+    ~server_state_buf() { release(); }
+
+    uint8_t *       data()           { return p; }
+    const uint8_t * data()     const { return p; }
+    size_t          size()     const { return n; }
+    size_t          capacity() const { return cap; }
+    bool            empty()    const { return n == 0; }
+    void            clear()          { n = 0; }
+
+    // a buffer of c bytes from the pool (reused in place when the capacity already fits); false when no memory could be had
+    bool alloc(server_state_pool & pool, size_t c);
+    void resize(size_t m) { GGML_ASSERT(m <= cap); n = m; }
+    void release();
+};
+
+// the attention cells with positions [p0, p1) of the target (and of the drafter, when there is one)
+struct server_state_seg {
+    llama_pos p0 = 0;
+    llama_pos p1 = 0;
+
+    // M3: the drafter's part starts at d0 <= p0 and held cells up to d1 when it was saved (the MTP drafter lags the target:
+    // its cells for the last token(s) of a turn come with the next turn, so a kept segment ends early in the drafter and the
+    // next delta must start there, or the restored drafter sequence has a hole and its pools no longer match)
+    llama_pos d0 = 0;
+    llama_pos d1 = INT32_MAX;
+
+    server_state_buf main;
+    server_state_buf drft;
+
+    size_t size() const {
+        return main.size() + drft.size();
+    }
+};
+
+struct server_prompt_data {
+    std::vector<server_state_seg> segs; // in position order, tiling [0, n_tokens) (the last one may reach past it)
+    server_state_buf recr;              // the target's recurrent state (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+    std::vector<uint8_t> spec;          // the drafter's per-sequence state (e.g. the deferred boundary), empty = none
+
+    size_t size() const {
+        size_t res = recr.size() + spec.size();
+        for (const auto & seg : segs) {
+            res += seg.size();
+        }
+        return res;
+    }
+};
+
+struct server_prompt_cache_state {
+    server_prompt prompt;
+    server_prompt_data data;
+
+    // the slot whose prompt this entry is (loaded into it, or saved from it and still held): its next save appends
+    // the new cells only; an owned entry is neither evicted nor loaded into another slot
+    std::atomic<int32_t> owner { -1 };
+
+    // S4: readers pinning this entry while serving a peer cache pull; guarded by server_prompt_cache::mtx
+    int32_t pin_count = 0;
+    bool    writing   = false;
+    bool    broken    = false;
+
+    size_t size() const {
+        size_t res = data.size();
+
+        for (const auto & ckpt : prompt.checkpoints) {
+            res += ckpt.size();
+        }
+
+        return res;
+    }
+};
+
+struct server_prompt_cache {
+    // host_buft: the buffer type of the state buffers (a device's host buffer type for pinned memory; nullptr = plain)
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, ggml_backend_buffer_type_t host_buft = nullptr) {
+        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+        this->limit_tokens = limit_tokens;
+        this->pool.buft    = host_buft;
+        this->pool.limit   = this->limit_size;
+        if (getenv("LLAMA_CACHE_SLAB_MIB") != nullptr) {
+            this->pool.slab_size = std::max<size_t>(64, (size_t) atoll(getenv("LLAMA_CACHE_SLAB_MIB"))) << 20;
+        }
+        // state slabs pinned before the first request: 4 GiB (a 110K-token conversation is ~2 GiB), capped by the limit
+        size_t prealloc_mib = getenv("LLAMA_CACHE_PREALLOC_MIB") != nullptr ? (size_t) atoll(getenv("LLAMA_CACHE_PREALLOC_MIB")) : 4096;
+        if (this->limit_size > 0) {
+            prealloc_mib = std::min<size_t>(prealloc_mib, this->limit_size >> 20);
+        }
+        if (prealloc_mib > 0) {
+            this->pool.prealloc(prealloc_mib << 20);
+        }
+    }
+
+    // the pool outlives the entries (declared first: destroyed last), their buffers go back to it
+    server_state_pool pool;
+
+    mutable std::mutex mtx;
+
+    std::list<server_prompt_cache_state> states;
+
+    ~server_prompt_cache() {
+        std::lock_guard<std::mutex> lk(mtx);
+        states.clear();
+    }
+
+    // in bytes, 0 = no limit
+    size_t limit_size = 0;
+
+    // in tokens, 0 = no limit
+    size_t limit_tokens = 0;
+
+    size_t size() const;
+
+    size_t n_tokens() const;
+
+    size_t count() const;
+
+    // save the slot's prompt: onto the entry it owns (*origin: the new cells only, the recurrent state refreshed), else
+    // as a new entry. The slot's checkpoints move into the entry (move_checkpoints) or are copied. Returns the entry
+    // (now owned by the slot) or nullptr when nothing was saved (already cached, over the limit, no memory); *origin
+    // follows.
+    server_prompt_cache_state * save(server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, server_prompt_cache_state ** origin, bool move_checkpoints);
+
+    // restore the cached prompt that best matches tokens_new into the slot (its current cells are removed first), or
+    // keep the slot's prompt when none is better: then the checkpoints of saved (the entry save() just made from it)
+    // come back. *origin = the entry the slot's prompt is now.
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, server_prompt_cache_state * saved, server_prompt_cache_state ** origin);
+
+    // the slot no longer holds the entry's cells (prompt_clear)
+    void release(server_prompt_cache_state * e);
+
+    // S4: pin the best un-broken entry matching at least min_lcp text tokens for a concurrent peer pull
+    server_prompt_cache_state * pin_best_prefix(const llama_tokens & tokens, int min_lcp, int * lcp_out);
+
+    // S4: release a peer-pull pin (and erase broken unowned entries once the last pin drops)
+    void unpin(server_prompt_cache_state * e);
+
+    // S4: return checkpoints moved out by load() if a subsequent peer pull replaces the slot's prompt before eviction
+    void put_checkpoints(server_prompt_cache_state * e, std::list<common_prompt_checkpoint> & ckpts);
+
+    // HC1: the entry load() would restore for tokens_new instead of the slot's prompt, when its common prefix with
+    // tokens_new is at least min_gain tokens longer than the slot's; nullptr = none (the slot keeps its prompt)
+    const server_prompt_cache_state * find_better(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int min_gain);
+
+    // HC1: the entry was used now (saved or restored): it becomes the newest, the last to be evicted (LRU;
+    // LLAMA_CACHE_LRU=0: the old order, by first save)
+    void touch(server_prompt_cache_state * e);
+
+    void update();
+
+private:
+    size_t size_locked() const;
+    size_t n_tokens_locked() const;
+    void   touch_locked(server_prompt_cache_state * e);
+
+    // the oldest entry no slot owns, states.end() when every entry is owned
+    std::list<server_prompt_cache_state>::iterator evictable();
+    std::list<server_prompt_cache_state>::iterator evictable_locked();
+
+    // the entry load() restores for tokens_new (most similar, keeps the most context), states.end() = the slot's prompt
+    std::list<server_prompt_cache_state>::iterator best_entry(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int * lcp_out);
+    std::list<server_prompt_cache_state>::iterator best_entry_locked(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int * lcp_out);
+
+    // HC1: an entry no slot owns, oldest first, sheds its older checkpoints down to the newest LLAMA_CACHE_TRIM_CKPTS
+    // (default 3; < 0 = never); the bytes freed, 0 = nothing left to trim
+    size_t trim_checkpoints_one();
+    size_t trim_checkpoints_one_locked();
+
+    // until size() + need fits the limit: trim checkpoints of unowned entries first, then evict the oldest
+    void make_room(size_t need, const char * why);
+    void make_room_locked(size_t need, const char * why);
 };
 
 // used exclusively by router mode

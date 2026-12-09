@@ -1660,7 +1660,7 @@ static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 static void ggml_compute_forward_mul_mat_id_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
-    const struct ggml_tensor * scale = dst->src[3];
+    const struct ggml_tensor * scale = ggml_get_src_scale(dst, 0);
     if (!scale) {
         return;
     }

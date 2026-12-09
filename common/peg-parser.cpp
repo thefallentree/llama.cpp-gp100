@@ -291,6 +291,52 @@ static common_trie build_until_matcher(const common_peg_arena &                 
     return matcher;
 }
 
+static std::vector<std::string> collect_delimiter_texts(const common_peg_arena & arena, common_peg_parser_id id) {
+    return std::visit([&](const auto & p) -> std::vector<std::string> {
+        using T = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<T, common_peg_tag_parser> || std::is_same_v<T, common_peg_atomic_parser>) {
+            return collect_delimiter_texts(arena, p.child);
+        } else if constexpr (std::is_same_v<T, common_peg_literal_parser>) {
+            return { p.literal };
+        } else if constexpr (std::is_same_v<T, common_peg_token_parser>) {
+            return { p.piece };
+        } else if constexpr (std::is_same_v<T, common_peg_choice_parser>) {
+            std::vector<std::string> out;
+            for (auto child : p.children) {
+                auto sub = collect_delimiter_texts(arena, child);
+                out.insert(out.end(), sub.begin(), sub.end());
+            }
+            return out;
+        } else if constexpr (std::is_same_v<T, common_peg_sequence_parser>) {
+            std::vector<std::string> out = { "" };
+            for (auto child : p.children) {
+                auto sub = collect_delimiter_texts(arena, child);
+                std::vector<std::string> next;
+                next.reserve(out.size() * sub.size());
+                for (const auto & a : out) {
+                    for (const auto & b : sub) {
+                        next.push_back(a + b);
+                    }
+                }
+                out = std::move(next);
+            }
+            return out;
+        } else {
+            return {};
+        }
+    }, arena.get(id));
+}
+
+static std::vector<std::string> build_until_delimiters(const common_peg_arena &                   arena,
+                                                       const std::vector<common_peg_until_branch> & branches) {
+    std::vector<std::string> out;
+    for (const auto & branch : branches) {
+        auto sub = collect_delimiter_texts(arena, branch.delimiter);
+        out.insert(out.end(), sub.begin(), sub.end());
+    }
+    return out;
+}
+
 struct parser_executor;
 
 common_peg_parser_id common_peg_arena::add_parser(common_peg_parser_variant parser) {
@@ -1338,6 +1384,7 @@ common_peg_parser common_peg_parser_builder::until_one_of(const std::vector<std:
         p.branches.push_back({ literal(d).id() });
     }
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = delimiters;
     return add(std::move(p));
 }
 
@@ -1345,6 +1392,7 @@ common_peg_parser common_peg_parser_builder::until(const common_peg_parser & del
     common_peg_until_parser p;
     p.branches = { { delimiter.id() } };
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = build_until_delimiters(arena_, p.branches);
     return add(std::move(p));
 }
 
@@ -1358,6 +1406,7 @@ common_peg_parser common_peg_parser_builder::through(const common_peg_parser & c
     p.optional = optional;
     p.content  = content.id();
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = build_until_delimiters(arena_, p.branches);
     return add(std::move(p));
 }
 

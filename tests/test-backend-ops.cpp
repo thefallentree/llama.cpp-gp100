@@ -4639,8 +4639,8 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
-// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
-struct test_add_rms_norm_mul : public test_case {
+// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation, 1D weight)
+struct test_add_rms_norm_mul_1d : public test_case {
     const std::array<int64_t, 4> ne;
     const float                  eps;
 
@@ -4658,7 +4658,7 @@ struct test_add_rms_norm_mul : public test_case {
 
     std::string vars() override { return VARS_TO_STR2(ne, eps); }
 
-    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f) : ne(ne), eps(eps) {}
+    test_add_rms_norm_mul_1d(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f) : ne(ne), eps(eps) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -14669,9 +14669,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // decode-shaped residual rows: below, at and above the fused path's limits, odd row counts, batches
     for (int64_t n : { 1020, 1024, 4096, 5120, 8192, 8196, 16384 }) {
         for (int64_t rows : { 1, 3, 4 }) {
-            test_cases.emplace_back(new test_add_rms_norm_mul({ n, rows, 1, 1 }, 1e-6f));
+            test_cases.emplace_back(new test_add_rms_norm_mul_1d({ n, rows, 1, 1 }, 1e-6f));
         }
-        test_cases.emplace_back(new test_add_rms_norm_mul({ n, 2, 3, 1 }, 1e-6f));
+        test_cases.emplace_back(new test_add_rms_norm_mul_1d({ n, 2, 3, 1 }, 1e-6f));
     }
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));

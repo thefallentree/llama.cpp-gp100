@@ -353,6 +353,7 @@ struct common_peg_until_parser {
     bool                                 optional = false; // with include, the input may end before any delimiter
     common_peg_parser_id                 content  = COMMON_PEG_INVALID_PARSER_ID; // with include, parsed up to the delimiter
     common_trie                          matcher;          // each pattern valued by its branch
+    std::vector<std::string>             delimiters;       // flattened delimiter texts for special-token gating
 };
 
 struct common_peg_schema_parser {

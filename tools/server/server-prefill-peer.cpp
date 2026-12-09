@@ -39,7 +39,7 @@ constexpr uint32_t MSG_ERROR      = 0x52454650; // "PFER"
 constexpr uint32_t MSG_CACHE_PULL = 0x50434650; // "PFCP"
 constexpr uint32_t MSG_CACHE_MISS = 0x4d434650; // "PFCM"
 
-constexpr uint32_t CACHE_PROTO_VERSION    = 1;
+constexpr uint32_t CACHE_PROTO_VERSION    = 2; // v2: includes rs_replay recurrent state format
 constexpr uint64_t MAX_CACHE_TOKENS       = 512ull * 1024;
 constexpr uint64_t MAX_CACHE_SEGS         = 4096;
 constexpr uint64_t MAX_CACHE_CKPTS        = 128;
@@ -50,7 +50,8 @@ constexpr size_t   MAX_CACHE_TOTAL_BYTES  = 8ull << 30;
 // context's nextn buffer and received into pinned memory
 // protocol 4: the hello carries n_ckpt; the stages snapshot their recurrent rows (and the drafter) before the ubatch
 // that starts there and return the snapshot with the result
-constexpr uint32_t PROTO_VERSION = 4;
+// protocol 5: uses the rs_replay recurrent state wire format (incompatible with pre-rs_replay v4 peers)
+constexpr uint32_t PROTO_VERSION = 5;
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();

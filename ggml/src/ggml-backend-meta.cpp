@@ -1005,8 +1005,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
                 return src_ss[0];
             }
-            case GGML_BACKEND_SPLIT_AXIS_UNKNOWN:
-            case GGML_BACKEND_SPLIT_AXIS_NONE: {
+            case GGML_BACKEND_SPLIT_AXIS_UNKNOWN: {
                 return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
             }
             default: {
@@ -1024,8 +1023,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_view = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN ||
-                src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
@@ -1167,8 +1165,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // Backend sampling pads a dummy row onto logits so the graph stays
         // static when a sampler is inactive. That source can be empty (0
         // output rows) and therefore UNKNOWN; the dummy dest is mirrored.
-        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN ||
-                src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
         if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS) {
@@ -1690,7 +1687,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         it = buf_ctx->split_state_cache.find(key);
     }
     ggml_backend_meta_split_state ret = it->second.state;
-    GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
 #ifndef NDEBUG
     if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
         int64_t ne_ret = 0;

@@ -3514,7 +3514,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // sm_60 has no DP4A, so MMQ is ~6x slower per decode than the mat-vec kernels; keep batches of up to
     // 4*MMVQ_MAX_BATCH_SIZE columns on the mat-vec paths as passes of MMVQ_MAX_BATCH_SIZE columns
     if (ne11 > MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_f16_sm60_supported(src0, src1, nullptr, dst)) {
-        ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, dst);
+        ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, nullptr, dst);
         return false;
     }
     if (ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 4*MMVQ_MAX_BATCH_SIZE &&

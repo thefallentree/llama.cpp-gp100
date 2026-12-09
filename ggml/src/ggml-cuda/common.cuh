@@ -1610,7 +1610,7 @@ struct ggml_backend_cuda_context {
     cudaStream_t        a16_cache_stream   = nullptr;
     size_t              a16_cache_aq_size  = 0;
     size_t              a16_cache_ads_size = 0;
-    int64_t             a16_cache_s[3]     = { 0, 0, 0 };
+    int64_t             a16_cache_s[5]     = { 0, 0, 0, 0, 0 };
 
     // converted activations of the sm_60 Q2_0 MUL_MAT_ID mat-vec: gate and up read the same src1 back to back
     char *              mmid16_cache_mem  = nullptr;

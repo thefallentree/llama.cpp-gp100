@@ -20,6 +20,8 @@
 // Measured on a Tesla P100 (llama-bench, Q4_1 weights): see the PR description.
 
 #include "mmvq-f16-sm60.cuh"
+#include "mmid-f16-sm60.cuh"
+#include "mmvq.cuh"
 #include "common.cuh"
 
 #define A16_QK     32 // elements per block, matching block_q4_1
@@ -45,32 +47,13 @@
 // Keeping one thread per block and turning the sum into a tree instead is 20% slower (5.84 us at
 // 4096x5): 32 partial sums have to live in registers, and registers bind before the chain does.
 // Break the chain by splitting threads, not by restructuring within a thread.
-template <bool vec4>
-static __global__ void quantize_a16(
-        const float * __restrict__ x, half2 * __restrict__ aq, half2 * __restrict__ ads,
-        const int s01, const int nblocks) {
-
-    constexpr int G = A16_QG;       // lanes per block
-    constexpr int E = A16_QK/G;     // elements per lane
-
-    const int tid = blockIdx.x*blockDim.x + threadIdx.x;
-    const int ib  = tid/G;          // block index within the row
-    const int l   = tid % G;        // lane within the block
-    const int row = blockIdx.y;
-    if (ib >= nblocks) {
-        return;
-    }
-
-    // ib is shared by all G lanes, so the tail drops out G lanes at a time.  G divides 32 and the
-    // block size is a multiple of 32, so a segment never straddles a warp and shuffle partners are
-    // always live.
-    const unsigned int gmask = ((1u << G) - 1) << ((threadIdx.x & (WARP_SIZE - 1)) & ~(G - 1));
-
-    const float * xp = x + (size_t) row*s01 + ib*A16_QK + l*E;
-
+template <bool vec4, int G, int E>
+static __device__ __forceinline__ void quantize_a16_block(
+        const float * __restrict__ xp, half2 * __restrict__ aq_row, half2 * __restrict__ ads_row,
+        const int ib, const int l, const unsigned int gmask) {
     float v[E];
     float amax = 0.0f;
-    if (vec4) {
+    if constexpr (vec4) {
 #pragma unroll
         for (int i = 0; i < E/4; ++i) {
             const float4 t = ((const float4 *) xp)[i];
@@ -103,20 +86,69 @@ static __global__ void quantize_a16(
     }
 
     if (l == 0) {
-        ads[row*nblocks + ib] = make_half2(__float2half(amax), __float2half(sum));
+        ads_row[ib] = make_half2(__float2half(amax), __float2half(sum));
     }
 
     // Lanes holding elements 0..15 write outputs 4k+0 / 4k+2; those holding 16..31 write 4k+1 / 4k+3.
     const int off   = l >= G/2 ? 1 : 0;
     const int kbase = (E*l - off*16)/4;
 
-    half2 * qs = aq + (size_t) row*nblocks*(A16_QK/2) + ib*(A16_QK/2);
+    half2 * qs = aq_row + ib*(A16_QK/2);
 #pragma unroll
     for (int e = 0; e < E/4; ++e) {
         const int k = kbase + e;
         qs[4*k + 0 + off] = make_half2(__float2half(v[4*e + 0]), __float2half(v[4*e + 2]));
         qs[4*k + 2 + off] = make_half2(__float2half(v[4*e + 1]), __float2half(v[4*e + 3]));
     }
+}
+
+template <bool vec4>
+static __global__ void quantize_a16(
+        const float * __restrict__ x, half2 * __restrict__ aq, half2 * __restrict__ ads,
+        const int64_t s01, const int nblocks) {
+
+    constexpr int G = A16_QG;       // lanes per block
+    constexpr int E = A16_QK/G;     // elements per lane
+
+    const int tid = blockIdx.x*blockDim.x + threadIdx.x;
+    const int ib  = tid/G;          // block index within the row
+    const int l   = tid % G;        // lane within the block
+    const int row = blockIdx.y;
+    if (ib >= nblocks) {
+        return;
+    }
+
+    // ib is shared by all G lanes, so the tail drops out G lanes at a time.  G divides 32 and the
+    // block size is a multiple of 32, so a segment never straddles a warp and shuffle partners are
+    // always live.
+    const unsigned int gmask = ((1u << G) - 1) << ((threadIdx.x & (WARP_SIZE - 1)) & ~(G - 1));
+    const float * xp = x + (size_t) row*s01 + ib*A16_QK + l*E;
+    quantize_a16_block<vec4, G, E>(
+        xp, aq + (size_t) row*nblocks*(A16_QK/2), ads + (size_t) row*nblocks, ib, l, gmask);
+}
+
+template <bool vec4>
+static __global__ void quantize_a16_mmid(
+        const float * __restrict__ x, half2 * __restrict__ aq, half2 * __restrict__ ads,
+        const int64_t s11, const int64_t s12, const int ne11, const int nblocks) {
+
+    constexpr int G = A16_QG;
+    constexpr int E = A16_QK/G;
+
+    const int tid = blockIdx.x*blockDim.x + threadIdx.x;
+    const int ib  = tid/G;
+    const int l   = tid % G;
+    const int r   = blockIdx.y;
+    if (ib >= nblocks) {
+        return;
+    }
+
+    const unsigned int gmask = ((1u << G) - 1) << ((threadIdx.x & (WARP_SIZE - 1)) & ~(G - 1));
+    const int i11 = r % ne11;
+    const int i12 = r / ne11;
+    const float * xp = x + (size_t) i12*s12 + (size_t) i11*s11 + ib*A16_QK + l*E;
+    quantize_a16_block<vec4, G, E>(
+        xp, aq + (size_t) r*nblocks*(A16_QK/2), ads + (size_t) r*nblocks, ib, l, gmask);
 }
 
 // Inner loop structure and epilogue.
@@ -631,14 +663,112 @@ static __device__ __forceinline__ void a16_scale_min_k4(uint32_t s0, uint32_t s1
     mn = (float) m8;
 }
 
-template <int ncols_dst, int nwarps, int nrows_block = 8, int min_blocks_tpl = 0>
+// Accumulate one 8-weight sub-block pair (jA = 2*c4, jB = 2*c4 + 1) of one super-block row of Q4_K (144 B) or Q5_K (176 B).
+template <bool is_q5, int ncols_dst>
+static __device__ __forceinline__ void a16_k45_accum_row(
+        const char * __restrict__ xblk, const int c4, const int q8, const int jA, const int jB,
+        const half2 (&aA)[ncols_dst][4], const half2 (&aB)[ncols_dst][4],
+        const float (&ydA)[ncols_dst], const float (&ydB)[ncols_dst],
+        const float (&ysA)[ncols_dst], const float (&ysB)[ncols_dst],
+        const half2 magic_lo, const half2 magic_hi, float (&sumf_row)[ncols_dst]) {
+    // dm (half2) + 12 scale bytes = 16 bytes at a 16-aligned offset (144/176 % 16 == 0): one int4 transaction.
+    const int4 hdr = *(const int4 *) xblk;
+    const float2 dm = __half22float2(*(const half2 *) &hdr.x);
+    float scA, mnA, scB, mnB;
+    a16_scale_min_k4((uint32_t) hdr.y, (uint32_t) hdr.z, (uint32_t) hdr.w, jA, scA, mnA);
+    a16_scale_min_k4((uint32_t) hdr.y, (uint32_t) hdr.z, (uint32_t) hdr.w, jB, scB, mnB);
+    const float DA = dm.x*scA, MA = dm.y*mnA;
+    const float DB = dm.x*scB, MB = dm.y*mnB;
+
+    constexpr int qs_off = is_q5 ? 48 : 16;
+    const uint2 wq = *(const uint2 *) (xblk + qs_off + c4*32 + q8*8);
+    [[maybe_unused]] uint2 wh = make_uint2(0u, 0u);
+    if constexpr (is_q5) {
+        wh = *(const uint2 *) (xblk + 16 + q8*8);
+    }
+    half2 wlo[4], whi[4];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t w32  = k == 0 ? wq.x : wq.y;
+        const uint32_t w32s = w32 >> 8;
+        uint32_t t0, t1, t2, t3;
+        if constexpr (is_q5) {
+            const uint32_t hs = (k == 0 ? wh.x : wh.y) >> (2*c4);
+            uint32_t mA02, mB02, mA13, mB13;
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(mA02) : "r"(hs << 4), "n"(0x00100010), "n"(0x64006400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(mB02) : "r"(hs << 7), "n"(0x01000100), "n"(0x54005400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(mA13) : "r"(hs >> 4), "n"(0x00100010), "n"(0x64006400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(mB13) : "r"(hs >> 1), "n"(0x01000100), "n"(0x54005400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t0)   : "r"(w32),     "n"(0x000f000f), "r"(mA02));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t1)   : "r"(w32),     "n"(0x00f000f0), "r"(mB02));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t2)   : "r"(w32s),    "n"(0x000f000f), "r"(mA13));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t3)   : "r"(w32s),    "n"(0x00f000f0), "r"(mB13));
+        } else {
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t0) : "r"(w32),  "n"(0x000f000f), "n"(0x64006400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t1) : "r"(w32),  "n"(0x00f000f0), "n"(0x54005400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t2) : "r"(w32s), "n"(0x000f000f), "n"(0x64006400));
+            asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t3) : "r"(w32s), "n"(0x00f000f0), "n"(0x54005400));
+        }
+        wlo[2*k + 0] = __hsub2(*((const half2 *) &t0), magic_lo);
+        whi[2*k + 0] = __hsub2(*((const half2 *) &t1), magic_hi);
+        wlo[2*k + 1] = __hsub2(*((const half2 *) &t2), magic_lo);
+        whi[2*k + 1] = __hsub2(*((const half2 *) &t3), magic_hi);
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        half2 sA = make_half2(0.0f, 0.0f);
+        half2 sB = make_half2(0.0f, 0.0f);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            sA = __hfma2(wlo[c], aA[j][c], sA);
+            sB = __hfma2(whi[c], aB[j][c], sB);
+        }
+        const float afA = __half2float(__hadd(__low2half(sA), __high2half(sA)));
+        const float afB = __half2float(__hadd(__low2half(sB), __high2half(sB)));
+        sumf_row[j] += ydA[j]*(DA*afA - MA*ysA[j]) + ydB[j]*(DB*afB - MB*ysB[j]);
+    }
+}
+
+template <int ncols_dst>
+static __device__ __forceinline__ void a16_k45_load_act_row(
+        const half2 * __restrict__ aq_row, const half2 * __restrict__ ads_row,
+        const int sb_base, const int q8, const int jA, const int jB, const int col,
+        half2 (&aA)[ncols_dst][4], half2 (&aB)[ncols_dst][4],
+        float (&ydA)[ncols_dst], float (&ydB)[ncols_dst],
+        float (&ysA)[ncols_dst], float (&ysB)[ncols_dst]) {
+    const int m0 = 2*q8;
+    int slot[4];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int m = m0 + k;
+        slot[2*k + 0] = m < 4 ? 4*m     : 4*(m - 4) + 1;
+        slot[2*k + 1] = m < 4 ? 4*m + 2 : 4*(m - 4) + 3;
+    }
+    const half2 * apA = aq_row  + (sb_base + jA)*16;
+    const half2 * apB = aq_row  + (sb_base + jB)*16;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        aA[col][c] = apA[slot[c]];
+        aB[col][c] = apB[slot[c]];
+    }
+    const half2 dsA = ads_row[sb_base + jA];
+    const half2 dsB = ads_row[sb_base + jB];
+    ydA[col] = __low2float(dsA);
+    ydB[col] = __low2float(dsB);
+    ysA[col] = __high2float(dsA)*0.25f;
+    ysB[col] = __high2float(dsB)*0.25f;
+}
+
+template <bool is_q5, int ncols_dst, int nwarps, int nrows_block = 8, int min_blocks_tpl = 0>
 static __global__ void __launch_bounds__(WARP_SIZE*nwarps,
-        min_blocks_tpl != 0 ? min_blocks_tpl : (ncols_dst >= 6 ? 2 : 4)*(A16_NWARPS/nwarps))
-mul_mat_vec_q4_K_a16(
+        min_blocks_tpl != 0 ? min_blocks_tpl : (ncols_dst >= 5 ? 2 : 4)*(A16_NWARPS/nwarps))
+mul_mat_vec_k45_a16(
         const void * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
-        float * __restrict__ dst, const int nsuper, const int stride_row_super,
+        float * __restrict__ dst, const int nsuper, const int nrows, const int stride_row_bytes,
         const int stride_col_aq, const int stride_col_ads, const int stride_col_dst) {
 #if defined(FP16_AVAILABLE)
+    constexpr int blk_bytes = is_q5 ? 176 : 144;
     const int row0     = blockIdx.x*nrows_block;
     const int tid      = threadIdx.x + threadIdx.y*WARP_SIZE;
     const int nthreads = WARP_SIZE*nwarps;
@@ -646,106 +776,36 @@ mul_mat_vec_q4_K_a16(
     const half2 magic_lo = __float2half2_rn(1024.0f);
     const half2 magic_hi = __float2half2_rn(  64.0f);
 
-    float sumf[ncols_dst][nrows_block] = {{0.0f}};
+    float sumf[nrows_block][ncols_dst] = {{0.0f}};
 
-    const char * const xbase = (const char *) vx + (size_t) row0*stride_row_super*144;
-    int rowoff[nrows_block];
-#pragma unroll
-    for (int i = 0; i < nrows_block; ++i) {
-        rowoff[i] = i*stride_row_super*144;
-    }
+    const int nvalid = nrows - row0;
+    const char * const xbase = (const char *) vx + (size_t) row0*stride_row_bytes;
 
-    // one iteration = 8 bytes of one 32-byte chunk = 8 weights of sub-block A (low nibbles)
-    // and 8 of sub-block B (high nibbles).  16 iterations cover a 256-weight super-block.
     const int niter = nsuper*16;
     for (int t = tid; t < niter; t += nthreads) {
-        const int sblk = t >> 4;          // super-block
-        const int rem  = t & 15;
-        const int c4   = rem >> 2;        // 32-byte chunk in the super-block (sub pair 2c4, 2c4+1)
-        const int q8   = rem & 3;         // 8-byte quarter of the chunk
-        const int jA   = 2*c4;
-        const int jB   = 2*c4 + 1;
-        const int koff = sblk*144 + 16 + c4*32 + q8*8;
-        const int sb_base = sblk*8;       // global 32-weight sub-block index of j=0
+        const int sblk    = t >> 4;
+        const int rem     = t & 15;
+        const int c4      = rem >> 2;
+        const int q8      = rem & 3;
+        const int jA      = 2*c4;
+        const int jB      = 2*c4 + 1;
+        const int sb_base = sblk*8;
 
-        // Activations for this iteration's two weight quads.  quantize_a16 stores each
-        // 32-weight block as half2 pairs (p, p+2) / (p+1, p+3), with plain positions < 16 in
-        // slots 4m+0 / 4m+2 and positions >= 16 in slots 4m'+1 / 4m'+3 -- the order the Q4_1
-        // LOP3 outputs want.  Q4_K's low and high nibbles sit at the SAME byte positions of
-        // their respective sub-blocks, so the same slot map serves both.
-        const int m0 = 2*q8;                       // weight quad of k=0; k=1 uses m0+1
-        int slot[4];                               // {k0.s0, k0.s1, k1.s0, k1.s1}
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int m = m0 + k;
-            slot[2*k + 0] = m < 4 ? 4*m     : 4*(m - 4) + 1;
-            slot[2*k + 1] = m < 4 ? 4*m + 2 : 4*(m - 4) + 3;
-        }
         half2 aA[ncols_dst][4], aB[ncols_dst][4];
         float ydA[ncols_dst], ydB[ncols_dst], ysA[ncols_dst], ysB[ncols_dst];
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
-            const half2 * apA = aq + (size_t) j*stride_col_aq + (sb_base + jA)*16;
-            const half2 * apB = aq + (size_t) j*stride_col_aq + (sb_base + jB)*16;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                aA[j][c] = apA[slot[c]];
-                aB[j][c] = apB[slot[c]];
-            }
-            const half2 dsA = ads[j*stride_col_ads + sb_base + jA];
-            const half2 dsB = ads[j*stride_col_ads + sb_base + jB];
-            // each sub-block's activations were quantized with its OWN amax, so the two dot
-            // products carry different scales and must be rescaled separately.  Each iteration
-            // covers a QUARTER of each 32-weight sub-block (8 weights), so the per-sub-block
-            // min-term is scaled by 1/4 (Q4_1's half-block loop uses 1/2).
-            ydA[j] = __low2float(dsA);
-            ydB[j] = __low2float(dsB);
-            ysA[j] = __high2float(dsA)*0.25f;
-            ysB[j] = __high2float(dsB)*0.25f;
+            a16_k45_load_act_row<ncols_dst>(
+                aq + (size_t) j*stride_col_aq, ads + (size_t) j*stride_col_ads,
+                sb_base, q8, jA, jB, j, aA, aB, ydA, ydB, ysA, ysB);
         }
 
 #pragma unroll
         for (int i = 0; i < nrows_block; ++i) {
-            // dm (half2) + 12 scale bytes = 16 bytes at a 16-aligned offset (144 % 16 == 0):
-            // one int4 transaction, all extraction in registers.
-            const int4 hdr = *(const int4 *) (xbase + (rowoff[i] + sblk*144));
-            const float2 dm = __half22float2(*(const half2 *) &hdr.x);
-            float scA, mnA, scB, mnB;
-            a16_scale_min_k4((uint32_t) hdr.y, (uint32_t) hdr.z, (uint32_t) hdr.w, jA, scA, mnA);
-            a16_scale_min_k4((uint32_t) hdr.y, (uint32_t) hdr.z, (uint32_t) hdr.w, jB, scB, mnB);
-            const float DA = dm.x*scA, MA = dm.y*mnA;
-            const float DB = dm.x*scB, MB = dm.y*mnB;
-
-            const int * wq = (const int *) (xbase + (rowoff[i] + koff));
-            half2 wlo[4], whi[4];
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int w32  = wq[k];
-                const int w32s = w32 >> 8;
-                int t0, t1, t2, t3;
-                asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t0) : "r"(w32),  "n"(0x000f000f), "n"(0x64006400));
-                asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t1) : "r"(w32),  "n"(0x00f000f0), "n"(0x54005400));
-                asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t2) : "r"(w32s), "n"(0x000f000f), "n"(0x64006400));
-                asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t3) : "r"(w32s), "n"(0x00f000f0), "n"(0x54005400));
-                wlo[2*k + 0] = __hsub2(*((const half2 *) &t0), magic_lo);
-                whi[2*k + 0] = __hsub2(*((const half2 *) &t1), magic_hi);
-                wlo[2*k + 1] = __hsub2(*((const half2 *) &t2), magic_lo);
-                whi[2*k + 1] = __hsub2(*((const half2 *) &t3), magic_hi);
-            }
-
-#pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
-                half2 sA = make_half2(0.0f, 0.0f);
-                half2 sB = make_half2(0.0f, 0.0f);
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    sA = __hfma2(wlo[c], aA[j][c], sA);
-                    sB = __hfma2(whi[c], aB[j][c], sB);
-                }
-                const float afA = __half2float(__hadd(__low2half(sA), __high2half(sA)));
-                const float afB = __half2float(__hadd(__low2half(sB), __high2half(sB)));
-                sumf[j][i] += ydA[j]*(DA*afA - MA*ysA[j]) + ydB[j]*(DB*afB - MB*ysB[j]);
-            }
+            const int ri_off = (i < nvalid ? i : nvalid - 1)*stride_row_bytes;
+            a16_k45_accum_row<is_q5, ncols_dst>(
+                xbase + (size_t) ri_off + (size_t) sblk*blk_bytes,
+                c4, q8, jA, jB, aA, aB, ydA, ydB, ysA, ysB, magic_lo, magic_hi, sumf[i]);
         }
     }
 
@@ -754,9 +814,9 @@ mul_mat_vec_q4_K_a16(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < nrows_block; ++i) {
-                const float v = warp_reduce_sum(sumf[j][i]);
-                if (threadIdx.x == (unsigned) (i % WARP_SIZE)) {
-                    dst[j*stride_col_dst + row0 + i] = v;
+                const float v = warp_reduce_sum(sumf[i][j]);
+                if (threadIdx.x == (unsigned) (i % WARP_SIZE) && row0 + i < nrows) {
+                    dst[(size_t) j*stride_col_dst + row0 + i] = v;
                 }
             }
         }
@@ -766,54 +826,283 @@ mul_mat_vec_q4_K_a16(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < nrows_block; ++i) {
-                const float v = warp_reduce_sum(sumf[j][i]);
+                const float v = warp_reduce_sum(sumf[i][j]);
                 if (threadIdx.x == 0) {
                     tmp[threadIdx.y][j][i] = v;
                 }
             }
         }
         __syncthreads();
-        if (threadIdx.y == 0) {
+        if (threadIdx.y != 0) {
+            return;
+        }
 #pragma unroll
-            for (int j = 0; j < ncols_dst; ++j) {
+        for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-                for (int i = 0; i < nrows_block; ++i) {
+            for (int i = 0; i < nrows_block; ++i) {
+                if (threadIdx.x == (unsigned) (i % WARP_SIZE) && row0 + i < nrows) {
                     float v = 0.0f;
 #pragma unroll
                     for (int w = 0; w < nwarps; ++w) {
                         v += tmp[w][j][i];
                     }
-                    if (threadIdx.x == 0) {
-                        dst[j*stride_col_dst + row0 + i] = v;
-                    }
+                    dst[(size_t) j*stride_col_dst + row0 + i] = v;
                 }
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(vx, aq, ads, dst, nsuper, stride_row_super, stride_col_aq, stride_col_ads, stride_col_dst);
+    GGML_UNUSED_VARS(vx, aq, ads, dst, nsuper, nrows, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst);
     NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
 }
 
-template <int ncols_dst>
-static void launch_a16_q4k(
+// Fast path for nsuper == 1 (K = 256, e.g., tensor-parallel Qwen4 ffn_down_exps):
+// splits one warp into two 16-lane half-warps, each computing 8 rows across 16 iterations in 1 pass.
+template <bool is_q5, int nrows_block = 8>
+static __global__ void __launch_bounds__(WARP_SIZE, 16)
+mul_mat_vec_k45_mmid_ns1_a16(
+        const void * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int nrows, const int ne02,
+        const int64_t stride_row_bytes, const int64_t stride_expert_bytes,
+        const int ne11, const int n_used, const int si1,
+        const int stride_col_aq, const int stride_col_ads,
+        const int stride_channel_dst, const int64_t stride_col_dst) {
+#if defined(FP16_AVAILABLE)
+    const int c     = blockIdx.y;
+    const int t_tok = c / n_used;
+    const int s     = c % n_used;
+    const int e     = ids[t_tok*si1 + s];
+
+    const int tid   = threadIdx.x;
+    const int half  = tid >> 4;
+    const int rem   = tid & 15;
+    const int row0  = blockIdx.x*(2*nrows_block) + half*nrows_block;
+
+    float * const out = dst + (size_t) t_tok*stride_col_dst + (size_t) s*stride_channel_dst;
+    if (e < 0) {
+        if (rem < nrows_block && row0 + rem < nrows) {
+            out[row0 + rem] = 0.0f;
+        }
+        return;
+    }
+    if (e >= ne02) {
+        return;
+    }
+
+    const half2 magic_lo = __float2half2_rn(1024.0f);
+    const half2 magic_hi = __float2half2_rn(  64.0f);
+
+    const int c4 = rem >> 2;
+    const int q8 = rem & 3;
+    const int jA = 2*c4;
+    const int jB = 2*c4 + 1;
+
+    const int r = t_tok*ne11 + (s % ne11);
+    half2 aA[1][4], aB[1][4];
+    float ydA[1], ydB[1], ysA[1], ysB[1];
+    a16_k45_load_act_row<1>(
+        aq + (size_t) r*stride_col_aq, ads + (size_t) r*stride_col_ads,
+        0, q8, jA, jB, 0, aA, aB, ydA, ydB, ysA, ysB);
+
+    const int ri_base = row0 < nrows ? row0 : nrows - 1;
+    const char * const xbase = (const char *) vx + (size_t) e*stride_expert_bytes + (size_t) ri_base*stride_row_bytes;
+
+    float sumf[nrows_block][1] = {{0.0f}};
+#pragma unroll
+    for (int i = 0; i < nrows_block; ++i) {
+        const int ri = row0 + i < nrows ? row0 + i : nrows - 1;
+        a16_k45_accum_row<is_q5, 1>(
+            xbase + (size_t) (ri - ri_base)*stride_row_bytes,
+            c4, q8, jA, jB, aA, aB, ydA, ydB, ysA, ysB, magic_lo, magic_hi, sumf[i]);
+    }
+
+#pragma unroll
+    for (int i = 0; i < nrows_block; ++i) {
+        float v = sumf[i][0];
+        v += __shfl_xor_sync(0xffffffffu, v, 8, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 4, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 2, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 1, 16);
+        if (rem == i && row0 + i < nrows) {
+            out[row0 + i] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, aq, ads, ids, dst, nrows, ne02, stride_row_bytes, stride_expert_bytes, ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+template <bool is_q5, int nwarps, int nrows_block = 8>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps, 4*(A16_NWARPS/nwarps))
+mul_mat_vec_k45_mmid_a16(
+        const void * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int nsuper, const int nrows, const int ne02,
+        const int64_t stride_row_bytes, const int64_t stride_expert_bytes,
+        const int ne11, const int n_used, const int si1,
+        const int stride_col_aq, const int stride_col_ads,
+        const int stride_channel_dst, const int64_t stride_col_dst) {
+#if defined(FP16_AVAILABLE)
+    constexpr int blk_bytes = is_q5 ? 176 : 144;
+    const int c     = blockIdx.y;
+    const int t_tok = c / n_used;
+    const int s     = c % n_used;
+    const int e     = ids[t_tok*si1 + s];
+    const int row0  = blockIdx.x*nrows_block;
+
+    float * const out = dst + (size_t) t_tok*stride_col_dst + (size_t) s*stride_channel_dst;
+    if (e < 0) {
+        if (threadIdx.y == 0 && threadIdx.x < (unsigned) nrows_block && row0 + (int) threadIdx.x < nrows) {
+            out[row0 + threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    if (e >= ne02) {
+        return;
+    }
+
+    const int tid      = threadIdx.x + threadIdx.y*WARP_SIZE;
+    const int nthreads = WARP_SIZE*nwarps;
+    const int r        = t_tok*ne11 + (s % ne11);
+
+    const half2 magic_lo = __float2half2_rn(1024.0f);
+    const half2 magic_hi = __float2half2_rn(  64.0f);
+
+    float sumf[nrows_block][1] = {{0.0f}};
+
+    const char * const xbase = (const char *) vx + (size_t) e*stride_expert_bytes + (size_t) row0*stride_row_bytes;
+    int rowoff[nrows_block];
+#pragma unroll
+    for (int i = 0; i < nrows_block; ++i) {
+        const int ri = row0 + i < nrows ? row0 + i : nrows - 1;
+        rowoff[i] = (ri - row0)*(int) stride_row_bytes;
+    }
+
+    const half2 * const aq_r  = aq  + (size_t) r*stride_col_aq;
+    const half2 * const ads_r = ads + (size_t) r*stride_col_ads;
+
+    const int niter = nsuper*16;
+    for (int t = tid; t < niter; t += nthreads) {
+        const int sblk    = t >> 4;
+        const int rem     = t & 15;
+        const int c4      = rem >> 2;
+        const int q8      = rem & 3;
+        const int jA      = 2*c4;
+        const int jB      = 2*c4 + 1;
+        const int sb_base = sblk*8;
+
+        half2 aA[1][4], aB[1][4];
+        float ydA[1], ydB[1], ysA[1], ysB[1];
+        a16_k45_load_act_row<1>(aq_r, ads_r, sb_base, q8, jA, jB, 0, aA, aB, ydA, ydB, ysA, ysB);
+
+#pragma unroll
+        for (int i = 0; i < nrows_block; ++i) {
+            a16_k45_accum_row<is_q5, 1>(
+                xbase + (size_t) rowoff[i] + (size_t) sblk*blk_bytes,
+                c4, q8, jA, jB, aA, aB, ydA, ydB, ysA, ysB, magic_lo, magic_hi, sumf[i]);
+        }
+    }
+
+    if constexpr (nwarps == 1) {
+#pragma unroll
+        for (int i = 0; i < nrows_block; ++i) {
+            const float v = warp_reduce_sum(sumf[i][0]);
+            if (threadIdx.x == (unsigned) (i % WARP_SIZE) && row0 + i < nrows) {
+                out[row0 + i] = v;
+            }
+        }
+    } else {
+        __shared__ float tmp[nwarps][nrows_block];
+#pragma unroll
+        for (int i = 0; i < nrows_block; ++i) {
+            const float v = warp_reduce_sum(sumf[i][0]);
+            if (threadIdx.x == 0) {
+                tmp[threadIdx.y][i] = v;
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y != 0) {
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < nrows_block; ++i) {
+            if (threadIdx.x == (unsigned) (i % WARP_SIZE) && row0 + i < nrows) {
+                float v = 0.0f;
+#pragma unroll
+                for (int w = 0; w < nwarps; ++w) {
+                    v += tmp[w][i];
+                }
+                out[row0 + i] = v;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, aq, ads, ids, dst, nsuper, nrows, ne02, stride_row_bytes, stride_expert_bytes, ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+template <bool is_q5, int ncols_dst>
+static void launch_a16_k45(
         const void * vx, const half2 * aq, const half2 * ads, float * dst, const int nsuper,
-        const int nrows, const int stride_row_super, const int stride_col_aq, const int stride_col_ads,
+        const int nrows, const int stride_row_bytes, const int stride_col_aq, const int stride_col_ads,
         const int stride_col_dst, cudaStream_t stream) {
-    const dim3 grid(nrows/8, 1, 1);
-    switch (a16_pick_nwarps(nsuper*8, nrows/8)) {
+    const int  ngrid = (nrows + 7)/8;
+    const dim3 grid(ngrid, 1, 1);
+    switch (a16_pick_nwarps(nsuper*8, ngrid)) {
         case 1:
-            mul_mat_vec_q4_K_a16<ncols_dst, 1><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
-                vx, aq, ads, dst, nsuper, stride_row_super, stride_col_aq, stride_col_ads, stride_col_dst);
+            mul_mat_vec_k45_a16<is_q5, ncols_dst, 1><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                vx, aq, ads, dst, nsuper, nrows, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst);
             return;
         case 2:
-            mul_mat_vec_q4_K_a16<ncols_dst, 2><<<grid, dim3(WARP_SIZE, 2, 1), 0, stream>>>(
-                vx, aq, ads, dst, nsuper, stride_row_super, stride_col_aq, stride_col_ads, stride_col_dst);
+            mul_mat_vec_k45_a16<is_q5, ncols_dst, 2><<<grid, dim3(WARP_SIZE, 2, 1), 0, stream>>>(
+                vx, aq, ads, dst, nsuper, nrows, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst);
             return;
         default:
-            mul_mat_vec_q4_K_a16<ncols_dst, A16_NWARPS><<<grid, dim3(WARP_SIZE, A16_NWARPS, 1), 0, stream>>>(
-                vx, aq, ads, dst, nsuper, stride_row_super, stride_col_aq, stride_col_ads, stride_col_dst);
+            mul_mat_vec_k45_a16<is_q5, ncols_dst, A16_NWARPS><<<grid, dim3(WARP_SIZE, A16_NWARPS, 1), 0, stream>>>(
+                vx, aq, ads, dst, nsuper, nrows, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst);
+            return;
+    }
+}
+
+template <bool is_q5>
+static void launch_a16_mmid_k45(
+        const void * vx, const half2 * aq, const half2 * ads, const int32_t * ids, float * dst,
+        const int nsuper, const int nrows, const int ne02,
+        const int64_t stride_row_bytes, const int64_t stride_expert_bytes,
+        const int ne11, const int ne12, const int n_used, const int si1,
+        const int stride_col_aq, const int stride_col_ads,
+        const int stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+    const int npairs = ne12*n_used;
+    if (nsuper == 1) {
+        const dim3 grid((nrows + 15)/16, npairs, 1);
+        mul_mat_vec_k45_mmid_ns1_a16<is_q5><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+            vx, aq, ads, ids, dst, nrows, ne02, stride_row_bytes, stride_expert_bytes,
+            ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
+        return;
+    }
+    const int nblocks_row  = (nrows + 7)/8;
+    const int total_blocks = nblocks_row*npairs;
+    const int niter        = nsuper*16;
+    const int nw           = (niter >= 128 && total_blocks < 448) ? 4 :
+                             (niter >= 64  && total_blocks < 896) ? 2 : 1;
+    const dim3 grid(nblocks_row, npairs, 1);
+    switch (nw) {
+        case 4:
+            mul_mat_vec_k45_mmid_a16<is_q5, 4><<<grid, dim3(WARP_SIZE, 4, 1), 0, stream>>>(
+                vx, aq, ads, ids, dst, nsuper, nrows, ne02, stride_row_bytes, stride_expert_bytes,
+                ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
+            return;
+        case 2:
+            mul_mat_vec_k45_mmid_a16<is_q5, 2><<<grid, dim3(WARP_SIZE, 2, 1), 0, stream>>>(
+                vx, aq, ads, ids, dst, nsuper, nrows, ne02, stride_row_bytes, stride_expert_bytes,
+                ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
+            return;
+        default:
+            mul_mat_vec_k45_mmid_a16<is_q5, 1><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                vx, aq, ads, ids, dst, nsuper, nrows, ne02, stride_row_bytes, stride_expert_bytes,
+                ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_channel_dst, stride_col_dst);
             return;
     }
 }
@@ -880,14 +1169,21 @@ static inline int a16_next_pass(int64_t remaining) {
 bool ggml_cuda_mmvq_f16_sm60_supported(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * dst) {
-    if (ids) {
-        return false;
-    }
+    static const bool q5k_enabled    = getenv("GGML_CUDA_MMVQ_Q5K_SM60")       == nullptr || atoi(getenv("GGML_CUDA_MMVQ_Q5K_SM60"))       != 0;
+    static const bool q5k_n1_enabled = getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60")    != nullptr && atoi(getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60"))    != 0;
+    static const bool q4k_n1_enabled = getenv("GGML_CUDA_MMVQ_Q4K_N1_SM60")    != nullptr && atoi(getenv("GGML_CUDA_MMVQ_Q4K_N1_SM60"))    != 0;
+    static const bool mmid_k45_en    = getenv("GGML_CUDA_MMID_K45_SM60")       == nullptr || atoi(getenv("GGML_CUDA_MMID_K45_SM60"))       != 0;
+    static const bool mmid_k45_alln  = getenv("GGML_CUDA_MMID_K45_ALLN_SM60")  != nullptr && atoi(getenv("GGML_CUDA_MMID_K45_ALLN_SM60"))  != 0;
+
     const bool is_g64  = src0->type == GGML_TYPE_Q4_1_G64;
     const bool is_q4_1 = src0->type == GGML_TYPE_Q4_1 || is_g64;
     const bool is_q4_k = src0->type == GGML_TYPE_Q4_K;
+    const bool is_q5_k = src0->type == GGML_TYPE_Q5_K;
     const bool is_q8_0 = src0->type == GGML_TYPE_Q8_0;
-    if ((!is_q4_1 && !is_q4_k && !is_q8_0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    if ((!is_q4_1 && !is_q4_k && !is_q5_k && !is_q8_0) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (is_q5_k && !q5k_enabled) {
         return false;
     }
     // No DP4A but full-rate HFMA2 means GP100 only.  Everywhere else the generic kernel wins.
@@ -895,6 +1191,45 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
         return false;
     }
+    if (src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if (ids != nullptr) {
+        if (!mmid_k45_en || (!is_q4_k && !is_q5_k) || ggml_cuda_mmid_cold(dst) || ids->type != GGML_TYPE_I32) {
+            return false;
+        }
+        // Measured on P100: nsuper == 1 (K=256) wins 1.78-2.15x across all widths; nsuper >= 2 wins at n=1,
+        // while generic mul_mat_vec_q_moe wins on batched nsuper >= 2 (e.g. m=256 k=2048 at n=3: 24.7 vs 29.9 us).
+        if (!mmid_k45_alln && src0->ne[0] != 256 && dst->ne[2] != 1) {
+            return false;
+        }
+        if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
+            return false;
+        }
+        if (src0->ne[0] % 256 != 0 || src1->ne[0] != src0->ne[0] || dst->ne[0] != src0->ne[1]) {
+            return false;
+        }
+        if (src1->ne[2] != ids->ne[1] || dst->ne[1] != ids->ne[0] || dst->ne[2] != ids->ne[1]) {
+            return false;
+        }
+        if (dst->ne[2] > MMVQ_MAX_BATCH_SIZE || ids->ne[0]*ids->ne[1] > 65535) {
+            return false;
+        }
+        if (src0->nb[0] != ggml_type_size(src0->type) ||
+                src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0) {
+            return false;
+        }
+        if (ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0) {
+            return false;
+        }
+        if (src1->nb[1] % sizeof(float) != 0 || src1->nb[2] % sizeof(float) != 0 ||
+                dst->nb[1] % sizeof(float) != 0 || dst->nb[2] % sizeof(float) != 0) {
+            return false;
+        }
+        return true;
+    }
+
     // Channel/sample dims are left to the generic path; Q4_1 weights do not use them.
     // Exception: for Q4_1_G64, a [k, 1, nseq] activation against a 2-D weight is folded
     // into an nseq-column mat-vec (the recurrent-layer projections batch per sequence in
@@ -906,27 +1241,26 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
             (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
-    if (src0->ne[0] % A16_QK != 0 || src0->ne[1] % A16_ROWS != 0) {
+    if (src0->ne[0] % A16_QK != 0) {
         return false;
     }
-    // The Q4_K variant iterates 256-weight super-blocks and always uses the 8-row tile.
-    if (is_q4_k && (src0->ne[0] % 256 != 0 || src0->ne[1] % 8 != 0)) {
+    if (is_q4_1 && src0->ne[1] % A16_ROWS != 0) {
+        return false;
+    }
+    // The Q4_K / Q5_K variants iterate 256-weight super-blocks on 16-byte-aligned row strides.
+    if ((is_q4_k || is_q5_k) && (src0->ne[0] % 256 != 0 || src0->nb[0] != ggml_type_size(src0->type) ||
+            src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0)) {
         return false;
     }
     // The Q8_0 variant reads its 34-byte blocks through an aligned window, which needs an even
-    // number of blocks per row (a 4-byte row stride), and always uses the 8-row tile.
+    // number of blocks per row (a 4-byte row stride) and % 8 rows to saturate SMs (m=260 uses generic).
     if (is_q8_0 && (src0->ne[0] % 64 != 0 || src0->ne[1] % 8 != 0 || !ggml_is_contiguous(src0))) {
         return false;
     }
-    // Width 1 is limited by the DRAM read of the weights, so making the arithmetic free moves it
-    // by ~1%, while this path costs twice the activation bytes of int8 -- a measured net loss.
-    // Above width 8 the generic batched path takes over.
-    // Q4_1_G64 has no generic CUDA vec_dot, so this path also serves width 1 for it
-    // (measured ~-7%-class vs an int8 width-1 path on Q4_1; the byte saving offsets it).
     const int64_t eff_cols = src1->ne[1] == 1 && src1->ne[2] > 1 ? src1->ne[2] : src1->ne[1];
     const int64_t max_cols = g64_seq_fold ? 8 : A16_MAX_COLS;
-    // Q8_0 at width 1: the generic int8 kernel emulates DP4A and reaches only ~240 GB/s on GP100
-    if (eff_cols < (is_g64 || is_q8_0 ? 1 : 2) || eff_cols > max_cols) {
+    const int64_t min_cols = (is_g64 || is_q8_0 || (is_q5_k && q5k_n1_enabled) || (is_q4_k && q4k_n1_enabled)) ? 1 : 2;
+    if (eff_cols < min_cols || eff_cols > max_cols) {
         return false;
     }
     if (is_g64 && (src0->ne[0] % 64 != 0 || src0->ne[1] % 8 != 0)) {
@@ -940,23 +1274,26 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
 
 void ggml_cuda_mmvq_f16_sm60(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst) {
+        const ggml_tensor * ids, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
-    const int64_t ne00 = src0->ne[0];
-    const int64_t ne01 = src0->ne[1];
-    // seq->columns fold (see supported()): [k, 1, nseq] activations become nseq columns.
-    // Only Q4_1_G64 is ever dispatched here with ne[2] > 1.
-    const bool    seq_fold = src1->ne[1] == 1 && src1->ne[2] > 1;
-    const int64_t ne11     = seq_fold ? src1->ne[2] : src1->ne[1];
-    const int nblocks  = ne00/A16_QK;
+    const int64_t ne00    = src0->ne[0];
+    const int64_t ne01    = src0->ne[1];
+    const bool    is_mmid = ids != nullptr;
+    const bool    seq_fold = !is_mmid && src1->ne[1] == 1 && src1->ne[2] > 1;
+    const int64_t ne11    = is_mmid ? src1->ne[1] : (seq_fold ? src1->ne[2] : src1->ne[1]);
+    const int64_t ne12    = is_mmid ? src1->ne[2] : 1;
+    const int64_t nrows1  = ne11*ne12;
+    const int     nblocks = (int) (ne00/A16_QK);
 
     // Activations are quantized to half2 pairs plus a per-block (scale, sum) pair.  The sum lets
-    // the Q4_1 `m` term be applied once per block in the epilogue instead of per weight.
-    const size_t aq_size  = (size_t) ne11*nblocks*(A16_QK/2)*sizeof(half2);
-    const size_t ads_size = (size_t) ne11*nblocks*sizeof(half2);
+    // the Q4_1 / K-quant `m` term be applied once per block in the epilogue instead of per weight.
+    const size_t aq_size  = (size_t) nrows1*nblocks*(A16_QK/2)*sizeof(half2);
+    const size_t ads_size = (size_t) nrows1*nblocks*sizeof(half2);
 
-    const int64_t s11 = (seq_fold ? src1->nb[2] : src1->nb[1])/ggml_type_size(src1->type);
+    const int64_t s11 = is_mmid ? src1->nb[1]/ggml_type_size(src1->type)
+                                : (seq_fold ? src1->nb[2] : src1->nb[1])/ggml_type_size(src1->type);
+    const int64_t s12 = is_mmid ? src1->nb[2]/ggml_type_size(src1->type) : 0;
 
     // Gate and up projections consume the same activation tensor back to back; cache the
     // quantized form so the second mat-vec skips the quantize launch (see common.cuh).
@@ -977,7 +1314,9 @@ void ggml_cuda_mmvq_f16_sm60(
                      ctx.a16_cache_ads_size == ads_size &&
                      ctx.a16_cache_s[0]     == nblocks &&
                      ctx.a16_cache_s[1]     == ne11 &&
-                     ctx.a16_cache_s[2]     == s11;
+                     ctx.a16_cache_s[2]     == ne12 &&
+                     ctx.a16_cache_s[3]     == s11 &&
+                     ctx.a16_cache_s[4]     == s12;
 
     if (hit) {
         aq  = (half2 *) ctx.a16_cache_mem;
@@ -990,25 +1329,35 @@ void ggml_cuda_mmvq_f16_sm60(
             ctx.retire_mem(ctx.a16_cache_mem, ctx.a16_cache_cap);
             ctx.a16_cache_clear();
             ggml_cuda_set_device(ctx.device);
-            CUDA_CHECK(cudaMalloc((void **) &ctx.a16_cache_mem, total_size));
-            ctx.a16_cache_cap = total_size;
+            // 2 MiB floor prevents cudaMalloc during pre-Volta CUDA graph captures across decode widths.
+            const size_t alloc_size = std::max(total_size, (size_t) (2*1024*1024));
+            CUDA_CHECK(cudaMalloc((void **) &ctx.a16_cache_mem, alloc_size));
+            ctx.a16_cache_cap = alloc_size;
         }
         aq  = (half2 *) ctx.a16_cache_mem;
         ads = (half2 *) (ctx.a16_cache_mem + aq_size);
     }
 
     if (!hit) {
-        const int nthreads = nblocks*A16_QG;
-        const dim3 grid((nthreads + A16_QBLOCK - 1)/A16_QBLOCK, ne11, 1);
-        // src1 need not be contiguous, so use float4 loads only when each row starts on a
-        // 16-byte boundary; the scalar fallback costs ~0.5 us at these sizes.
-        const bool vec4 = s11 % 4 == 0 && ((uintptr_t) src1->data) % 16 == 0;
-        if (vec4) {
-            quantize_a16<true> <<<grid, A16_QBLOCK, 0, stream>>>(
-                (const float *) src1->data, aq, ads, s11, nblocks);
+        const int  nthreads = nblocks*A16_QG;
+        const dim3 grid((nthreads + A16_QBLOCK - 1)/A16_QBLOCK, (int) nrows1, 1);
+        const bool vec4 = s11 % 4 == 0 && (!is_mmid || s12 % 4 == 0) && ((uintptr_t) src1->data) % 16 == 0;
+        if (is_mmid) {
+            if (vec4) {
+                quantize_a16_mmid<true> <<<grid, A16_QBLOCK, 0, stream>>>(
+                    (const float *) src1->data, aq, ads, s11, s12, (int) ne11, nblocks);
+            } else {
+                quantize_a16_mmid<false><<<grid, A16_QBLOCK, 0, stream>>>(
+                    (const float *) src1->data, aq, ads, s11, s12, (int) ne11, nblocks);
+            }
         } else {
-            quantize_a16<false><<<grid, A16_QBLOCK, 0, stream>>>(
-                (const float *) src1->data, aq, ads, s11, nblocks);
+            if (vec4) {
+                quantize_a16<true> <<<grid, A16_QBLOCK, 0, stream>>>(
+                    (const float *) src1->data, aq, ads, s11, nblocks);
+            } else {
+                quantize_a16<false><<<grid, A16_QBLOCK, 0, stream>>>(
+                    (const float *) src1->data, aq, ads, s11, nblocks);
+            }
         }
         if (cacheable) {
             ctx.a16_cache_src1     = src1;
@@ -1018,27 +1367,52 @@ void ggml_cuda_mmvq_f16_sm60(
             ctx.a16_cache_ads_size = ads_size;
             ctx.a16_cache_s[0]     = nblocks;
             ctx.a16_cache_s[1]     = ne11;
-            ctx.a16_cache_s[2]     = s11;
+            ctx.a16_cache_s[2]     = ne12;
+            ctx.a16_cache_s[3]     = s11;
+            ctx.a16_cache_s[4]     = s12;
         }
     }
 
+    const int stride_col_aq  = nblocks*(A16_QK/2);
+    const int stride_col_ads = nblocks;
+
+    if (is_mmid) {
+        const int     nsuper             = (int) (ne00/256);
+        const int     n_used             = (int) ids->ne[0];
+        const int     si1                = (int) (ids->nb[1]/sizeof(int32_t));
+        const int     stride_channel_dst = (int) (dst->nb[1]/sizeof(float));
+        const int64_t stride_col_dst     = (int64_t) (dst->nb[2]/sizeof(float));
+        if (src0->type == GGML_TYPE_Q5_K) {
+            launch_a16_mmid_k45<true>(
+                src0->data, aq, ads, (const int32_t *) ids->data, (float *) dst->data,
+                nsuper, (int) ne01, (int) src0->ne[2], (int64_t) src0->nb[1], (int64_t) src0->nb[2],
+                (int) ne11, (int) ne12, n_used, si1, stride_col_aq, stride_col_ads,
+                stride_channel_dst, stride_col_dst, stream);
+        } else {
+            launch_a16_mmid_k45<false>(
+                src0->data, aq, ads, (const int32_t *) ids->data, (float *) dst->data,
+                nsuper, (int) ne01, (int) src0->ne[2], (int64_t) src0->nb[1], (int64_t) src0->nb[2],
+                (int) ne11, (int) ne12, n_used, si1, stride_col_aq, stride_col_ads,
+                stride_channel_dst, stride_col_dst, stream);
+        }
+        return;
+    }
+
     if (src0->type == GGML_TYPE_Q4_1_G64) {
-        const int  ne11_eff = (int) ne11;
-        const int stride_row_g  = (int) (src0->nb[1]);       // BYTES per row; kernel offsets are byte-based via rowoff
-        const int stride_col_aqg  = nblocks*(A16_QK/2);
-        const int stride_col_adsg = nblocks;
+        const int ne11_eff        = (int) ne11;
+        const int stride_row_g    = (int) (src0->nb[1]);
         const int stride_col_dstg = seq_fold ? (int) (dst->nb[2]/ggml_type_size(dst->type))
                                              : (int) (dst->nb[1]/ggml_type_size(dst->type));
         for (int64_t c0 = 0; c0 < ne11_eff; ) {
             const int n = ne11_eff == 1 ? 1 : a16_next_pass(ne11_eff - c0);
-            const half2 * aq_c  = aq  + c0*stride_col_aqg;
-            const half2 * ads_c = ads + c0*stride_col_adsg;
+            const half2 * aq_c  = aq  + c0*stride_col_aq;
+            const half2 * ads_c = ads + c0*stride_col_ads;
             float *       dst_c = (float *) dst->data + c0*stride_col_dstg;
             switch (n) {
 #define A16_G64_CASE(N)                                                                            \
                 case N:                                                                            \
                     launch_a16_g64<N>(src0->data, aq_c, ads_c, dst_c, nblocks, ne01,               \
-                            stride_row_g, stride_col_aqg, stride_col_adsg, stride_col_dstg, stream); \
+                            stride_row_g, stride_col_aq, stride_col_ads, stride_col_dstg, stream); \
                     break;
                 A16_G64_CASE(1) A16_G64_CASE(2) A16_G64_CASE(3) A16_G64_CASE(4)
                 A16_G64_CASE(5) A16_G64_CASE(6) A16_G64_CASE(7) A16_G64_CASE(8)
@@ -1051,10 +1425,8 @@ void ggml_cuda_mmvq_f16_sm60(
         return;
     }
 
-    const int stride_row_x   = ne00/ggml_blck_size(src0->type);
-    const int stride_col_aq  = nblocks*(A16_QK/2);
-    const int stride_col_ads = nblocks;
-    const int stride_col_dst = dst->nb[1]/ggml_type_size(dst->type);
+    const int stride_row_x   = (int) (ne00/ggml_blck_size(src0->type));
+    const int stride_col_dst = (int) (dst->nb[1]/ggml_type_size(dst->type));
 
     if (src0->type == GGML_TYPE_Q8_0) {
         const int stride_row_bytes = (int) src0->nb[1];
@@ -1081,26 +1453,33 @@ void ggml_cuda_mmvq_f16_sm60(
         return;
     }
 
-    if (src0->type == GGML_TYPE_Q4_K) {
-        const int nsuper           = ne00/256;
-        const int stride_row_super = (int) (src0->nb[1]/144);   // super-blocks per row stride
+    if (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) {
+        const bool is_q5            = src0->type == GGML_TYPE_Q5_K;
+        const int  nsuper           = (int) (ne00/256);
+        const int  stride_row_bytes = (int) src0->nb[1];
         for (int64_t c0 = 0; c0 < ne11; ) {
             const int n = a16_next_pass(ne11 - c0);
             const half2 * aq_c  = aq  + c0*stride_col_aq;
             const half2 * ads_c = ads + c0*stride_col_ads;
             float *       dst_c = (float *) dst->data + c0*stride_col_dst;
             switch (n) {
-#define A16_K_CASE(N)                                                                             \
-                case N:                                                                           \
-                    launch_a16_q4k<N>(src0->data, aq_c, ads_c, dst_c, nsuper,                     \
-                            ne01, stride_row_super, stride_col_aq, stride_col_ads, stride_col_dst, \
-                            stream);                                                              \
+#define A16_K_CASE(N)                                                                                     \
+                case N:                                                                                   \
+                    if (is_q5) {                                                                          \
+                        launch_a16_k45<true, N>(src0->data, aq_c, ads_c, dst_c, nsuper,                   \
+                                ne01, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst,    \
+                                stream);                                                                  \
+                    } else {                                                                              \
+                        launch_a16_k45<false, N>(src0->data, aq_c, ads_c, dst_c, nsuper,                  \
+                                ne01, stride_row_bytes, stride_col_aq, stride_col_ads, stride_col_dst,    \
+                                stream);                                                                  \
+                    }                                                                                     \
                     break;
-                A16_K_CASE(2) A16_K_CASE(3) A16_K_CASE(4)
+                A16_K_CASE(1) A16_K_CASE(2) A16_K_CASE(3) A16_K_CASE(4)
                 A16_K_CASE(5) A16_K_CASE(6) A16_K_CASE(7) A16_K_CASE(8)
 #undef A16_K_CASE
                 default:
-                    GGML_ABORT("unsupported width for the sm_60 Q4_K mat-vec");
+                    GGML_ABORT("unsupported width for the sm_60 Q4_K/Q5_K mat-vec");
             }
             c0 += n;
         }

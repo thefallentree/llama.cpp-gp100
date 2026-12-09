@@ -366,12 +366,18 @@ IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l
     const uint32_t dadd = (uint32_t) (32.0f*IQ1M_DELTA)*0x01010101u;
     const float    bias = 1.0f + IQ1M_DELTA;
     float sum = 0.0f;
+    const bool aligned8 = ((uintptr_t) row & 7u) == 0;
     for (int sb = 0; sb < nsb; ++sb) {
-        const uint32_t s01 = iq_ld32(blk + 48);
-        const uint32_t s23 = iq_ld32(blk + 52);
+        const uint2    sc2 = aligned8 ? *(const uint2 *) (blk + 48) : make_uint2(iq_ld32(blk + 48), iq_ld32(blk + 52));
+        const uint32_t s01 = sc2.x;
+        const uint32_t s23 = sc2.y;
         const uint32_t d16 = ((s01 >> 12) & 0x000Fu) | ((s01 >> 24) & 0x00F0u) | ((s23 >> 4) & 0x0F00u) | ((s23 >> 16) & 0xF000u);
         const float    d   = __half22float2(kq_h2(d16)).x;
-        const uint32_t scw = (uint32_t) *((const uint16_t *) (blk + 48 + 2*l));   // the scales of ib32 2l, 2l + 1
+        // scales of ib32 2l, 2l + 1: 16 bits starting at 48 + 2*l
+        const uint32_t scw = aligned8 ? (((l < 2 ? s01 : s23) >> (16*(l & 1))) & 0xFFFFu)
+                                      : (uint32_t) *((const uint16_t *) (blk + 48 + 2*l));
+        const uint2    qw2 = aligned8 ? *(const uint2 *) (blk + 8*l) : make_uint2(0u, 0u);
+        const uint32_t qh2 = aligned8 ? *(const uint32_t *) (blk + 32 + 4*l) : 0u;
         const uint4    xp0 = ((const uint4 *) (rec + 512))[p0];
         const uint4    xp1 = ((const uint4 *) (rec + 512))[p0 + 1];
         float t = 0.0f;
@@ -379,8 +385,8 @@ IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l
         for (int kk = 0; kk < 2; ++kk) {
             const int      k   = k0 + kk;
             const int      ib  = 2*l + kk;
-            const uint32_t qw  = iq_ld32(blk + 4*ib);
-            const uint32_t qh  = (uint32_t) *((const uint16_t *) (blk + 32 + 2*ib));
+            const uint32_t qw  = aligned8 ? (kk == 0 ? qw2.x : qw2.y) : iq_ld32(blk + 4*ib);
+            const uint32_t qh  = aligned8 ? ((qh2 >> (16*kk)) & 0xFFFFu) : (uint32_t) *((const uint16_t *) (blk + 32 + 2*ib));
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 half2 acc = kq_h2(0u);

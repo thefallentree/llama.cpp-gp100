@@ -11,4 +11,4 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
 
 void ggml_cuda_mmvq_f16_sm60(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst);
+        const ggml_tensor * ids, ggml_tensor * dst);

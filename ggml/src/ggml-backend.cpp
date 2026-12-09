@@ -2837,13 +2837,13 @@ bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, const struct ggml
         struct ggml_backend_sched_split * split = &sched->splits[i];
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             // the split's input is the tensor or a view of it (a reshape of the embeddings input)
-            struct ggml_tensor * split_input = split->inputs[input_id];
+            struct ggml_tensor * split_input = split->inputs[input_id].tensor;
             if (split_input != input && split_input->view_src != input) {
                 continue;
             }
             GGML_ASSERT(split_input->data != NULL && ggml_is_contiguous(split_input));
             ggml_backend_t split_backend = sched->backends[split->backend_id];
-            struct ggml_tensor * input_cpy = tensor_copy(split_input, split->backend_id, sched->cur_copy);
+            struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
             GGML_ASSERT(split_backend->iface.set_tensor_async != NULL && ggml_nbytes(split_input) == ggml_nbytes(input_cpy));
             split_backend->iface.set_tensor_async(split_backend, input_cpy, split_input->data, 0, ggml_nbytes(split_input));
             copied = true;

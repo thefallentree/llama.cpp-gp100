@@ -1634,7 +1634,7 @@ void ggml_cuda_mul_mat_vec_q(
     // sm_60 has no DP4A but full-rate HFMA2, so for Q4_1 a dedicated kernel that expands the
     // nibbles straight to half2 with LOP3 magic constants beats emulating the int8 dot product.
     if (!fusion && ggml_cuda_mmvq_f16_sm60_supported(src0, src1, ids, dst)) {
-        ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, dst);
+        ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, ids, dst);
         return;
     }
     if (ids && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst) &&

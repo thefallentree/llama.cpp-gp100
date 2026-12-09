@@ -792,6 +792,8 @@ static __global__ void rms_norm_mul_rope_f32(
 
     ggml_cuda_pdl_sync();
 
+    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
+
     // grid.y and grid.z are clamped to the CUDA limit, iterate over the excess channels/samples
     for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {

@@ -500,6 +500,11 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 384 && n_expert != 576) {
         return false;
     }
+    // GGML_CUDA_TOPK_MOE_384=0 keeps the 384-expert router (DeepSeek-V4.1) unfused, as before #31288: the A/B control
+    static const bool fuse_384 = getenv("GGML_CUDA_TOPK_MOE_384") == nullptr || atoi(getenv("GGML_CUDA_TOPK_MOE_384")) != 0;
+    if (n_expert == 384 && !fuse_384) {
+        return false;
+    }
 
     if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(logits)) {
         return false;

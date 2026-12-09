@@ -174,6 +174,8 @@ set(LLAMA_CONTEXT_TEST_SRC
     test-llama-context.cpp
     llama-context/cases-kv.cpp
     llama-context/cases-rs.cpp
+    llama-context/cases-spec.cpp
+    llama-context/cases-dsv41.cpp
     llama-context/test-case.cpp
     llama-context/test-log.cpp
     llama-context/test-runner.cpp
@@ -188,6 +190,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-preselect.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
@@ -295,9 +298,23 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the server's host prompt cache: delta saves with a lagging drafter keep every cell, a restore refuses a hole (CL1)
+if (LLAMA_BUILD_SERVER)
+    llama_build(test-loop-guard.cpp)
+    target_include_directories(test-loop-guard PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    llama_test(test-loop-guard LABEL "main behavior")
+    llama_build(test-server-prompt-cache.cpp)
+    target_include_directories(test-server-prompt-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-cache PRIVATE server-context)
+    llama_test(test-server-prompt-cache LABEL "main behavior" ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf")
+    set_tests_properties(test-server-prompt-cache PROPERTIES FIXTURES_REQUIRED generate-models)
+endif()
+
 llama_build(test-fusion.cpp)
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
+llama_build_and_test(test-ckpt-spread.cpp  LABEL behavior)
+llama_build_and_test(test-spec-dspark-cum.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
 llama_test_cmd(python3
@@ -315,6 +332,7 @@ llama_test_cmd(python3
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
+llama_build_and_test(test-tokenize-literal.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-log.cpp  LABEL behavior)
@@ -373,6 +391,8 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build(test-backend-allreduce.cpp LINK ggml)
+# the ordering of an async copy between two devices against the destination's queued work (needs two devices, else skipped)
+llama_build(test-backend-copy-order.cpp LINK ggml)
 
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)

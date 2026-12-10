@@ -1397,6 +1397,15 @@ private:
             SRV_WRN("peer-cache: %d worker(s) still active at destroy\n", peer_cache_workers.load());
         }
 
+        if (ctx_tgt != nullptr && prompt_cache && prompt_cache->disk_enabled()) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing() && slot.prompt.n_tokens() > 0) {
+                    slot.prompt_save(*prompt_cache, /*move_checkpoints=*/ true);
+                }
+            }
+            prompt_cache->flush_disk();
+        }
+
         peer_cache_res.release();
         spec.reset();
         spec_init.reset();
@@ -1951,7 +1960,27 @@ private:
             if (getenv("LLAMA_CACHE_PINNED") != nullptr && atoi(getenv("LLAMA_CACHE_PINNED")) == 0) {
                 host_buft = nullptr;
             }
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, host_buft);
+            auto fnv_mix = [](uint64_t h, const void * data, size_t n) {
+                const auto * p = (const uint8_t *) data;
+                for (size_t i = 0; i < n; ++i) {
+                    h ^= (uint64_t) p[i];
+                    h *= 1099511628211ULL;
+                }
+                return h;
+            };
+            uint64_t cache_sig = 14695981039346656037ULL;
+            cache_sig = fnv_mix(cache_sig, &peer_cache_sig, sizeof(peer_cache_sig));
+            cache_sig = fnv_mix(cache_sig, params_base.model.path.data(), params_base.model.path.size());
+            cache_sig = fnv_mix(cache_sig, &n_ctx, sizeof(n_ctx));
+            cache_sig = fnv_mix(cache_sig, &params_base.cache_type_k, sizeof(params_base.cache_type_k));
+            cache_sig = fnv_mix(cache_sig, &params_base.cache_type_v, sizeof(params_base.cache_type_v));
+            cache_sig = fnv_mix(cache_sig, &params_base.n_ctx_checkpoints, sizeof(params_base.n_ctx_checkpoints));
+            const size_t st_sz_tgt = ctx_tgt ? llama_state_get_size(ctx_tgt) : 0;
+            const size_t st_sz_dft = ctx_dft ? llama_state_get_size(ctx_dft) : 0;
+            cache_sig = fnv_mix(cache_sig, &st_sz_tgt, sizeof(st_sz_tgt));
+            cache_sig = fnv_mix(cache_sig, &st_sz_dft, sizeof(st_sz_dft));
+
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, host_buft, cache_sig);
             peer_cache_ptr.store(prompt_cache.get(), std::memory_order_release);
         } else {
             peer_cache_ptr.store(nullptr, std::memory_order_release);
@@ -2245,10 +2274,13 @@ private:
                     if (n_slot - lcp_slot > cache_fork_tol()) {
                         SLT_INF(*ret, "prompt cache: the slot holds another conversation (%d of %d tokens shared), saving it\n", lcp_slot, n_slot);
                         update_cache = true;
-                    } else if (const auto * better = prompt_cache->find_better(ret->prompt, task.tokens, ret->id, cache_switch_min())) {
-                        SLT_INF(*ret, "prompt cache: an entry of %d tokens shares more with the task than the slot (%d of %d tokens)\n",
-                                better->prompt.n_tokens(), lcp_slot, n_slot);
-                        update_cache = true;
+                    } else {
+                        int better_n = 0;
+                        if (prompt_cache->has_better(ret->prompt, task.tokens, ret->id, cache_switch_min(), &better_n)) {
+                            SLT_INF(*ret, "prompt cache: an entry of %d tokens shares more with the task than the slot (%d of %d tokens)\n",
+                                    better_n, lcp_slot, n_slot);
+                            update_cache = true;
+                        }
                     }
                 }
             }

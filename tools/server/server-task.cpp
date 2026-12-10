@@ -11,10 +11,17 @@
 #include "server-common.h"
 #include "../../src/llama-ext.h" // staging API: llama_state_seq_*_range
 
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
 #include <mutex>
-#include <thread>
 #include <sstream>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 //
 // task_params
@@ -2111,6 +2118,762 @@ void server_state_buf::release() {
     n    = cap = 0;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// L3 SATA SSD persistent prompt cache (.lpc)
+
+namespace {
+
+constexpr uint32_t LPC_VERSION = 1;
+constexpr char     LPC_MAGIC[4] = { 'L', 'L', 'P', 'C' };
+
+struct lpc_header {
+    char     magic[4];
+    uint32_t version;
+    uint64_t sig;
+    uint64_t payload_crc;
+    uint32_t n_tokens;
+    uint32_t n_segs;
+    uint64_t recr_bytes;
+    uint64_t spec_bytes;
+    uint32_t n_ckpts;
+    uint32_t reserved;
+};
+static_assert(sizeof(lpc_header) == 56, "lpc_header packed size");
+
+struct lpc_seg_hdr {
+    llama_pos p0;
+    llama_pos p1;
+    llama_pos d0;
+    llama_pos d1;
+    uint64_t  main_bytes;
+    uint64_t  drft_bytes;
+};
+static_assert(sizeof(lpc_seg_hdr) == 32, "lpc_seg_hdr packed size");
+
+struct lpc_ckpt_hdr {
+    int64_t   n_tokens;
+    llama_pos pos_min;
+    llama_pos pos_max;
+    uint64_t  tgt_bytes;
+    uint64_t  dft_bytes;
+    uint64_t  spec_bytes;
+};
+static_assert(sizeof(lpc_ckpt_hdr) == 40, "lpc_ckpt_hdr packed size");
+
+static uint64_t lpc_fnv1a(const void * data, size_t n, uint64_t h = 14695981039346656037ULL) {
+    const auto * p = (const uint8_t *) data;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool lpc_ends_with(const std::string & s, const char * suffix) {
+    const size_t n = strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+static bool lpc_write_all(int fd, const void * data, size_t n) {
+    const auto * p = (const uint8_t *) data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (w == 0) {
+            return false;
+        }
+        off += (size_t) w;
+    }
+    return true;
+}
+
+static bool lpc_read_exact(int fd, void * data, size_t n) {
+    auto * p = (uint8_t *) data;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = read(fd, p + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            return false;
+        }
+        off += (size_t) r;
+    }
+    return true;
+}
+
+static int64_t lpc_stat_mtime_ns(const struct stat & st) {
+    return (int64_t) st.st_mtim.tv_sec * 1000000000LL + (int64_t) st.st_mtim.tv_nsec;
+}
+
+static int lpc_tokens_lcp(const llama_tokens & a, const server_tokens & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i] && b[i] != LLAMA_TOKEN_NULL) {
+        ++i;
+    }
+    return (int) i;
+}
+
+static bool lpc_is_prefix(const llama_tokens & shorter, const llama_tokens & longer) {
+    if (shorter.size() > longer.size()) {
+        return false;
+    }
+    return memcmp(shorter.data(), longer.data(), shorter.size() * sizeof(llama_token)) == 0;
+}
+
+static bool lpc_better_match(
+        int lcp_cur, size_t n_cur, size_t n_new,
+        int lcp_best, float f_keep_best, float f_sim_best) {
+    if (n_cur == 0 || n_new == 0 || lcp_cur <= 0) {
+        return false;
+    }
+    const float f_keep_cur = float(lcp_cur) / float(n_cur);
+    const float f_sim_cur  = float(lcp_cur) / float(n_new);
+    if (f_keep_cur < 0.25f || f_sim_cur <= f_sim_best) {
+        return false;
+    }
+    return f_keep_cur > f_keep_best || (fabsf(f_keep_cur - f_keep_best) < 1e-6f && lcp_cur > lcp_best);
+}
+
+} // namespace
+
+server_prompt_cache::server_prompt_cache(
+        int32_t limit_size_mib, size_t limit_tokens, ggml_backend_buffer_type_t host_buft, uint64_t cache_sig) {
+    this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+    this->limit_tokens = limit_tokens;
+    this->pool.buft    = host_buft;
+    this->pool.limit   = this->limit_size;
+    this->cache_sig    = cache_sig;
+    if (getenv("LLAMA_CACHE_SLAB_MIB") != nullptr) {
+        this->pool.slab_size = std::max<size_t>(64, (size_t) atoll(getenv("LLAMA_CACHE_SLAB_MIB"))) << 20;
+    }
+    // state slabs pinned before the first request: 4 GiB (a 110K-token conversation is ~2 GiB), capped by the limit
+    size_t prealloc_mib = getenv("LLAMA_CACHE_PREALLOC_MIB") != nullptr ? (size_t) atoll(getenv("LLAMA_CACHE_PREALLOC_MIB")) : 4096;
+    if (this->limit_size > 0) {
+        prealloc_mib = std::min<size_t>(prealloc_mib, this->limit_size >> 20);
+    }
+    if (prealloc_mib > 0) {
+        this->pool.prealloc(prealloc_mib << 20);
+    }
+
+    const char * dir_env = getenv("LLAMA_CACHE_DISK_DIR");
+    if (dir_env != nullptr && dir_env[0] != '\0') {
+        this->disk_dir = dir_env;
+        while (this->disk_dir.size() > 1 && this->disk_dir.back() == '/') {
+            this->disk_dir.pop_back();
+        }
+        const size_t disk_mib = getenv("LLAMA_CACHE_DISK_MIB") != nullptr
+            ? (size_t) std::max<long long>(0, atoll(getenv("LLAMA_CACHE_DISK_MIB")))
+            : 32768ull;
+        this->disk_limit_bytes = disk_mib << 20;
+        this->disk_min_tokens = getenv("LLAMA_CACHE_DISK_MIN_TOK") != nullptr
+            ? (size_t) std::max<long long>(1, atoll(getenv("LLAMA_CACHE_DISK_MIN_TOK")))
+            : 4096ull;
+        this->disk_delta_tokens = getenv("LLAMA_CACHE_DISK_DELTA_TOK") != nullptr
+            ? (size_t) std::max<long long>(0, atoll(getenv("LLAMA_CACHE_DISK_DELTA_TOK")))
+            : 256ull;
+
+        if (mkdir(this->disk_dir.c_str(), 0755) != 0 && errno != EEXIST) {
+            SRV_WRN("L3 disk cache: cannot create '%s' (%s), disabled\n", this->disk_dir.c_str(), strerror(errno));
+            this->disk_dir.clear();
+        } else {
+            scan_disk_dir();
+            this->disk_worker = std::thread(&server_prompt_cache::disk_worker_loop, this);
+            SRV_INF("L3 disk cache enabled: dir='%s', limit=%zu MiB, min_tokens=%zu, sig=0x%016llx, indexed=%zu\n",
+                    this->disk_dir.c_str(), disk_mib, this->disk_min_tokens,
+                    (unsigned long long) this->cache_sig, this->disk_entries.size());
+        }
+    }
+}
+
+server_prompt_cache::~server_prompt_cache() {
+    if (disk_worker.joinable()) {
+        {
+            std::lock_guard<std::mutex> dlk(disk_mtx);
+            disk_stop = true;
+        }
+        disk_cv.notify_all();
+        disk_worker.join();
+    }
+    std::lock_guard<std::mutex> lk(mtx);
+    states.clear();
+}
+
+void server_prompt_cache::flush_disk() {
+    if (!disk_enabled()) {
+        return;
+    }
+    std::unique_lock<std::mutex> dlk(disk_mtx);
+    disk_done_cv.wait(dlk, [&]() { return disk_queue.empty() && !disk_writing; });
+}
+
+void server_prompt_cache::scan_disk_dir() {
+    DIR * d = opendir(disk_dir.c_str());
+    if (!d) {
+        SRV_WRN("L3 disk cache: opendir '%s' failed (%s)\n", disk_dir.c_str(), strerror(errno));
+        return;
+    }
+    struct dirent * ent = nullptr;
+    while ((ent = readdir(d)) != nullptr) {
+        const std::string name = ent->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        const std::string full = disk_dir + "/" + name;
+        if (name.find(".lpc.tmp.") != std::string::npos) {
+            unlink(full.c_str());
+            continue;
+        }
+        if (!lpc_ends_with(name, ".lpc")) {
+            continue;
+        }
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t) sizeof(lpc_header)) {
+            continue;
+        }
+        int fd = open(full.c_str(), O_RDONLY);
+        if (fd < 0) {
+            continue;
+        }
+        lpc_header hdr{};
+        bool ok = lpc_read_exact(fd, &hdr, sizeof(hdr));
+        if (ok && memcmp(hdr.magic, LPC_MAGIC, 4) == 0 && hdr.version == LPC_VERSION && hdr.sig == cache_sig &&
+                hdr.n_tokens > 0 && hdr.n_tokens <= (1u << 22) &&
+                (size_t) st.st_size >= sizeof(lpc_header) + (size_t) hdr.n_tokens * sizeof(llama_token)) {
+            server_disk_cache_entry e;
+            e.path     = full;
+            e.n_bytes  = (size_t) st.st_size;
+            e.mtime_ns = lpc_stat_mtime_ns(st);
+            e.tokens.resize(hdr.n_tokens);
+            if (lpc_read_exact(fd, e.tokens.data(), e.tokens.size() * sizeof(llama_token))) {
+                e.prefix_h = lpc_fnv1a(e.tokens.data(), e.tokens.size() * sizeof(llama_token));
+                disk_entries.push_back(std::move(e));
+            }
+        }
+        close(fd);
+    }
+    closedir(d);
+}
+
+void server_prompt_cache::enqueue_disk_save_locked(server_prompt_cache_state & e) {
+    if (!disk_enabled() || e.prompt.tokens.has_media() || e.data.segs.empty()) {
+        return;
+    }
+    const size_t n_tok = e.prompt.tokens.size();
+    if (n_tok < disk_min_tokens) {
+        return;
+    }
+
+    disk_write_job job;
+    job.sig    = cache_sig;
+    job.tokens = e.prompt.tokens.get_text_tokens();
+    if (job.tokens.empty() || job.tokens.size() != n_tok) {
+        return;
+    }
+    for (llama_token tok : job.tokens) {
+        if (tok == LLAMA_TOKEN_NULL) {
+            return;
+        }
+    }
+    job.prefix_h = lpc_fnv1a(job.tokens.data(), job.tokens.size() * sizeof(llama_token));
+    char fname[96];
+    snprintf(fname, sizeof(fname), "%08x_%016llx_%zu.lpc",
+             (unsigned int) (job.sig & 0xffffffffu), (unsigned long long) job.prefix_h, n_tok);
+    job.path = disk_dir + "/" + fname;
+
+    job.segs.reserve(e.data.segs.size());
+    for (const auto & s : e.data.segs) {
+        disk_seg_blob ds;
+        ds.p0 = s.p0;
+        ds.p1 = s.p1;
+        ds.d0 = s.d0;
+        ds.d1 = s.d1;
+        if (!s.main.empty()) {
+            ds.main.assign(s.main.data(), s.main.data() + s.main.size());
+        }
+        if (!s.drft.empty()) {
+            ds.drft.assign(s.drft.data(), s.drft.data() + s.drft.size());
+        }
+        job.segs.push_back(std::move(ds));
+    }
+    if (!e.data.recr.empty()) {
+        job.recr.assign(e.data.recr.data(), e.data.recr.data() + e.data.recr.size());
+    }
+    job.spec  = e.data.spec;
+    job.ckpts = e.prompt.checkpoints;
+    e.last_disk_n_tokens = (int32_t) n_tok;
+
+    {
+        std::lock_guard<std::mutex> dlk(disk_mtx);
+        if (disk_stop) {
+            return;
+        }
+        // Keep queue bounded at 2 pending jobs, dropping the oldest superseded write if overloaded
+        while (disk_queue.size() >= 2) {
+            disk_queue.pop_front();
+        }
+        disk_queue.push_back(std::move(job));
+    }
+    disk_cv.notify_one();
+}
+
+void server_prompt_cache::disk_worker_loop() {
+    while (true) {
+        disk_write_job job;
+        {
+            std::unique_lock<std::mutex> dlk(disk_mtx);
+            disk_cv.wait(dlk, [&]() { return disk_stop || !disk_queue.empty(); });
+            if (disk_stop && disk_queue.empty()) {
+                disk_writing = false;
+                disk_done_cv.notify_all();
+                return;
+            }
+            job = std::move(disk_queue.front());
+            disk_queue.pop_front();
+            disk_writing = true;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const uint64_t hdr_crc_seed = 14695981039346656037ULL;
+        uint64_t crc = hdr_crc_seed;
+        crc = lpc_fnv1a(job.tokens.data(), job.tokens.size() * sizeof(llama_token), crc);
+        for (const auto & s : job.segs) {
+            lpc_seg_hdr sh { s.p0, s.p1, s.d0, s.d1, (uint64_t) s.main.size(), (uint64_t) s.drft.size() };
+            crc = lpc_fnv1a(&sh, sizeof(sh), crc);
+            if (!s.main.empty()) {
+                crc = lpc_fnv1a(s.main.data(), s.main.size(), crc);
+            }
+            if (!s.drft.empty()) {
+                crc = lpc_fnv1a(s.drft.data(), s.drft.size(), crc);
+            }
+        }
+        if (!job.recr.empty()) {
+            crc = lpc_fnv1a(job.recr.data(), job.recr.size(), crc);
+        }
+        if (!job.spec.empty()) {
+            crc = lpc_fnv1a(job.spec.data(), job.spec.size(), crc);
+        }
+        for (const auto & c : job.ckpts) {
+            lpc_ckpt_hdr ch { c.n_tokens, c.pos_min, c.pos_max,
+                              (uint64_t) c.data_tgt.size(), (uint64_t) c.data_dft.size(), (uint64_t) c.data_spec.size() };
+            crc = lpc_fnv1a(&ch, sizeof(ch), crc);
+            if (!c.data_tgt.empty()) {
+                crc = lpc_fnv1a(c.data_tgt.data(), c.data_tgt.size(), crc);
+            }
+            if (!c.data_dft.empty()) {
+                crc = lpc_fnv1a(c.data_dft.data(), c.data_dft.size(), crc);
+            }
+            if (!c.data_spec.empty()) {
+                crc = lpc_fnv1a(c.data_spec.data(), c.data_spec.size(), crc);
+            }
+        }
+
+        lpc_header hdr{};
+        memcpy(hdr.magic, LPC_MAGIC, 4);
+        hdr.version     = LPC_VERSION;
+        hdr.sig         = job.sig;
+        hdr.payload_crc = crc;
+        hdr.n_tokens    = (uint32_t) job.tokens.size();
+        hdr.n_segs      = (uint32_t) job.segs.size();
+        hdr.recr_bytes  = (uint64_t) job.recr.size();
+        hdr.spec_bytes  = (uint64_t) job.spec.size();
+        hdr.n_ckpts     = (uint32_t) job.ckpts.size();
+        hdr.reserved    = 0;
+
+        const std::string tmp_path = job.path + ".tmp." + std::to_string((long long) getpid());
+        int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        bool ok = fd >= 0;
+        if (ok) {
+            ok = lpc_write_all(fd, &hdr, sizeof(hdr)) &&
+                 lpc_write_all(fd, job.tokens.data(), job.tokens.size() * sizeof(llama_token));
+            for (size_t i = 0; ok && i < job.segs.size(); ++i) {
+                const auto & s = job.segs[i];
+                lpc_seg_hdr sh { s.p0, s.p1, s.d0, s.d1, (uint64_t) s.main.size(), (uint64_t) s.drft.size() };
+                ok = lpc_write_all(fd, &sh, sizeof(sh)) &&
+                     (s.main.empty() || lpc_write_all(fd, s.main.data(), s.main.size())) &&
+                     (s.drft.empty() || lpc_write_all(fd, s.drft.data(), s.drft.size()));
+            }
+            if (ok && !job.recr.empty()) {
+                ok = lpc_write_all(fd, job.recr.data(), job.recr.size());
+            }
+            if (ok && !job.spec.empty()) {
+                ok = lpc_write_all(fd, job.spec.data(), job.spec.size());
+            }
+            for (const auto & c : job.ckpts) {
+                if (!ok) {
+                    break;
+                }
+                lpc_ckpt_hdr ch { c.n_tokens, c.pos_min, c.pos_max,
+                                  (uint64_t) c.data_tgt.size(), (uint64_t) c.data_dft.size(), (uint64_t) c.data_spec.size() };
+                ok = lpc_write_all(fd, &ch, sizeof(ch)) &&
+                     (c.data_tgt.empty() || lpc_write_all(fd, c.data_tgt.data(), c.data_tgt.size())) &&
+                     (c.data_dft.empty() || lpc_write_all(fd, c.data_dft.data(), c.data_dft.size())) &&
+                     (c.data_spec.empty() || lpc_write_all(fd, c.data_spec.data(), c.data_spec.size()));
+            }
+            if (ok && fsync(fd) != 0) {
+                ok = false;
+            }
+            if (close(fd) != 0) {
+                ok = false;
+            }
+            if (ok && rename(tmp_path.c_str(), job.path.c_str()) != 0) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            SRV_WRN("L3 disk cache: failed writing '%s' (%s)\n", job.path.c_str(), strerror(errno));
+            unlink(tmp_path.c_str());
+        } else {
+            struct stat st{};
+            size_t  fbytes = 0;
+            int64_t mtime  = 0;
+            if (stat(job.path.c_str(), &st) == 0) {
+                fbytes = (size_t) st.st_size;
+                mtime  = lpc_stat_mtime_ns(st);
+            }
+
+            std::vector<std::string> superseded_paths;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
+                    if (it->path == job.path) {
+                        it = disk_entries.erase(it);
+                    } else if (lpc_is_prefix(it->tokens, job.tokens)) {
+                        superseded_paths.push_back(it->path);
+                        it = disk_entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                server_disk_cache_entry ne;
+                ne.path     = job.path;
+                ne.tokens   = std::move(job.tokens);
+                ne.n_bytes  = fbytes;
+                ne.mtime_ns = mtime;
+                ne.prefix_h = job.prefix_h;
+                disk_entries.push_back(std::move(ne));
+            }
+            for (const auto & oldp : superseded_paths) {
+                unlink(oldp.c_str());
+            }
+
+            // Enforce total L3 directory quota across all models in disk_dir (LRU by mtime_ns)
+            if (disk_limit_bytes > 0) {
+                struct disk_file_stat {
+                    std::string path;
+                    size_t      bytes;
+                    int64_t     mtime;
+                };
+                std::vector<disk_file_stat> files;
+                size_t total_bytes = 0;
+                DIR * d = opendir(disk_dir.c_str());
+                if (d) {
+                    struct dirent * ent = nullptr;
+                    while ((ent = readdir(d)) != nullptr) {
+                        const std::string nm = ent->d_name;
+                        if (!lpc_ends_with(nm, ".lpc")) {
+                            continue;
+                        }
+                        const std::string fp = disk_dir + "/" + nm;
+                        struct stat fst{};
+                        if (stat(fp.c_str(), &fst) == 0 && S_ISREG(fst.st_mode)) {
+                            total_bytes += (size_t) fst.st_size;
+                            files.push_back({ fp, (size_t) fst.st_size, lpc_stat_mtime_ns(fst) });
+                        }
+                    }
+                    closedir(d);
+                }
+                if (total_bytes > disk_limit_bytes) {
+                    std::sort(files.begin(), files.end(), [](const disk_file_stat & a, const disk_file_stat & b) {
+                        return a.mtime < b.mtime;
+                    });
+                    std::vector<std::string> evicted;
+                    for (const auto & fs : files) {
+                        if (total_bytes <= disk_limit_bytes) {
+                            break;
+                        }
+                        if (fs.path == job.path) {
+                            continue;
+                        }
+                        if (unlink(fs.path.c_str()) == 0) {
+                            total_bytes -= fs.bytes;
+                            evicted.push_back(fs.path);
+                        }
+                    }
+                    if (!evicted.empty()) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
+                            if (std::find(evicted.begin(), evicted.end(), it->path) != evicted.end()) {
+                                it = disk_entries.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                }
+            }
+            SRV_INF("L3 disk cache: saved %zu tokens (%.1f MiB) in %.1f ms -> %s\n",
+                    (size_t) hdr.n_tokens, fbytes / (1024.0 * 1024.0), (ggml_time_us() - t0) / 1e3, job.path.c_str());
+        }
+
+        {
+            std::lock_guard<std::mutex> dlk(disk_mtx);
+            disk_writing = false;
+        }
+        disk_done_cv.notify_all();
+    }
+}
+
+int server_prompt_cache::best_disk_entry_locked(
+        const server_prompt & prompt, const server_tokens & tokens_new,
+        int lcp_ram, float f_keep_ram, float f_sim_ram, int * lcp_out) const {
+    if (!disk_enabled() || tokens_new.has_media() || tokens_new.size() == 0) {
+        return -1;
+    }
+    int best_idx = -1;
+    int lcp_best = lcp_ram;
+    float f_keep_best = f_keep_ram;
+    float f_sim_best  = f_sim_ram;
+    const size_t n_new = tokens_new.size();
+    const int lcp_slot = (int) prompt.tokens.get_common_prefix(tokens_new);
+    if (prompt.tokens.size() == 0 && lcp_best == 0 && lcp_slot == 0) {
+        f_keep_best = -1.0f;
+    }
+
+    for (size_t i = 0; i < disk_entries.size(); ++i) {
+        const auto & de = disk_entries[i];
+        const int lcp_cur = lpc_tokens_lcp(de.tokens, tokens_new);
+        if (lpc_better_match(lcp_cur, de.tokens.size(), n_new, lcp_best, f_keep_best, f_sim_best) &&
+                lcp_cur > lcp_ram) {
+            best_idx    = (int) i;
+            lcp_best    = lcp_cur;
+            f_keep_best = float(lcp_cur) / float(de.tokens.size());
+            f_sim_best  = float(lcp_cur) / float(n_new);
+        }
+    }
+    if (lcp_out != nullptr) {
+        *lcp_out = best_idx >= 0 ? lcp_best : lcp_ram;
+    }
+    return best_idx;
+}
+
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::promote_disk_entry(
+        const std::string & path, const server_tokens & tokens_new, int32_t id_slot,
+        std::unique_lock<std::mutex> & lk) {
+    lk.unlock();
+
+    auto drop_corrupt = [&](const char * why) {
+        SRV_WRN("L3 disk cache: corrupt or unusable entry '%s' (%s), removing\n", path.c_str(), why);
+        unlink(path.c_str());
+        lk.lock();
+        for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
+            if (it->path == path) {
+                it = disk_entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return states.end();
+    };
+
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= (off_t) sizeof(lpc_header)) {
+        return drop_corrupt("stat failed");
+    }
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return drop_corrupt("open failed");
+    }
+    lpc_header hdr{};
+    bool ok = lpc_read_exact(fd, &hdr, sizeof(hdr));
+    if (!ok || memcmp(hdr.magic, LPC_MAGIC, 4) != 0 || hdr.version != LPC_VERSION || hdr.sig != cache_sig ||
+            hdr.n_tokens == 0 || hdr.n_tokens > (1u << 22) || hdr.n_segs == 0 || hdr.n_segs > 4096 || hdr.n_ckpts > 512) {
+        close(fd);
+        return drop_corrupt("bad header");
+    }
+    const size_t body_bytes = (size_t) st.st_size - sizeof(lpc_header);
+    std::vector<uint8_t> body(body_bytes);
+    ok = lpc_read_exact(fd, body.data(), body_bytes);
+    close(fd);
+    if (!ok) {
+        return drop_corrupt("short read");
+    }
+    if (lpc_fnv1a(body.data(), body.size()) != hdr.payload_crc) {
+        return drop_corrupt("checksum mismatch");
+    }
+
+    size_t off = 0;
+    auto take = [&](void * dst_ptr, size_t n) -> bool {
+        if (n > body.size() - off) {
+            return false;
+        }
+        if (n > 0) {
+            memcpy(dst_ptr, body.data() + off, n);
+            off += n;
+        }
+        return true;
+    };
+
+    llama_tokens parsed_tokens(hdr.n_tokens);
+    if (!take(parsed_tokens.data(), parsed_tokens.size() * sizeof(llama_token))) {
+        return drop_corrupt("truncated tokens");
+    }
+    std::vector<disk_seg_blob> parsed_segs(hdr.n_segs);
+    size_t need_bytes = hdr.recr_bytes + hdr.spec_bytes;
+    for (uint32_t i = 0; i < hdr.n_segs; ++i) {
+        lpc_seg_hdr sh{};
+        if (!take(&sh, sizeof(sh))) {
+            return drop_corrupt("truncated seg hdr");
+        }
+        if (sh.main_bytes > body.size() - off || sh.drft_bytes > body.size() - off - sh.main_bytes) {
+            return drop_corrupt("truncated seg data");
+        }
+        parsed_segs[i].p0 = sh.p0;
+        parsed_segs[i].p1 = sh.p1;
+        parsed_segs[i].d0 = sh.d0;
+        parsed_segs[i].d1 = sh.d1;
+        parsed_segs[i].main.resize(sh.main_bytes);
+        parsed_segs[i].drft.resize(sh.drft_bytes);
+        if (!take(parsed_segs[i].main.data(), sh.main_bytes) ||
+                !take(parsed_segs[i].drft.data(), sh.drft_bytes)) {
+            return drop_corrupt("seg copy failed");
+        }
+        need_bytes += sh.main_bytes + sh.drft_bytes;
+    }
+    std::vector<uint8_t> parsed_recr(hdr.recr_bytes);
+    if (!take(parsed_recr.data(), hdr.recr_bytes)) {
+        return drop_corrupt("truncated recr");
+    }
+    std::vector<uint8_t> parsed_spec(hdr.spec_bytes);
+    if (!take(parsed_spec.data(), hdr.spec_bytes)) {
+        return drop_corrupt("truncated spec");
+    }
+    std::list<common_prompt_checkpoint> parsed_ckpts;
+    for (uint32_t i = 0; i < hdr.n_ckpts; ++i) {
+        lpc_ckpt_hdr ch{};
+        if (!take(&ch, sizeof(ch))) {
+            return drop_corrupt("truncated ckpt hdr");
+        }
+        if (ch.tgt_bytes > body.size() - off || ch.dft_bytes > body.size() - off - ch.tgt_bytes ||
+                ch.spec_bytes > body.size() - off - ch.tgt_bytes - ch.dft_bytes) {
+            return drop_corrupt("truncated ckpt data");
+        }
+        common_prompt_checkpoint ck;
+        ck.n_tokens = ch.n_tokens;
+        ck.id_task  = -1;
+        ck.pos_min  = ch.pos_min;
+        ck.pos_max  = ch.pos_max;
+        ck.data_tgt.resize(ch.tgt_bytes);
+        ck.data_dft.resize(ch.dft_bytes);
+        ck.data_spec.resize(ch.spec_bytes);
+        if (!take(ck.data_tgt.data(), ch.tgt_bytes) ||
+                !take(ck.data_dft.data(), ch.dft_bytes) ||
+                !take(ck.data_spec.data(), ch.spec_bytes)) {
+            return drop_corrupt("ckpt copy failed");
+        }
+        need_bytes += ck.size();
+        parsed_ckpts.push_back(std::move(ck));
+    }
+    if (off != body.size()) {
+        return drop_corrupt("trailing garbage bytes");
+    }
+
+    // Release compressed/flat host copy as we only need parsed_segs/parsed_recr/etc.
+    body.clear();
+    body.shrink_to_fit();
+
+    utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+    struct stat ust{};
+    const int64_t new_mtime = stat(path.c_str(), &ust) == 0 ? lpc_stat_mtime_ns(ust) : lpc_stat_mtime_ns(st);
+
+    lk.lock();
+    if (limit_size > 0 && need_bytes > limit_size) {
+        SRV_WRN("L3 disk cache: entry %.1f MiB exceeds RAM limit %.1f MiB, skipping\n",
+                need_bytes / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        return states.end();
+    }
+    for (auto & de : disk_entries) {
+        if (de.path == path) {
+            de.mtime_ns = new_mtime;
+            break;
+        }
+    }
+    make_room_locked(need_bytes, "making room for L3 disk prompt cache entry");
+    states.emplace_back();
+    auto it = std::prev(states.end());
+    it->writing   = true;
+    it->pin_count = 1;
+    it->owner     = id_slot;
+    it->last_disk_n_tokens = (int32_t) hdr.n_tokens;
+    lk.unlock();
+
+    auto alloc_buf = [&](server_state_buf & b, size_t sz) -> bool {
+        while (!b.alloc(pool, sz)) {
+            if (!pool.cap_refused) {
+                return false;
+            }
+            std::lock_guard<std::mutex> g(mtx);
+            auto vit = evictable_locked();
+            if (vit == states.end()) {
+                return false;
+            }
+            states.erase(vit);
+        }
+        return true;
+    };
+
+    bool alloc_ok = true;
+    it->data.segs.reserve(parsed_segs.size());
+    for (const auto & ds : parsed_segs) {
+        server_state_seg seg;
+        seg.p0 = ds.p0;
+        seg.p1 = ds.p1;
+        seg.d0 = ds.d0;
+        seg.d1 = ds.d1;
+        if (!alloc_buf(seg.main, ds.main.size()) || !alloc_buf(seg.drft, ds.drft.size())) {
+            alloc_ok = false;
+            break;
+        }
+        if (!ds.main.empty()) {
+            memcpy(seg.main.data(), ds.main.data(), ds.main.size());
+        }
+        if (!ds.drft.empty()) {
+            memcpy(seg.drft.data(), ds.drft.data(), ds.drft.size());
+        }
+        it->data.segs.push_back(std::move(seg));
+    }
+    if (alloc_ok && !alloc_buf(it->data.recr, parsed_recr.size())) {
+        alloc_ok = false;
+    } else if (alloc_ok && !parsed_recr.empty()) {
+        memcpy(it->data.recr.data(), parsed_recr.data(), parsed_recr.size());
+    }
+    if (!alloc_ok) {
+        lk.lock();
+        pool.cap_refused = false;
+        states.erase(it);
+        return states.end();
+    }
+
+    it->data.spec = std::move(parsed_spec);
+    it->prompt.tokens = server_tokens(parsed_tokens, tokens_new.has_mtmd);
+    it->prompt.checkpoints = std::move(parsed_ckpts);
+
+    lk.lock();
+    it->writing = false;
+    return it;
+}
+
 size_t server_prompt_cache::size_locked() const {
     size_t res = 0;
 
@@ -2319,6 +3082,37 @@ const server_prompt_cache_state * server_prompt_cache::find_better(const server_
     return lcp_best - lcp_slot >= min_gain ? &*it : nullptr;
 }
 
+bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int min_gain, int * n_tokens_out) {
+    std::lock_guard<std::mutex> lk(mtx);
+    const int lcp_slot = (int) prompt.tokens.get_common_prefix(tokens_new);
+    int lcp_ram = 0;
+    auto it = best_entry_locked(prompt, tokens_new, id_slot, &lcp_ram);
+    float f_keep_ram = prompt.tokens.size() > 0 ? float(lcp_slot) / prompt.tokens.size() : -1.0f;
+    float f_sim_ram  = tokens_new.size() > 0 ? float(lcp_slot) / tokens_new.size() : 0.0f;
+    if (it != states.end()) {
+        f_keep_ram = float(lcp_ram) / it->prompt.tokens.size();
+        f_sim_ram  = float(lcp_ram) / tokens_new.size();
+    } else {
+        lcp_ram = lcp_slot;
+    }
+
+    int lcp_disk = lcp_ram;
+    const int disk_idx = best_disk_entry_locked(prompt, tokens_new, lcp_ram, f_keep_ram, f_sim_ram, &lcp_disk);
+    if (disk_idx >= 0 && lcp_disk - lcp_slot >= min_gain) {
+        if (n_tokens_out != nullptr) {
+            *n_tokens_out = (int) disk_entries[disk_idx].tokens.size();
+        }
+        return true;
+    }
+    if (it != states.end() && lcp_ram - lcp_slot >= min_gain) {
+        if (n_tokens_out != nullptr) {
+            *n_tokens_out = it->prompt.n_tokens();
+        }
+        return true;
+    }
+    return false;
+}
+
 size_t server_prompt_cache::trim_checkpoints_one_locked() {
     static const int keep = getenv("LLAMA_CACHE_TRIM_CKPTS") != nullptr ? atoi(getenv("LLAMA_CACHE_TRIM_CKPTS")) : 3;
     if (keep < 0) {
@@ -2487,6 +3281,10 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
         }
         SRV_DBG("prompt cache: entry of slot %d unchanged (%d tokens), checkpoints back\n", id_slot, n);
         touch_locked(e);
+        if (disk_enabled() && !e->prompt.tokens.has_media() &&
+                (int) e->prompt.tokens.size() >= (int) disk_min_tokens && e->last_disk_n_tokens < 0) {
+            enqueue_disk_save_locked(*e);
+        }
         return e;
     }
 
@@ -2803,6 +3601,12 @@ server_prompt_cache_state * server_prompt_cache::save(server_prompt & prompt, ll
         std::lock_guard<std::mutex> flk(mtx);
         e->writing = false;
         *origin = e;
+        if (disk_enabled() && !e->prompt.tokens.has_media() && (int) e->prompt.tokens.size() >= (int) disk_min_tokens) {
+            const int cur_n = (int) e->prompt.tokens.size();
+            if (e->last_disk_n_tokens < 0 || cur_n - e->last_disk_n_tokens >= (int) disk_delta_tokens) {
+                enqueue_disk_save_locked(*e);
+            }
+        }
         if (srv_cache_timing()) {
             n_states_log = states.size();
             n_bytes_log  = size_locked();
@@ -2823,7 +3627,39 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     const int64_t t_load = ggml_time_us();
     std::unique_lock<std::mutex> lk(mtx);
     int lcp_best = 0;
-    auto it_best = best_entry_locked(prompt, tokens_new, id_slot, &lcp_best);
+    std::list<server_prompt_cache_state>::iterator it_best = states.end();
+    bool already_pinned = false;
+    std::string promoted_disk_path;
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int lcp_ram = 0;
+        auto it_ram = best_entry_locked(prompt, tokens_new, id_slot, &lcp_ram);
+        float f_keep_ram = prompt.tokens.size() > 0 ? float(lcp_ram) / prompt.tokens.size() : -1.0f;
+        float f_sim_ram  = tokens_new.size() > 0 ? float(lcp_ram) / tokens_new.size() : 0.0f;
+        if (it_ram != states.end()) {
+            f_keep_ram = float(lcp_ram) / it_ram->prompt.tokens.size();
+            f_sim_ram  = float(lcp_ram) / tokens_new.size();
+        }
+
+        int lcp_disk = lcp_ram;
+        const int disk_idx = best_disk_entry_locked(prompt, tokens_new, lcp_ram, f_keep_ram, f_sim_ram, &lcp_disk);
+        if (disk_idx < 0) {
+            it_best  = it_ram;
+            lcp_best = lcp_ram;
+            break;
+        }
+        const std::string disk_path = disk_entries[disk_idx].path;
+        auto it_prom = promote_disk_entry(disk_path, tokens_new, id_slot, lk);
+        if (it_prom != states.end()) {
+            it_best            = it_prom;
+            lcp_best           = lcp_disk;
+            already_pinned     = true;
+            promoted_disk_path = disk_path;
+            SRV_INF("L3 disk cache: promoted %zu tokens (lcp=%d) in %.1f ms from %s\n",
+                    it_prom->prompt.tokens.size(), lcp_best, (ggml_time_us() - t_load) / 1e3, disk_path.c_str());
+            break;
+        }
+    }
 
     if (it_best == states.end()) {
         if (saved != nullptr) {
@@ -2846,7 +3682,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     auto & e = *it_best;
-    e.pin_count++;
+    if (!already_pinned) {
+        e.pin_count++;
+    }
     const size_t n_e_tokens = e.prompt.tokens.size();
     const size_t n_e_segs   = e.data.segs.size();
     const size_t e_sz_bytes = e.size();
@@ -2867,7 +3705,19 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         if (ctx_dft) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         }
+        if (!promoted_disk_path.empty()) {
+            unlink(promoted_disk_path.c_str());
+        }
         std::lock_guard<std::mutex> flk(mtx);
+        if (!promoted_disk_path.empty()) {
+            for (auto dit = disk_entries.begin(); dit != disk_entries.end(); ) {
+                if (dit->path == promoted_disk_path) {
+                    dit = disk_entries.erase(dit);
+                } else {
+                    ++dit;
+                }
+            }
+        }
         if (saved != nullptr && saved != &e) {
             saved->owner = -1;
         }

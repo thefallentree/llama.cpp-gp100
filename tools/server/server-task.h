@@ -7,6 +7,9 @@
 #include <string>
 #include <unordered_set>
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <list>
 #include <map>
 #include <mutex>
@@ -877,6 +880,9 @@ struct server_prompt_cache_state {
     bool    writing   = false;
     bool    broken    = false;
 
+    // L3 SSD persistence tracking: token count last enqueued/loaded from disk (-1 = never persisted)
+    int32_t last_disk_n_tokens = -1;
+
     size_t size() const {
         size_t res = data.size();
 
@@ -888,25 +894,17 @@ struct server_prompt_cache_state {
     }
 };
 
+struct server_disk_cache_entry {
+    std::string  path;
+    llama_tokens tokens;
+    size_t       n_bytes  = 0;
+    int64_t      mtime_ns = 0;
+    uint64_t     prefix_h = 0;
+};
+
 struct server_prompt_cache {
     // host_buft: the buffer type of the state buffers (a device's host buffer type for pinned memory; nullptr = plain)
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, ggml_backend_buffer_type_t host_buft = nullptr) {
-        this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
-        this->limit_tokens = limit_tokens;
-        this->pool.buft    = host_buft;
-        this->pool.limit   = this->limit_size;
-        if (getenv("LLAMA_CACHE_SLAB_MIB") != nullptr) {
-            this->pool.slab_size = std::max<size_t>(64, (size_t) atoll(getenv("LLAMA_CACHE_SLAB_MIB"))) << 20;
-        }
-        // state slabs pinned before the first request: 4 GiB (a 110K-token conversation is ~2 GiB), capped by the limit
-        size_t prealloc_mib = getenv("LLAMA_CACHE_PREALLOC_MIB") != nullptr ? (size_t) atoll(getenv("LLAMA_CACHE_PREALLOC_MIB")) : 4096;
-        if (this->limit_size > 0) {
-            prealloc_mib = std::min<size_t>(prealloc_mib, this->limit_size >> 20);
-        }
-        if (prealloc_mib > 0) {
-            this->pool.prealloc(prealloc_mib << 20);
-        }
-    }
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, ggml_backend_buffer_type_t host_buft = nullptr, uint64_t cache_sig = 0);
 
     // the pool outlives the entries (declared first: destroyed last), their buffers go back to it
     server_state_pool pool;
@@ -915,16 +913,17 @@ struct server_prompt_cache {
 
     std::list<server_prompt_cache_state> states;
 
-    ~server_prompt_cache() {
-        std::lock_guard<std::mutex> lk(mtx);
-        states.clear();
-    }
+    ~server_prompt_cache();
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    bool disk_enabled() const { return !disk_dir.empty(); }
+
+    void flush_disk();
 
     size_t size() const;
 
@@ -959,6 +958,9 @@ struct server_prompt_cache {
     // tokens_new is at least min_gain tokens longer than the slot's; nullptr = none (the slot keeps its prompt)
     const server_prompt_cache_state * find_better(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int min_gain);
 
+    // L3-aware check: true if either RAM or SSD L3 has a qualifying entry beating the slot by at least min_gain tokens
+    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, int32_t id_slot, int min_gain, int * n_tokens_out = nullptr);
+
     // HC1: the entry was used now (saved or restored): it becomes the newest, the last to be evicted (LRU;
     // LLAMA_CACHE_LRU=0: the old order, by first save)
     void touch(server_prompt_cache_state * e);
@@ -986,6 +988,44 @@ private:
     // until size() + need fits the limit: trim checkpoints of unowned entries first, then evict the oldest
     void make_room(size_t need, const char * why);
     void make_room_locked(size_t need, const char * why);
+
+    // L3 SATA SSD persistent prompt cache state (disabled when disk_dir is empty)
+    struct disk_seg_blob {
+        llama_pos p0 = 0, p1 = 0, d0 = 0, d1 = INT32_MAX;
+        std::vector<uint8_t> main;
+        std::vector<uint8_t> drft;
+    };
+    struct disk_write_job {
+        std::string                         path;
+        uint64_t                            sig      = 0;
+        uint64_t                            prefix_h = 0;
+        llama_tokens                        tokens;
+        std::vector<disk_seg_blob>          segs;
+        std::vector<uint8_t>                recr;
+        std::vector<uint8_t>                spec;
+        std::list<common_prompt_checkpoint> ckpts;
+    };
+
+    std::string                          disk_dir;
+    size_t                               disk_limit_bytes  = 0;
+    size_t                               disk_min_tokens   = 4096;
+    size_t                               disk_delta_tokens = 256;
+    uint64_t                             cache_sig         = 0;
+    std::vector<server_disk_cache_entry> disk_entries;
+
+    std::mutex              disk_mtx;
+    std::condition_variable disk_cv;
+    std::condition_variable disk_done_cv;
+    std::deque<disk_write_job> disk_queue;
+    bool                    disk_writing = false;
+    bool                    disk_stop    = false;
+    std::thread             disk_worker;
+
+    void scan_disk_dir();
+    void disk_worker_loop();
+    void enqueue_disk_save_locked(server_prompt_cache_state & e);
+    int  best_disk_entry_locked(const server_prompt & prompt, const server_tokens & tokens_new, int lcp_ram, float f_keep_ram, float f_sim_ram, int * lcp_out) const;
+    std::list<server_prompt_cache_state>::iterator promote_disk_entry(const std::string & path, const server_tokens & tokens_new, int32_t id_slot, std::unique_lock<std::mutex> & lk);
 };
 
 // used exclusively by router mode

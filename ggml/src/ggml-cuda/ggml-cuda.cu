@@ -1577,6 +1577,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (fn_router_mem != nullptr) {
         cudaFree(fn_router_mem);
     }
+    if (fn_hc_inj_buf != nullptr) {
+        cudaFree(fn_hc_inj_buf);
+    }
     if (in_host != nullptr) {
         cudaFreeHost(in_host);
         cudaFree(in_dev);

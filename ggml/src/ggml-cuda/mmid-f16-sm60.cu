@@ -876,6 +876,260 @@ mmid16_iq_gemm_p(
 #endif // FP16_AVAILABLE
 }
 
+static __device__ __forceinline__ uint32_t mmid16_ld_u32_2b(const void * p) {
+    const uint16_t * p16 = (const uint16_t *) p;
+    return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+}
+
+static __device__ __forceinline__ void mmid16_kq_scale_min(
+        const uint32_t s0, const uint32_t s1, const uint32_t s2, const int j, uint32_t & sc, uint32_t & mn) {
+    if (j < 4) {
+        sc = (s0 >> (8*j)) & 63;
+        mn = (s1 >> (8*j)) & 63;
+    } else {
+        const int b = 8*(j - 4);
+        const uint32_t lo = (s2 >> b) & 0xFF;
+        sc = (lo & 0x0F) | (((s0 >> (b + 6)) & 3) << 4);
+        mn = (lo >>   4) | (((s1 >> (b + 6)) & 3) << 4);
+    }
+}
+
+// K-quant prefill GEMM (Q4_K / Q5_K / Q6_K) on sm_60: 4 threads/row (lq = tid % 4, 16 weights/thread) decode to
+// FP32, reduce max|w| across the 4 lanes via warp shuffle, normalize into [-32, 32] half2 in (16*g+j, 16*g+j+8)
+// layout matching mmid16_convert_act, and run the standard pipelined HFMA2 MMA loop.
+template <int NT, int RPT, int NJ, ggml_type T>
+static __global__ void __launch_bounds__(NT, (T == GGML_TYPE_Q5_K && NT == 128) ? 3 : mmid16_tile_cfg<NT, RPT, NJ>::MINB)
+mmid16_kq_gemm_p(
+        const char * __restrict__ w, const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+        const int32_t * __restrict__ tile_expert, const int32_t * __restrict__ tile_col0,
+        float * __restrict__ dst, const int nkb, const int64_t nb01, const int64_t nb02, const int64_t stride_dst,
+        const int e_lo, const int e_hi) {
+#if defined(FP16_AVAILABLE)
+    using C = mmid16_tile_cfg<NT, RPT, NJ>;
+    constexpr int TM = C::TM, RG = C::RG, TX = C::TX, TN = C::TN, WI = C::WI, XI = C::XI;
+
+    const int e = tile_expert[blockIdx.y];
+    if (e < 0 || e < e_lo || e >= e_hi) {
+        return;
+    }
+    const int c0   = tile_col0[blockIdx.y];
+    const int cend = expert_bounds[e + 1];
+    const int row0 = blockIdx.x*TM;
+
+    __shared__ __align__(16) uint32_t ws [TM][MMID16_LDS];
+    __shared__ __align__(16) uint32_t xsm[TN][MMID16_LDS];
+    __shared__ float wd [TM];
+    __shared__ float xsc[TN];
+
+    const int tid = threadIdx.x;
+    const int tx  = tid % TX;
+    const int ty  = tid / TX;
+    const char * wexp = w + (int64_t) e*nb02;
+
+    float acc[RPT][NJ];
+#pragma unroll
+    for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            acc[i][j] = 0.0f;
+        }
+    }
+    static_assert(NT % 4 == 0, "a thread's chunks share lq");
+    const int lq = tid & 3;
+    int doff = 0;
+    uint4 rql[WI];
+    [[maybe_unused]] uint4 rqh[WI];
+    [[maybe_unused]] int4  rhdr[WI];
+    [[maybe_unused]] float rd_sc[WI];
+    uint4 rx[XI];
+    float rxs = 0.0f;
+
+    const char *  wr[WI];
+    const uint4 * xp[XI];
+    bool          xok[XI];
+#pragma unroll
+    for (int i = 0; i < WI; ++i) {
+        const int lr = (i*NT + tid) / 4;
+        wr[i] = wexp + (int64_t) (row0 + lr)*nb01;
+    }
+#pragma unroll
+    for (int i = 0; i < XI; ++i) {
+        const int idx = i*NT + tid; const int col = idx / 8; const int part = idx % 8; const int c = c0 + col;
+        xok[i] = idx < TN*8 && c < cend;
+        xp[i]  = (const uint4 *) (xh + (int64_t) (xok[i] ? c : c0)*nkb*32) + part;
+    }
+    const bool    xsok = tid < TN && c0 + tid < cend;
+    const float * xsp  = xs + (int64_t) (xsok ? c0 + tid : c0)*nkb;
+
+    int kl = 0;
+#define MMID16_KQ_LOAD() do { \
+        const int c4_l = kl & 3; \
+        if constexpr (T == GGML_TYPE_Q6_K) { \
+            const int nh = c4_l >> 1; \
+            const int c2 = c4_l & 1; \
+            const int lb = 16*(lq & 1); \
+            _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+                const char * wb  = wr[i] + doff; \
+                const char * qlp = wb + 64*nh + 32*(lq >> 1) + lb; \
+                const char * qhp = wb + 128 + 32*nh + lb; \
+                rql[i]   = make_uint4(mmid16_ld_u32_2b(qlp), mmid16_ld_u32_2b(qlp + 4), mmid16_ld_u32_2b(qlp + 8), mmid16_ld_u32_2b(qlp + 12)); \
+                rqh[i]   = make_uint4(mmid16_ld_u32_2b(qhp), mmid16_ld_u32_2b(qhp + 4), mmid16_ld_u32_2b(qhp + 8), mmid16_ld_u32_2b(qhp + 12)); \
+                rd_sc[i] = __half2float(*(const half *) (wb + 208)) * (float) *(const int8_t *) (wb + 192 + 8*nh + 4*c2 + lq); \
+            } \
+            if (c4_l == 3) { doff += 210; } \
+        } else { \
+            constexpr int qs_off = (T == GGML_TYPE_Q5_K) ? 48 : 16; \
+            constexpr int sb_sz  = (T == GGML_TYPE_Q5_K) ? 176 : 144; \
+            if (c4_l == 0) { \
+                _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+                    rhdr[i] = *((const int4 *) (wr[i] + doff)); \
+                } \
+            } \
+            _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+                const char * wb = wr[i] + doff; \
+                rql[i] = *((const uint4 *) (wb + qs_off + 32*c4_l + 16*(lq & 1))); \
+                if constexpr (T == GGML_TYPE_Q5_K) { \
+                    rqh[i] = *((const uint4 *) (wb + 16 + 16*(lq & 1))); \
+                } \
+            } \
+            if (c4_l == 3) { doff += sb_sz; } \
+        } \
+        _Pragma("unroll") for (int i = 0; i < XI; ++i) { \
+            rx[i] = xok[i] ? *xp[i] : make_uint4(0, 0, 0, 0); \
+            xp[i] += 8; \
+        } \
+        rxs = xsok ? *xsp : 0.0f; xsp++; kl++; \
+    } while (0)
+
+#define MMID16_KQ_STORE(kb_cur) do { \
+        const int c4_s = (kb_cur) & 3; \
+        _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+            const int lr = (i*NT + tid) / 4; \
+            float w16[16]; \
+            const uint32_t qlw[4] = { rql[i].x, rql[i].y, rql[i].z, rql[i].w }; \
+            if constexpr (T == GGML_TYPE_Q6_K) { \
+                const uint32_t qhw[4] = { rqh[i].x, rqh[i].y, rqh[i].z, rqh[i].w }; \
+                const int c2       = c4_s & 1; \
+                const int ql_shift = 4*c2; \
+                const int qh_shift = 2*(lq >> 1) + 4*c2; \
+                const float ds     = rd_sc[i]; \
+                _Pragma("unroll") for (int u = 0; u < 4; ++u) { \
+                    _Pragma("unroll") for (int b = 0; b < 4; ++b) { \
+                        const int q6 = (int) (((qlw[u] >> (8*b + ql_shift)) & 0xF) | (((qhw[u] >> (8*b + qh_shift)) & 3) << 4)) - 32; \
+                        w16[4*u + b] = ds*(float) q6; \
+                    } \
+                } \
+            } else { \
+                const int sb = 2*c4_s + (lq >> 1); \
+                uint32_t s8, m8; \
+                mmid16_kq_scale_min((uint32_t) rhdr[i].y, (uint32_t) rhdr[i].z, (uint32_t) rhdr[i].w, sb, s8, m8); \
+                const float2 dm    = __half22float2(*(const half2 *) &rhdr[i].x); \
+                const float  ds    = dm.x*(float) s8; \
+                const float  ms    = dm.y*(float) m8; \
+                const int    qsh   = (lq >= 2) ? 4 : 0; \
+                [[maybe_unused]] const uint32_t qhw[4] = { rqh[i].x, rqh[i].y, rqh[i].z, rqh[i].w }; \
+                _Pragma("unroll") for (int u = 0; u < 4; ++u) { \
+                    const uint32_t qw = qlw[u] >> qsh; \
+                    [[maybe_unused]] const uint32_t hw = qhw[u]; \
+                    _Pragma("unroll") for (int b = 0; b < 4; ++b) { \
+                        uint32_t qv = (qw >> (8*b)) & 0xF; \
+                        if constexpr (T == GGML_TYPE_Q5_K) { \
+                            qv += ((hw >> (8*b + sb)) & 1u) << 4; \
+                        } \
+                        w16[4*u + b] = ds*(float) qv - ms; \
+                    } \
+                } \
+            } \
+            float mx = 0.0f; \
+            _Pragma("unroll") for (int j = 0; j < 16; ++j) { mx = fmaxf(mx, fabsf(w16[j])); } \
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1)); \
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2)); \
+            const float inv = mx > 0.0f ? (32.0f/mx) : 0.0f; \
+            half2 hv[8]; \
+            _Pragma("unroll") for (int j = 0; j < 8; ++j) { \
+                hv[j] = make_half2(__float2half(w16[j]*inv), __float2half(w16[j + 8]*inv)); \
+            } \
+            uint4 * wsp = (uint4 *) &ws[lr][8*lq]; \
+            wsp[0] = make_uint4(mmid16_u32(hv[0]), mmid16_u32(hv[1]), mmid16_u32(hv[2]), mmid16_u32(hv[3])); \
+            wsp[1] = make_uint4(mmid16_u32(hv[4]), mmid16_u32(hv[5]), mmid16_u32(hv[6]), mmid16_u32(hv[7])); \
+            if (lq == 0) { wd[lr] = mx*(1.0f/32.0f); } \
+        } \
+        _Pragma("unroll") for (int i = 0; i < XI; ++i) { \
+            const int idx = i*NT + tid; const int col = idx / 8; const int part = idx % 8; \
+            if (idx < TN*8) { *((uint4 *) &xsm[col][4*part]) = rx[i]; } \
+        } \
+        if (tid < TN) { xsc[tid] = rxs; } \
+    } while (0)
+
+    MMID16_KQ_LOAD();
+    for (int kb = 0; kb < nkb; ++kb) {
+        MMID16_KQ_STORE(kb);
+        __syncthreads();
+        if (kb + 1 < nkb) {
+            MMID16_KQ_LOAD();
+        }
+        half2 hacc[RPT][NJ];
+#pragma unroll
+        for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                hacc[i][j] = make_half2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int p4 = 0; p4 < 8; ++p4) {
+            uint4 wv[RPT];
+            uint4 xv[NJ];
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) {
+                wv[i] = *((const uint4 *) &ws[ty + RG*i][4*p4]);
+            }
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                xv[j] = *((const uint4 *) &xsm[tx + TX*j][4*p4]);
+            }
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) {
+#pragma unroll
+                for (int j = 0; j < NJ; ++j) {
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].x), mmid16_h2(xv[j].x), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].y), mmid16_h2(xv[j].y), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].z), mmid16_h2(xv[j].z), hacc[i][j]);
+                    hacc[i][j] = __hfma2(mmid16_h2(wv[i].w), mmid16_h2(xv[j].w), hacc[i][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < RPT; ++i) {
+            const float dw = wd[ty + RG*i];
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                acc[i][j] += dw*xsc[tx + TX*j]*__half2float(__hadd(__low2half(hacc[i][j]), __high2half(hacc[i][j])));
+            }
+        }
+        __syncthreads();
+    }
+#undef MMID16_KQ_LOAD
+#undef MMID16_KQ_STORE
+
+#pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const int c = c0 + tx + TX*j;
+        if (c < cend) {
+            float * d = dst + (int64_t) ids_dst[c]*stride_dst + row0;
+#pragma unroll
+            for (int i = 0; i < RPT; ++i) {
+                d[ty + RG*i] = acc[i][j];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids_dst, expert_bounds, tile_expert, tile_col0, dst, nkb, nb01, nb02, stride_dst, e_lo, e_hi);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
 // The Q4_0 variant of the pipelined tile: 8 words and two scales per row per k-block, one half2 accumulator per
 // 32-value block (GGML_CUDA_MMID16_Q4TILE selects the instantiation).
 template <int NT, int RPT, int NJ, int MINB = mmid16_tile_cfg<NT, RPT, NJ>::MINB>
@@ -1455,13 +1709,19 @@ bool ggml_cuda_mmid_f16_sm60_supported(
     static const bool nvfp4 = getenv("GGML_CUDA_SM60_MMID_NVFP4") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_NVFP4")) != 0;
     // GGML_CUDA_SM60_MMID_IQ=0: the IQ2_XXS / IQ2_XS / IQ1_M experts stay on the generic path (dequantize + cuBLAS per expert)
     static const bool iq = getenv("GGML_CUDA_SM60_MMID_IQ") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_IQ")) != 0;
+    // GGML_CUDA_SM60_MMID_KQUANT=0: prefill Q4_K / Q5_K / Q6_K experts stay on MMQ
+    static const bool kq = getenv("GGML_CUDA_SM60_MMID_KQUANT") == nullptr || atoi(getenv("GGML_CUDA_SM60_MMID_KQUANT")) != 0;
     const bool is_iq = iq && ggml_cuda_mmid_iq_type(src0->type);
-    if ((src0->type != GGML_TYPE_Q2_0 && !(q4 && src0->type == GGML_TYPE_Q4_0) && !(nvfp4 && src0->type == GGML_TYPE_NVFP4) && !is_iq) ||
+    const bool is_kq = kq && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    if ((src0->type != GGML_TYPE_Q2_0 && !(q4 && src0->type == GGML_TYPE_Q4_0) && !(nvfp4 && src0->type == GGML_TYPE_NVFP4) && !is_iq && !is_kq) ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (is_iq && src0->ne[0] % QK_K != 0) {
+    if ((is_iq || is_kq) && src0->ne[0] % QK_K != 0) {
         return false;
+    }
+    if (is_kq && dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+        return false; // K-quant GEMM is strictly prefill-only; decode stays on mmvq-f16-sm60 / mmvq
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
@@ -1469,10 +1729,18 @@ bool ggml_cuda_mmid_f16_sm60_supported(
     }
     int n_cold = 0;
     ggml_cuda_mmid_cold(dst, nullptr, &n_cold);
-    if ((src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_NVFP4) && n_cold > 0) {
-        return false; // the cold staging and the cold mat-vec are Q2_0 only
+    if ((src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_NVFP4 || is_kq) && n_cold > 0) {
+        return false; // the cold staging and the cold mat-vec are Q2_0 / IQ only
     }
     if (src0->type == GGML_TYPE_NVFP4 && (src0->nb[1] % 4 != 0 || src0->nb[2] % 4 != 0 || ((uintptr_t) src0->data & 3) != 0)) {
+        return false;
+    }
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+            (src0->nb[1] % 16 != 0 || src0->nb[2] % 16 != 0 || ((uintptr_t) src0->data & 15) != 0)) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_Q6_K &&
+            (src0->nb[1] % 2 != 0 || src0->nb[2] % 2 != 0 || ((uintptr_t) src0->data & 1) != 0)) {
         return false;
     }
     if (src0->ne[0] % 64 != 0 || src0->ne[1] % MMID16_TM != 0 || src0->ne[2] + n_cold > 1024 || src0->ne[3] != 1) {
@@ -1480,6 +1748,12 @@ bool ggml_cuda_mmid_f16_sm60_supported(
     }
     if (src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != sizeof(float) || src1->nb[1] % 16 != 0 ||
             src1->ne[3] != 1 || src1->nb[2] % src1->nb[1] != 0) {
+        return false;
+    }
+    if (is_kq && (ids->type != GGML_TYPE_I32 || ids->ne[2] != 1 || ids->ne[3] != 1 || dst->ne[3] != 1 ||
+                  src1->ne[0] != src0->ne[0] || src1->ne[2] != ids->ne[1] ||
+                  dst->ne[0] != src0->ne[1] || dst->ne[1] != ids->ne[0] || dst->ne[2] != ids->ne[1] ||
+                  (src1->ne[1] != 1 && src1->ne[1] != ids->ne[0]) || ids->nb[1] % sizeof(int32_t) != 0)) {
         return false;
     }
     if (!ggml_is_contiguous(dst) || ids->nb[0] != sizeof(int32_t)) {
@@ -1513,6 +1787,8 @@ struct mmid16_gemm_plan {
     ggml_type iq   = GGML_TYPE_COUNT; // the i-quant experts (mmid16_iq_gemm_p), else GGML_TYPE_COUNT
     int     iq_tile = 129;  // i-quant tile mode (GGML_CUDA_MMID16_IQ_TILE): 16 = <64,4,4> 16-slot tiles, 32 = <64,4,8> 32-slot,
                             // 128 = <128,4,4> 32-slot, 33 / 129 = mixed: <64,4,8> / <128,4,4> on the full 32-slot groups + <64,4,4> on the remainders
+    ggml_type kq   = GGML_TYPE_COUNT; // K-quant prefill experts (Q4_K / Q5_K / Q6_K)
+    int     kq_tile = 129;
     bool    nvfp4      = false;
     int     nvfp4_tile = 129;
     const float * expert_scale = nullptr;
@@ -1552,9 +1828,11 @@ static void mmid16_gemm_setup(
     static const int q4tile = getenv("GGML_CUDA_MMID16_Q4TILE") != nullptr ? atoi(getenv("GGML_CUDA_MMID16_Q4TILE")) : 0;
     p.q4 = src0->type == GGML_TYPE_Q4_0 ? 1 + q4tile : 0;
     p.iq = ggml_cuda_mmid_iq_type(src0->type) ? src0->type : GGML_TYPE_COUNT;
+    p.kq = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) ? src0->type : GGML_TYPE_COUNT;
     p.nvfp4 = src0->type == GGML_TYPE_NVFP4;
     p.expert_scale = expert_scale;
     GGML_ASSERT(p.q4 == 0 || n_cold == 0);
+    GGML_ASSERT(p.kq == GGML_TYPE_COUNT || n_cold == 0);
     GGML_ASSERT(!p.nvfp4 || n_cold == 0);
     GGML_ASSERT(expert_scale == nullptr || p.nvfp4);
 
@@ -1665,9 +1943,18 @@ static void mmid16_gemm_setup(
             p.tile16 = false; p.narrow = true;
         }
     }
+    static const int kq_tile_env = getenv("GGML_CUDA_MMID16_KQ_TILE") != nullptr ? atoi(getenv("GGML_CUDA_MMID16_KQ_TILE")) : 129;
+    if (p.kq != GGML_TYPE_COUNT) {
+        p.mixed = false; p.narrow = false; p.tile16 = true; p.narrow128 = false;
+        p.kq_tile = kq_tile_env;
+        if (p.kq_tile == 32 || p.kq_tile == 128) {
+            p.tile16 = false; p.narrow = true;
+        }
+    }
     const bool    iq_mixed    = p.iq != GGML_TYPE_COUNT && (p.iq_tile == 33 || p.iq_tile == 129);
+    const bool    kq_mixed    = p.kq != GGML_TYPE_COUNT && (p.kq_tile == 33 || p.kq_tile == 129);
     const bool    nvfp4_mixed = p.nvfp4 && p.nvfp4_tile == 129;
-    const bool    mixed32     = iq_mixed || nvfp4_mixed;
+    const bool    mixed32     = iq_mixed || kq_mixed || nvfp4_mixed;
     const int     tn     = mixed32 ? 32 : p.tile16 ? 16 : p.narrow ? 32 : 64;
     const int64_t t_max  = (n_assign + tn - 1)/tn + ne02;
     GGML_ASSERT(t_max <= 65535);
@@ -1747,6 +2034,34 @@ static void mmid16_gemm_launch(
         }
 #undef MMID16_IQ_LAUNCH
 #undef MMID16_IQ_ARGS
+    } else if (p.kq != GGML_TYPE_COUNT) {
+#define MMID16_KQ_ARGS(TE, TC) (const char *) src0->data, p.xh_ptr, p.xs_ptr, p.ids_dst.get(), p.bounds.get(), TE, TC, \
+            (float *) dst->data, p.nkb, src0->nb[1], src0->nb[2], dst->nb[1]/sizeof(float), e_lo, e_hi
+#define MMID16_KQ_LAUNCH(T) do { \
+            switch (p.kq_tile) { \
+                case 32: \
+                    mmid16_kq_gemm_p<64, 4, 8, T><<<p.grid, 64, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert.get(), p.tile_col0.get())); break; \
+                case 128: \
+                    mmid16_kq_gemm_p<128, 4, 4, T><<<p.grid, 128, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert.get(), p.tile_col0.get())); break; \
+                case 33: \
+                    mmid16_kq_gemm_p<64, 4, 8, T><<<p.grid, 64, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert.get(), p.tile_col0.get())); \
+                    mmid16_kq_gemm_p<64, 4, 4, T><<<p.grid2, 64, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert2.get(), p.tile_col02.get())); break; \
+                case 129: \
+                    mmid16_kq_gemm_p<128, 4, 4, T><<<p.grid, 128, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert.get(), p.tile_col0.get())); \
+                    mmid16_kq_gemm_p<64, 4, 4, T><<<p.grid2, 64, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert2.get(), p.tile_col02.get())); break; \
+                default: \
+                    mmid16_kq_gemm_p<64, 4, 4, T><<<p.grid, 64, 0, stream>>>(MMID16_KQ_ARGS(p.tile_expert.get(), p.tile_col0.get())); break; \
+            } \
+        } while (0)
+        switch (p.kq) {
+            case GGML_TYPE_Q4_K: MMID16_KQ_LAUNCH(GGML_TYPE_Q4_K); break;
+            case GGML_TYPE_Q5_K: MMID16_KQ_LAUNCH(GGML_TYPE_Q5_K); break;
+            case GGML_TYPE_Q6_K: MMID16_KQ_LAUNCH(GGML_TYPE_Q6_K); break;
+            default: GGML_ABORT("mmid16: no k-quant kernel for %s", ggml_type_name(p.kq));
+        }
+#undef MMID16_KQ_LAUNCH
+#undef MMID16_KQ_ARGS
+        GGML_UNUSED(w_cold); GGML_UNUSED(cold_base);
     } else if (p.q4) {
         switch (p.q4) {
             case 2:

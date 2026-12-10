@@ -18,30 +18,30 @@
 // nsm*BPS blocks are resident together, and is chosen so that no instantiation spills under that cap
 // (cuobjdump --dump-resource-usage). A tight cap without a spill still costs: T = 3 in 64 registers (BPS 6) was
 // 11-19% slower than in 96 (BPS 4).
-//                     T  R20 B20 R40 B40 R160 B160 R192 B192 R384 B384
-#define FN_DENSE_TABLE(X)                                   \
-                    X(1,  8,  7,  8,  7,  8,   8,   8,   6,   8,   3)  \
-                    X(2,  8,  6,  8,  6,  8,   6,   8,   5,   8,   2)  \
-                    X(3,  8,  5,  8,  5,  8,   4,   8,   4,   8,   2)  \
-                    X(4,  8,  4,  8,  4,  8,   4,   8,   3,   8,   2)  \
-                    X(5,  8,  4,  8,  4,  8,   4,   8,   3,   8,   1)  \
-                    X(6,  4,  4,  8,  3,  8,   3,   8,   2,   4,   1)  \
-                    X(7,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1)  \
-                    X(8,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1)
+//                     T  R20 B20 R40 B40 R160 B160 R192 B192 R384 B384 R16 B16 R32 B32 R128 B128
+#define FN_DENSE_TABLE(X)                                                                           \
+                    X(1,  8,  7,  8,  7,  8,   8,   8,   6,   8,   3,  8,  8,  8,  8,  8,  10)      \
+                    X(2,  8,  6,  8,  6,  8,   6,   8,   5,   8,   2,  8,  7,  8,  7,  8,   7)      \
+                    X(3,  8,  5,  8,  5,  8,   4,   8,   4,   8,   2,  8,  6,  8,  6,  8,   5)      \
+                    X(4,  8,  4,  8,  4,  8,   4,   8,   3,   8,   2,  8,  5,  8,  5,  8,   5)      \
+                    X(5,  8,  4,  8,  4,  8,   4,   8,   3,   8,   1,  4,  5,  8,  5,  8,   4)      \
+                    X(6,  4,  4,  8,  3,  8,   3,   8,   2,   4,   1,  4,  4,  8,  4,  8,   4)      \
+                    X(7,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1,  4,  4,  4,  4,  4,   4)      \
+                    X(8,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1,  4,  4,  4,  4,  4,   4)
 
 // the same for the P4 mat-vec (half the bytes per row: fewer registers for the rows in flight, and it is bound by its
 // instructions rather than by the bytes at T >= 2, so its occupancy pays more). Measured on a P100, see the P4
 // notes of fn_dense_p8 (FN_DENSE_TABLE_P4 may be given to the standalone bench with -D).
 #ifndef FN_DENSE_TABLE_P4
-#define FN_DENSE_TABLE_P4(X)                                \
-                    X(1,  8,  7,  8,  7,  8,   8,   8,   6,   8,   3)  \
-                    X(2,  8,  6,  8,  6,  8,   6,   8,   5,   8,   2)  \
-                    X(3,  8,  5,  8,  5,  8,   4,   8,   4,   8,   2)  \
-                    X(4,  8,  4,  8,  4,  8,   4,   8,   3,   8,   2)  \
-                    X(5,  8,  4,  8,  4,  8,   4,   8,   3,   8,   1)  \
-                    X(6,  4,  4,  8,  3,  8,   3,   8,   2,   4,   1)  \
-                    X(7,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1)  \
-                    X(8,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1)
+#define FN_DENSE_TABLE_P4(X)                                                                        \
+                    X(1,  8,  7,  8,  7,  8,   8,   8,   6,   8,   3,  8,  8,  8,  8,  8,  10)      \
+                    X(2,  8,  6,  8,  6,  8,   6,   8,   5,   8,   2,  8,  7,  8,  7,  8,   7)      \
+                    X(3,  8,  5,  8,  5,  8,   4,  8,   4,   8,   2,  8,  6,  8,  6,  8,   5)      \
+                    X(4,  8,  4,  8,  4,  8,   4,  8,   3,   8,   2,  8,  5,  8,  5,  8,   5)      \
+                    X(5,  8,  4,  8,  4,  8,   4,  8,   3,   8,   1,  4,  5,  8,  5,  8,   4)      \
+                    X(6,  4,  4,  8,  3,  8,   3,  8,   2,   4,   1,  4,  4,  8,  4,  8,   4)      \
+                    X(7,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1,  4,  4,  4,  4,  4,   4)      \
+                    X(8,  4,  3,  4,  3,  4,   3,   4,   2,   4,   1,  4,  4,  4,  4,  4,   4)
 #endif
 
 struct fn_dense_geom {
@@ -54,19 +54,22 @@ struct fn_dense_geom {
 
 // the row widths the mat-vec is instantiated for; r and bps by the token count and the code width
 static bool fn_dense_geometry(const int64_t cols, fn_dense_geom * gm = nullptr, const int nt = 1, const bool q4 = false) {
-    const int s   = cols/16 == 640 ? 4 : cols/16 == 320 ? 2 : 1; // rows of 10240 or 5120 columns: parts of 2560
+    const int s   = (cols/16 == 640 || cols/16 == 512) ? 4 : (cols/16 == 320 || cols/16 == 256) ? 2 : 1; // rows of 10240/8192 or 5120/4096 columns: parts of 2560/2048
     const int tpr = (int) (cols/(16*s));
-    if (cols % (16*s) != 0 || (tpr != 20 && tpr != 40 && tpr != 160 && tpr != 192 && tpr != 384)) {
+    if (cols % (16*s) != 0 ||
+        (tpr != 16 && tpr != 20 && tpr != 32 && tpr != 40 && tpr != 128 && tpr != 160 && tpr != 192 && tpr != 384)) {
         return false;
     }
     if (gm != nullptr) {
         gm->tpr = tpr;
         gm->s   = s;
-        gm->g   = tpr == 20 ? 8 : tpr == 40 ? 4 : 1;
-#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384)                                                  \
+        gm->g   = (tpr == 16 || tpr == 20) ? 8 : (tpr == 32 || tpr == 40) ? 4 : 1;
+#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)                 \
             case N:                                                                                                   \
-                gm->r   = tpr == 20 ? R20 : tpr == 40 ? R40 : tpr == 160 ? R160 : tpr == 192 ? R192 : R384;           \
-                gm->bps = tpr == 20 ? B20 : tpr == 40 ? B40 : tpr == 160 ? B160 : tpr == 192 ? B192 : B384;           \
+                gm->r   = tpr == 16 ? R16 : tpr == 20 ? R20 : tpr == 32 ? R32 : tpr == 40 ? R40 :                     \
+                          tpr == 128 ? R128 : tpr == 160 ? R160 : tpr == 192 ? R192 : R384;                           \
+                gm->bps = tpr == 16 ? B16 : tpr == 20 ? B20 : tpr == 32 ? B32 : tpr == 40 ? B40 :                     \
+                          tpr == 128 ? B128 : tpr == 160 ? B160 : tpr == 192 ? B192 : B384;                           \
                 break;
         if (q4) {
             switch (nt) {
@@ -88,7 +91,7 @@ static bool fn_dense_geometry(const int64_t cols, fn_dense_geom * gm = nullptr, 
 
 // the largest tile of a row width: the rows of a matrix must be a multiple of it
 static int fn_dense_tile_rows(const int64_t cols) {
-    return cols == 320 ? 64 : cols == 640 ? 32 : 8;
+    return (cols == 256 || cols == 320) ? 64 : (cols == 512 || cols == 640) ? 32 : 8;
 }
 
 
@@ -486,8 +489,15 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
     }
     const int64_t cols = w->ne[0];
     const int64_t rows = w->ne[1];
-    // the row widths and tile heights the mat-vec is instantiated for
-    if (cols % FN_QK != 0 || !fn_dense_geometry(cols) || rows % fn_dense_tile_rows(cols) != 0 || rows*cols >= ((int64_t) 1 << 31)) {
+    fn_dense_geom gm;
+    // the row widths and tile heights the mat-vec is instantiated for (allow 4-row inject tail on 4-part HC down_inject)
+    if (cols % FN_QK != 0 || !fn_dense_geometry(cols, &gm) || rows*cols >= ((int64_t) 1 << 31)) {
+        return false;
+    }
+    const int tile_rows = fn_dense_tile_rows(cols);
+    const bool row_ok = rows % tile_rows == 0 ||
+        (w->type == GGML_TYPE_Q8_0 && gm.s == 4 && rows > 4 && (rows - 4) % tile_rows == 0);
+    if (!row_ok) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -497,6 +507,10 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
 void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
     if (!ggml_cuda_fn_enabled()) {
         return;
+    }
+    if (ctx.fn_hc_inj_buf == nullptr) {
+        ggml_cuda_set_device(ctx.device);
+        CUDA_CHECK(cudaMalloc((void **) &ctx.fn_hc_inj_buf, FN_MAX_T*4*sizeof(float)));
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_DP4A) {
@@ -532,9 +546,11 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
         GGML_ASSERT(nbytes == (size_t) rows*nb*bs);
 
         fn_plane_entry e;
-        e.device    = ctx.device;
-        e.plane.q4  = q4;
-        e.plane.s16 = s16;
+        e.device          = ctx.device;
+        e.plane.q4        = q4;
+        e.plane.s16       = s16;
+        const int trow    = fn_dense_tile_rows(w->ne[0]);
+        e.plane.tail_rows = (rows % trow != 0) ? (int) (rows % trow) : 0;
         const int64_t nblk  = rows*nb;
         const int64_t chunk = std::min<int64_t>(nblk, 1 << 19); // blocks per pass
         char * tmp  = nullptr;
@@ -1088,6 +1104,7 @@ fn_dense_p8(const fn_dense_job job) {
 #if defined(FP16_AVAILABLE)
     constexpr int  NT   = G*TPR;
     constexpr int  NPG  = R*T/2;
+    static_assert(G * NPG <= NT, "fn_dense_p8 gather threads exceed block size");
     // A row group of whole warps: the warps reduce their partial sums with shuffles and thread (0, p) sums pair p
     // over the warps. Otherwise the threads store their partial sums and thread (g, p) sums pair p over the threads
     // of row group g.
@@ -1150,121 +1167,62 @@ fn_dense_p8(const fn_dense_job job) {
 #endif // FP16_AVAILABLE
 }
 
-static void fn_dense_launch_p8(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, cudaStream_t stream) {
-    GGML_ASSERT(gm.s == 1 || gm.tpr == 160);
-    switch (nt) {
-#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384)                                                  \
-        case N:                                                                                                       \
-            switch (gm.tpr) {                                                                                         \
-                case  20: fn_dense_p8<N, R20,   20, 8, B20,  1, 8><<<grid, 8*20, 0, stream>>>(job); break;            \
-                case  40: fn_dense_p8<N, R40,   40, 4, B40,  1, 8><<<grid, 4*40, 0, stream>>>(job); break;            \
-                case 160:                                                                                             \
-                    if (gm.s == 1) {                                                                                  \
-                        fn_dense_p8<N, R160, 160, 1, B160, 1, 8><<<grid, 160, 0, stream>>>(job);                      \
-                    } else if (gm.s == 2) {                                                                           \
-                        fn_dense_p8<N, R160, 160, 1, B160, 2, 8><<<grid, 160, 0, stream>>>(job);                      \
-                    } else {                                                                                          \
-                        fn_dense_p8<N, R160, 160, 1, B160, 4, 8><<<grid, 160, 0, stream>>>(job);                      \
-                    }                                                                                                 \
-                    break;                                                                                            \
-                case 192: fn_dense_p8<N, R192, 192, 1, B192, 1, 8><<<grid, 192, 0, stream>>>(job); break;             \
-                default:  fn_dense_p8<N, R384, 384, 1, B384, 1, 8><<<grid, 384, 0, stream>>>(job); break;             \
-            }                                                                                                         \
-            break;
-        FN_DENSE_TABLE(FN_ROW)
-#undef FN_ROW
-        default:
-            GGML_ABORT("fatal error");
+template <int N, int R, int TPR, int BPS, int Q>
+static void fn_dense_launch_seg(const int s, const int grid, cudaStream_t stream, const fn_dense_job & job) {
+    if (s == 1) {
+        fn_dense_p8<N, R, TPR, 1, BPS, 1, Q><<<grid, TPR, 0, stream>>>(job);
+    } else if (s == 2) {
+        fn_dense_p8<N, R, TPR, 1, BPS, 2, Q><<<grid, TPR, 0, stream>>>(job);
+    } else {
+        fn_dense_p8<N, R, TPR, 1, BPS, 4, Q><<<grid, TPR, 0, stream>>>(job);
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
-static void fn_dense_launch_p4(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, cudaStream_t stream) {
-    GGML_ASSERT(gm.s == 1 || gm.tpr == 160);
-    switch (nt) {
-#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384)                                                  \
-        case N:                                                                                                       \
-            switch (gm.tpr) {                                                                                         \
-                case  20: fn_dense_p8<N, R20,   20, 8, B20,  1, 4><<<grid, 8*20, 0, stream>>>(job); break;            \
-                case  40: fn_dense_p8<N, R40,   40, 4, B40,  1, 4><<<grid, 4*40, 0, stream>>>(job); break;            \
-                case 160:                                                                                             \
-                    if (gm.s == 1) {                                                                                  \
-                        fn_dense_p8<N, R160, 160, 1, B160, 1, 4><<<grid, 160, 0, stream>>>(job);                      \
-                    } else if (gm.s == 2) {                                                                           \
-                        fn_dense_p8<N, R160, 160, 1, B160, 2, 4><<<grid, 160, 0, stream>>>(job);                      \
-                    } else {                                                                                          \
-                        fn_dense_p8<N, R160, 160, 1, B160, 4, 4><<<grid, 160, 0, stream>>>(job);                      \
-                    }                                                                                                 \
-                    break;                                                                                            \
-                case 192: fn_dense_p8<N, R192, 192, 1, B192, 1, 4><<<grid, 192, 0, stream>>>(job); break;             \
-                default:  fn_dense_p8<N, R384, 384, 1, B384, 1, 4><<<grid, 384, 0, stream>>>(job); break;             \
-            }                                                                                                         \
-            break;
-        FN_DENSE_TABLE_P4(FN_ROW)
-#undef FN_ROW
-        default:
-            GGML_ABORT("fatal error");
-    }
-    CUDA_CHECK(cudaGetLastError());
+#define FN_DENSE_DEFINE_LAUNCH(name, table, Q)                                                                        \
+static void name(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, cudaStream_t stream) { \
+    GGML_ASSERT(gm.s == 1 || gm.tpr == 128 || gm.tpr == 160);                                                         \
+    switch (nt) {                                                                                                     \
+        table(FN_DENSE_ROW_CASE_##Q)                                                                                  \
+        default:                                                                                                      \
+            GGML_ABORT("fatal error");                                                                                \
+    }                                                                                                                 \
+    CUDA_CHECK(cudaGetLastError());                                                                                   \
 }
 
-static void fn_dense_launch_p4s16(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, cudaStream_t stream) {
-    GGML_ASSERT(gm.s == 1 || gm.tpr == 160);
-    switch (nt) {
-#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384)                                                  \
+#define FN_DENSE_ROW_DISPATCH(N, Q, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
         case N:                                                                                                       \
             switch (gm.tpr) {                                                                                         \
-                case  20: fn_dense_p8<N, R20,   20, 8, B20,  1, 5><<<grid, 8*20, 0, stream>>>(job); break;            \
-                case  40: fn_dense_p8<N, R40,   40, 4, B40,  1, 5><<<grid, 4*40, 0, stream>>>(job); break;            \
-                case 160:                                                                                             \
-                    if (gm.s == 1) {                                                                                  \
-                        fn_dense_p8<N, R160, 160, 1, B160, 1, 5><<<grid, 160, 0, stream>>>(job);                      \
-                    } else if (gm.s == 2) {                                                                           \
-                        fn_dense_p8<N, R160, 160, 1, B160, 2, 5><<<grid, 160, 0, stream>>>(job);                      \
-                    } else {                                                                                          \
-                        fn_dense_p8<N, R160, 160, 1, B160, 4, 5><<<grid, 160, 0, stream>>>(job);                      \
-                    }                                                                                                 \
-                    break;                                                                                            \
-                case 192: fn_dense_p8<N, R192, 192, 1, B192, 1, 5><<<grid, 192, 0, stream>>>(job); break;             \
-                default:  fn_dense_p8<N, R384, 384, 1, B384, 1, 5><<<grid, 384, 0, stream>>>(job); break;             \
+                case  16: fn_dense_p8<N, R16,   16, 8, B16,  1, Q><<<grid, 8*16, 0, stream>>>(job); break;            \
+                case  20: fn_dense_p8<N, R20,   20, 8, B20,  1, Q><<<grid, 8*20, 0, stream>>>(job); break;            \
+                case  32: fn_dense_p8<N, R32,   32, 4, B32,  1, Q><<<grid, 4*32, 0, stream>>>(job); break;            \
+                case  40: fn_dense_p8<N, R40,   40, 4, B40,  1, Q><<<grid, 4*40, 0, stream>>>(job); break;            \
+                case 128: fn_dense_launch_seg<N, R128, 128, B128, Q>(gm.s, grid, stream, job); break;                 \
+                case 160: fn_dense_launch_seg<N, R160, 160, B160, Q>(gm.s, grid, stream, job); break;                 \
+                case 192: fn_dense_p8<N, R192, 192, 1, B192, 1, Q><<<grid, 192, 0, stream>>>(job); break;             \
+                default:  fn_dense_p8<N, R384, 384, 1, B384, 1, Q><<<grid, 384, 0, stream>>>(job); break;             \
             }                                                                                                         \
             break;
-        FN_DENSE_TABLE_P4(FN_ROW)
-#undef FN_ROW
-        default:
-            GGML_ABORT("fatal error");
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
 
-static void fn_dense_launch_mixed(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, cudaStream_t stream) {
-    GGML_ASSERT(gm.s == 1 || gm.tpr == 160);
-    switch (nt) {
-#define FN_ROW(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384)                                                  \
-        case N:                                                                                                       \
-            switch (gm.tpr) {                                                                                         \
-                case  20: fn_dense_p8<N, R20,   20, 8, B20,  1, 9><<<grid, 8*20, 0, stream>>>(job); break;            \
-                case  40: fn_dense_p8<N, R40,   40, 4, B40,  1, 9><<<grid, 4*40, 0, stream>>>(job); break;            \
-                case 160:                                                                                             \
-                    if (gm.s == 1) {                                                                                  \
-                        fn_dense_p8<N, R160, 160, 1, B160, 1, 9><<<grid, 160, 0, stream>>>(job);                      \
-                    } else if (gm.s == 2) {                                                                           \
-                        fn_dense_p8<N, R160, 160, 1, B160, 2, 9><<<grid, 160, 0, stream>>>(job);                      \
-                    } else {                                                                                          \
-                        fn_dense_p8<N, R160, 160, 1, B160, 4, 9><<<grid, 160, 0, stream>>>(job);                      \
-                    }                                                                                                 \
-                    break;                                                                                            \
-                case 192: fn_dense_p8<N, R192, 192, 1, B192, 1, 9><<<grid, 192, 0, stream>>>(job); break;             \
-                default:  fn_dense_p8<N, R384, 384, 1, B384, 1, 9><<<grid, 384, 0, stream>>>(job); break;             \
-            }                                                                                                         \
-            break;
-        FN_DENSE_TABLE_P4(FN_ROW)
-#undef FN_ROW
-        default:
-            GGML_ABORT("fatal error");
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
+#define FN_DENSE_ROW_CASE_8(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
+    FN_DENSE_ROW_DISPATCH(N, 8, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
+#define FN_DENSE_ROW_CASE_4(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
+    FN_DENSE_ROW_DISPATCH(N, 4, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
+#define FN_DENSE_ROW_CASE_5(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
+    FN_DENSE_ROW_DISPATCH(N, 5, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
+#define FN_DENSE_ROW_CASE_9(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
+    FN_DENSE_ROW_DISPATCH(N, 9, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
+
+FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p8,    FN_DENSE_TABLE,    8)
+FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p4,    FN_DENSE_TABLE_P4, 4)
+FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p4s16, FN_DENSE_TABLE_P4, 5)
+FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_mixed, FN_DENSE_TABLE_P4, 9)
+
+#undef FN_DENSE_ROW_CASE_9
+#undef FN_DENSE_ROW_CASE_5
+#undef FN_DENSE_ROW_CASE_4
+#undef FN_DENSE_ROW_CASE_8
+#undef FN_DENSE_ROW_DISPATCH
+#undef FN_DENSE_DEFINE_LAUNCH
 
 static void fn_dense_launch(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, const int q, cudaStream_t stream) {
     if (q == 9) {
@@ -1280,8 +1238,9 @@ static void fn_dense_launch(const int nt, const fn_dense_geom & gm, const fn_den
 
 // one mat-vec of a launch
 struct fn_dense_part {
-    const char *  w;          // planar weights [rows x cols]
+    const char *  w;          // planar weights [w_rows x cols]
     int64_t       rows, cols;
+    int64_t       w_rows;     // total repacked rows in w (rows + tail_rows)
     const float * rowscale;
     int           q = 8;      // the code width: 8 (P8), 4 (P4), 5 (P4 with a scale per 16 columns)
     int           part;       // which of the row's parts (S > 1)
@@ -1355,7 +1314,7 @@ static void fn_dense_q(const int nt, const fn_dense_part * parts, const int n, c
         const int             sbk = pt.q == 5 ? 1 : 2;                              // threads per block scale
         end += nb[i];
         sg.W          = pt.w + (size_t) pt.part*gm.tpr*wb;
-        sg.D          = (const half *) (pt.w + pt.rows*pt.cols*wb/16) + (size_t) pt.part*(gm.tpr/sbk);
+        sg.D          = (const half *) (pt.w + pt.w_rows*pt.cols*wb/16) + (size_t) pt.part*(gm.tpr/sbk);
         sg.q          = pt.q;
         sg.rowscale   = pt.rowscale;
         sg.X          = (const half2 *) pt.X;
@@ -1486,7 +1445,8 @@ static fn_dense_part fn_dense_part_of(const ggml_tensor * w, const ggml_cuda_fn_
                                       const fn_act_slot & x, float * dst, const int64_t dst_stride, const char * codes = nullptr) {
     fn_dense_part pt;
     pt.w          = codes != nullptr ? codes : (const char *) w->data;
-    pt.rows       = w->ne[1];
+    pt.w_rows     = w->ne[1];
+    pt.rows       = w->ne[1] - plane.tail_rows;
     pt.cols       = w->ne[0];
     pt.rowscale   = plane.rowscale;
     pt.q          = plane.q4 ? (plane.s16 ? 5 : 4) : 8;
@@ -1507,7 +1467,7 @@ static void fn_dense_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * w
     ggml_cuda_fn_plane plane;
     fn_dense_geom      gm;
     GGML_ASSERT(ggml_cuda_fn_planar(w, &plane) && fn_dense_geometry(w->ne[0], &gm, nt) && gm.s <= FN_MAX_SEG);
-    const int rows = (int) w->ne[1];
+    const int rows = (int) (w->ne[1] - plane.tail_rows);
     GGML_ASSERT(x.n == w->ne[0]);
     ggml_cuda_pool_alloc<float> parts(ctx.pool(), (size_t) gm.s*nt*rows);
     fn_dense_part pt[FN_MAX_SEG];
@@ -1525,7 +1485,7 @@ bool ggml_cuda_fn_mul_mat_supported(const ggml_tensor * src0, const ggml_tensor 
     fn_dense_geom      gm;
     ggml_cuda_fn_plane plane;
     const char *       codes = nullptr;
-    if (!fn_plane_of(src0, &codes, &plane)) {
+    if (!fn_plane_of(src0, &codes, &plane) || plane.tail_rows != 0) {
         return false;
     }
     // a copy is for decode windows only: a wider batch reads the F32 weights
@@ -1666,7 +1626,7 @@ void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
         const ggml_tensor * x = node->src[1];
         return node->op == GGML_OP_MUL_MAT && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16) && w->ne[2] == 1 && w->ne[3] == 1 &&
                x->type == GGML_TYPE_F32 && x->ne[1] <= FN_MAX_T && x->ne[2] == 1 && x->ne[3] == 1 &&
-               fn_dense_geometry(w->ne[0]) && w->ne[0]/16 != 640;
+               fn_dense_geometry(w->ne[0]) && w->ne[0]/16 != 640 && w->ne[0]/16 != 512;
     };
     // A router takes the shared expert's gate and up into its launch. Not in a prompt graph, where only the last
     // layer is decode-sized: its order would differ from the graph the allocation was reserved with.
@@ -2278,12 +2238,12 @@ static __device__ __forceinline__ float4 fn_load4(const half * p) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 
-template <typename T_inj>
+template <typename T_inj, bool PRECOMP = false>
 static __global__ void fn_ar_hc(
         const float * y, const int64_t sy_t, const float * z, const int64_t sz_t,
         uint4 * wire_mine, const uint4 * wire_other, const unsigned int * epoch, const int site,
         const float * xn_prev, const int64_t sxp_c, const int64_t sxp_t,
-        const T_inj * __restrict__ w_inject, const float4 act,
+        const T_inj * __restrict__ w_inject, const float * __restrict__ inject_pre, const int64_t sinj_t, const float4 act,
         const float * R, const int64_t sr_c, const int64_t sr_t,
         float * Rn, const int64_t sd_c, const int64_t sd_t,
         const float * __restrict__ wn, const int n_embd, const float eps,
@@ -2317,7 +2277,13 @@ static __global__ void fn_ar_hc(
 
     // the inject gates of the four streams
     float gate[FN_HC];
-    {
+    if constexpr (PRECOMP) {
+#pragma unroll
+        for (int g = 0; g < FN_HC; ++g) {
+            const float v = inject_pre[t*sinj_t + g];
+            gate[g] = act.z/(1.0f + expf(-(act.x*v + act.y))) + act.w;
+        }
+    } else {
         float4 xp[FN_HC];
 #pragma unroll
         for (int c = 0; c < FN_HC; ++c) {
@@ -2954,19 +2920,72 @@ static bool fn_hc_norm_supported(const ggml_tensor * rms, const ggml_tensor * mu
            fn_hc_aligned(R) && fn_hc_aligned(wn) && fn_hc_aligned(mul);
 }
 
+// Tail FN_HC inject rows of a merged hc_down_inject matrix [hd, hc_lr + FN_HC] (one warp per inject row, one block per token).
+static __global__ void fn_hc_inject_p8(
+        const uint4 * __restrict__ W_inj, const half * __restrict__ D_inj, const float * __restrict__ rs_inj,
+        const half2 * __restrict__ X, const float * __restrict__ xs, const int hd,
+        const float es, const float eb, float * __restrict__ dst, const int64_t dst_stride,
+        float * __restrict__ dst_mirror) {
+#if defined(FP16_AVAILABLE)
+    const int t    = blockIdx.x;
+    const int g    = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const half2 magic = __float2half2_rn(1152.0f);
+    const half2 * Xt  = X + (size_t) t*(hd/2);
+    const uint4 * Wg  = W_inj + (size_t) g*(hd/16);
+    const half *  Dg  = D_inj + (size_t) g*(hd/32);
+    float acc = 0.0f;
+    for (int k = lane; k < hd/16; k += WARP_SIZE) {
+        half2 a[1][8];
+        fn_load_act<1>(Xt, hd/2, k, a);
+        const uint4 v = __ldg(Wg + k);
+        half s;
+        fn_dot16<1>(v, Dg[k >> 1], magic, a, &s);
+        acc += __half2float(s);
+    }
+#pragma unroll
+    for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xffffffff, acc, off);
+    }
+    if (lane == 0) {
+        const float val = es*(acc*rs_inj[g]*xs[t]) + eb;
+        dst[(int64_t) t*dst_stride + g] = val;
+        if (dst_mirror != nullptr) {
+            dst_mirror[t*FN_HC + g] = val;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_inj, D_inj, rs_inj, X, xs, hd, es, eb, dst, dst_stride, dst_mirror);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // down, SiLU, up and the gated sum of a read whose xn is in a.mul
 static bool fn_hc_tail_supported(const ggml_cuda_hc_mix_args & a) {
     const ggml_tensor * wd = a.mm_down->src[0];
     const ggml_tensor * wu = a.mm_up->src[0];
     const int64_t n_embd = a.mul->ne[0];
-    const int64_t hc_lr  = wd->ne[1];
+    const bool    merged = a.lo_view != nullptr;
+    const int64_t hc_lr  = merged ? a.lo_view->ne[0] : wd->ne[1];
     fn_dense_geom gm;
-    ggml_cuda_fn_plane pu;
-    return ggml_cuda_fn_planar(wd) && ggml_cuda_fn_planar(wu, &pu) && !pu.q4 && a.mul->ne[1] == FN_HC && a.mul->ne[2] <= FN_MAX_T &&
+    ggml_cuda_fn_plane pd, pu;
+    if (!ggml_cuda_fn_planar(wd, &pd) || !ggml_cuda_fn_planar(wu, &pu) || pu.q4) {
+        return false;
+    }
+    if (merged) {
+        if (pd.q4 || pd.tail_rows != FN_HC || wd->ne[1] != hc_lr + FN_HC ||
+            a.scale->type != GGML_TYPE_F32 || a.scale->nb[0] != sizeof(float) ||
+            fn_overlap(a.scale, a.mul) || fn_overlap(a.scale, a.pre)) {
+            return false;
+        }
+    } else if (pd.tail_rows != 0 || wd->ne[1] != hc_lr) {
+        return false;
+    }
+    return a.mul->ne[1] == FN_HC && a.mul->ne[2] <= FN_MAX_T &&
            a.mul->type == GGML_TYPE_F32 && ggml_is_contiguous(a.mul) &&
            wd->ne[0] == FN_HC*n_embd && wu->ne[0] == hc_lr && wu->ne[1] == FN_HC*n_embd &&
            n_embd % (2*FN_HC_UP_R) == 0 && n_embd % 4 == 0 && fn_dense_geometry(FN_HC*n_embd, &gm) && gm.s == FN_HC &&
-           hc_lr == 16*FN_HC_UP_TPR && hc_lr % fn_dense_tile_rows(FN_HC*n_embd) == 0 && hc_lr <= 2*FN_ACT_TPB &&
+           (hc_lr == 16*16 || hc_lr == 16*FN_HC_UP_TPR) && hc_lr % fn_dense_tile_rows(FN_HC*n_embd) == 0 && hc_lr <= 2*FN_ACT_TPB &&
            a.pre->type == GGML_TYPE_F32 && ggml_is_contiguous(a.pre) && !fn_overlap(a.mul, a.pre);
 }
 
@@ -3003,7 +3022,7 @@ static void fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_a
     const ggml_tensor * xd = a.mm_down->src[1];
     const int     n_embd = (int) a.mul->ne[0];
     const int     nt     = (int) a.mul->ne[2];
-    const int     hc_lr  = (int) wd->ne[1];
+    const int     hc_lr  = (int) (a.lo_view != nullptr ? a.lo_view->ne[0] : wd->ne[1]);
     const int     hd     = FN_HC*n_embd;
     const int64_t sxn_c  = a.mul->nb[1]/sizeof(float);
     const int64_t sxn_t  = a.mul->nb[2]/sizeof(float);
@@ -3011,8 +3030,8 @@ static void fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_a
     const int     nsm    = ggml_cuda_info().devices[ctx.device].nsm;
     cudaStream_t  stream = ctx.stream();
 
-    ggml_cuda_fn_plane pu;
-    GGML_ASSERT(ggml_cuda_fn_planar(wu, &pu));
+    ggml_cuda_fn_plane pd, pu;
+    GGML_ASSERT(ggml_cuda_fn_planar(wd, &pd) && ggml_cuda_fn_planar(wu, &pu));
     GGML_ASSERT(sxn_c == n_embd); // the four streams of a token are one vector of hd values
 
     ggml_cuda_pool_alloc<float> lo (ctx.pool(), (size_t) nt*hc_lr);
@@ -3021,8 +3040,18 @@ static void fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_a
 
     // the activations of xn: from the norm, or converted here
     const fn_act_slot & sx = fn_act_get(ctx, xd, (const float *) a.mul->data, sxn_t, hd, nt);
-    fn_dense_wide(ctx, wd, sx, nt, FN_EPI_SILU, ggml_get_op_params_f32(a.scale, 0), ggml_get_op_params_f32(a.scale, 1),
-                  lo.get(), hc_lr, Xl.get(), xsl.get());
+    const float es = ggml_get_op_params_f32(a.scale, 0);
+    const float eb = ggml_get_op_params_f32(a.scale, 1);
+    fn_dense_wide(ctx, wd, sx, nt, FN_EPI_SILU, es, eb, lo.get(), hc_lr, Xl.get(), xsl.get());
+    if (a.lo_view != nullptr) {
+        const uint4 * W_inj = (const uint4 *) ((const char *) wd->data + (size_t) hc_lr*hd);
+        const half *  D_inj = (const half *)  ((const char *) wd->data + (size_t) wd->ne[1]*hd) + (size_t) hc_lr*(hd/32);
+        fn_hc_inject_p8<<<nt, FN_HC*WARP_SIZE, 0, stream>>>(
+            W_inj, D_inj, pd.rowscale + hc_lr, (const half2 *) fn_act_X(sx), fn_act_xs(sx), hd,
+            es, eb, (float *) a.scale->data + hc_lr, a.scale->nb[1]/sizeof(float), ctx.fn_hc_inj_buf);
+        ctx.fn_hc_inj_src = a.scale->data;
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     // the output as activations, if the norm left its scales
     fn_act_slot * sp = fn_act_find(ctx, a.pre, n_embd, nt);
@@ -3038,25 +3067,37 @@ static void fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_a
     const half *  Du    = (const half *) ((const char *) wu->data + (int64_t) hd*hc_lr);
     const float   scale = ggml_get_op_params_f32(a.pre, 0);
     const int     ntiles = n_embd/(2*FN_HC_UP_R);
-    switch (nt) {
-#define FN_CASE(N, BPS)                                                                                               \
-        case N:                                                                                                       \
-            fn_hc_up<N, FN_HC_UP_TPR, BPS><<<std::min(ntiles, nsm*BPS), FN_HC_UP_G*FN_HC_UP_TPR, 0, stream>>>(        \
+#define FN_HC_UP_LAUNCH(N, TPR, BPS)                                                                                  \
+            fn_hc_up<N, TPR, BPS><<<std::min(ntiles, nsm*BPS), FN_HC_UP_G*TPR, 0, stream>>>(                          \
                 Wu, Du, pu.rowscale, (const half2 *) Xl.get(), xsl.get(), n_embd, scale,                              \
                 (const float *) a.mul->data, (int) sxn_c, (int) sxn_t, (float *) a.pre->data, (int) smx_t, Xm, xm);   \
             break;
-        FN_CASE(1, 8)
-        FN_CASE(2, 6)
-        FN_CASE(3, 5)
-        FN_CASE(4, 4)
-        FN_CASE(5, 4)
-        FN_CASE(6, 3)
-        FN_CASE(7, 3)
-        FN_CASE(8, 3)
-#undef FN_CASE
-        default:
-            GGML_ABORT("fatal error");
+    if (hc_lr == 256) {
+        switch (nt) {
+            case 1: FN_HC_UP_LAUNCH(1, 16, 10)
+            case 2: FN_HC_UP_LAUNCH(2, 16,  8)
+            case 3: FN_HC_UP_LAUNCH(3, 16,  6)
+            case 4: FN_HC_UP_LAUNCH(4, 16,  5)
+            case 5: FN_HC_UP_LAUNCH(5, 16,  5)
+            case 6: FN_HC_UP_LAUNCH(6, 16,  4)
+            case 7: FN_HC_UP_LAUNCH(7, 16,  4)
+            case 8: FN_HC_UP_LAUNCH(8, 16,  4)
+            default: GGML_ABORT("fatal error");
+        }
+    } else {
+        switch (nt) {
+            case 1: FN_HC_UP_LAUNCH(1, FN_HC_UP_TPR, 8)
+            case 2: FN_HC_UP_LAUNCH(2, FN_HC_UP_TPR, 6)
+            case 3: FN_HC_UP_LAUNCH(3, FN_HC_UP_TPR, 5)
+            case 4: FN_HC_UP_LAUNCH(4, FN_HC_UP_TPR, 4)
+            case 5: FN_HC_UP_LAUNCH(5, FN_HC_UP_TPR, 4)
+            case 6: FN_HC_UP_LAUNCH(6, FN_HC_UP_TPR, 3)
+            case 7: FN_HC_UP_LAUNCH(7, FN_HC_UP_TPR, 3)
+            case 8: FN_HC_UP_LAUNCH(8, FN_HC_UP_TPR, 3)
+            default: GGML_ABORT("fatal error");
+        }
     }
+#undef FN_HC_UP_LAUNCH
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3075,16 +3116,32 @@ void ggml_cuda_fn_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix
     fn_hc_tail(ctx, a);
 }
 
-// The six nodes of a read after its norm, from the first one: MUL_MAT (down), SCALE, SILU, MUL_MAT (up), RESHAPE,
-// DSV4_HC_PRE, on the xn of a MUL node.
-static bool fn_hc_tail_nodes(ggml_tensor * const * n, ggml_cuda_hc_mix_args & a) {
+// The six (or seven when down+inject is merged with a VIEW) nodes of a read after its norm.
+static bool fn_hc_tail_nodes(ggml_tensor * const * n, const int n_avail, ggml_cuda_hc_mix_args & a) {
+    if (n_avail < 6) {
+        return false;
+    }
+    const bool merged = n_avail >= 7 && n[2]->op == GGML_OP_VIEW;
     a.mm_down = n[0];
     a.scale   = n[1];
-    a.silu    = n[2];
-    a.mm_up   = n[3];
-    a.pre     = n[5];
+    const ggml_tensor * rs_up = nullptr;
+    if (merged) {
+        a.lo_view = n[2];
+        a.silu    = n[3];
+        a.mm_up   = n[4];
+        rs_up     = n[5];
+        a.pre     = n[6];
+        a.n_nodes = 7;
+    } else {
+        a.lo_view = nullptr;
+        a.silu    = n[2];
+        a.mm_up   = n[3];
+        rs_up     = n[4];
+        a.pre     = n[5];
+        a.n_nodes = 6;
+    }
     if (a.mm_down->op != GGML_OP_MUL_MAT || a.scale->op != GGML_OP_SCALE || a.silu->op != GGML_OP_UNARY ||
-        a.mm_up->op != GGML_OP_MUL_MAT || n[4]->op != GGML_OP_RESHAPE || a.pre->op != GGML_OP_DSV4_HC_PRE) {
+        a.mm_up->op != GGML_OP_MUL_MAT || rs_up->op != GGML_OP_RESHAPE || a.pre->op != GGML_OP_DSV4_HC_PRE) {
         return false;
     }
     const ggml_tensor * xd = a.mm_down->src[1]; // view of xn as [hc*n_embd, nt]
@@ -3095,9 +3152,16 @@ static bool fn_hc_tail_nodes(ggml_tensor * const * n, ggml_cuda_hc_mix_args & a)
     }
     a.mul = xd->view_src;
     a.rms = nullptr;
+    const ggml_tensor * lo_in = merged ? a.lo_view : a.scale;
     if (ggml_get_unary_op(a.silu) != GGML_UNARY_OP_SILU || ggml_get_op_params_i32(a.pre, 1) == 0 ||
-        a.scale->src[0] != a.mm_down || a.silu->src[0] != a.scale || a.mm_up->src[1] != a.silu ||
-        a.pre->src[1] != n[4] || n[4]->view_src != a.mm_up || a.mul->ne[3] != 1) {
+        a.scale->src[0] != a.mm_down || a.silu->src[0] != lo_in || a.mm_up->src[1] != a.silu ||
+        a.pre->src[1] != rs_up || rs_up->view_src != a.mm_up || a.mul->ne[3] != 1) {
+        return false;
+    }
+    if (merged && (a.lo_view->view_src != a.scale || a.lo_view->data != a.scale->data ||
+                   a.lo_view->ne[0] + FN_HC != a.scale->ne[0] || a.lo_view->ne[1] != a.mul->ne[2] ||
+                   a.lo_view->ne[2] != 1 || a.lo_view->ne[3] != 1 ||
+                   a.lo_view->nb[0] != sizeof(float) || a.lo_view->nb[1] != a.scale->nb[1])) {
         return false;
     }
     return fn_hc_tail_supported(a);
@@ -3108,9 +3172,16 @@ bool ggml_cuda_fn_hc_tail_match(const ggml_cgraph * cgraph, const int i, ggml_cu
     if (!ggml_cuda_fn_enabled() || i + 5 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
         return false;
     }
+    if (i + 6 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_VIEW) {
+        static const ggml_op ops_m[] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int outputs_m[] = { i + 1, i + 6 };
+        return ggml_can_fuse_subgraph(cgraph, i, 7, ops_m, outputs_m, 2) &&
+               fn_hc_tail_nodes(cgraph->nodes + i, cgraph->n_nodes - i, a) && a.n_nodes == 7;
+    }
     static const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
     const int outputs[] = { i + 5 };
-    return ggml_can_fuse_subgraph(cgraph, i, 6, ops, outputs, 1) && fn_hc_tail_nodes(cgraph->nodes + i, a);
+    return ggml_can_fuse_subgraph(cgraph, i, 6, ops, outputs, 1) &&
+           fn_hc_tail_nodes(cgraph->nodes + i, cgraph->n_nodes - i, a) && a.n_nodes == 6;
 }
 
 void ggml_cuda_fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_args & a) {
@@ -3300,8 +3371,10 @@ int ggml_cuda_fn_gdn_out(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
     if (!fn_pattern_on(FN_PAT_GDN_OUT) || i + 5 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
         return 0;
     }
-    static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE };
-    if (!fn_pattern_closed(cgraph, i, ops, 6)) {
+    static const ggml_op ops_rs[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE };
+    static const ggml_op ops_vw[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW,    GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE };
+    const bool zr_view = cgraph->nodes[i + 2]->op == GGML_OP_VIEW;
+    if (!fn_pattern_closed(cgraph, i, zr_view ? ops_vw : ops_rs, 6)) {
         return 0;
     }
     ggml_tensor * const * n = cgraph->nodes + i;
@@ -3316,14 +3389,19 @@ int ggml_cuda_fn_gdn_out(ggml_backend_cuda_context & ctx, const ggml_cgraph * cg
     const int64_t heads = x->ne[1];
     const int64_t nt    = x->ne[2];
     const bool is_silu = ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU;
+    const ggml_tensor * zr_root = zr;
+    while (zr_root->view_src != nullptr) {
+        zr_root = zr_root->view_src;
+    }
     if ((mulw->src[0] != rms && mulw->src[1] != rms) || (!is_silu && ggml_get_unary_op(silu) != GGML_UNARY_OP_SIGMOID) || silu->src[0] != zr ||
         !((out->src[0] == mulw && out->src[1] == silu) || (out->src[1] == mulw && out->src[0] == silu)) || key->src[0] != out ||
         x->type != GGML_TYPE_F32 || x->ne[0] != FN_GDN_HEAD || heads < 1 || heads > FN_HCN_MAX_NW || nt < 1 || nt > FN_MAX_T ||
-        x->ne[3] != 1 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, zr) || zr->type != GGML_TYPE_F32 || !ggml_is_contiguous(zr) ||
+        x->ne[3] != 1 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, zr) || zr->type != GGML_TYPE_F32 ||
+        zr->nb[0] != sizeof(float) || zr->nb[1] != zr->ne[0]*sizeof(float) || zr->nb[2] % 16 != 0 ||
         !ggml_are_same_shape(x, out) || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
         w->type != GGML_TYPE_F32 || ggml_nelements(w) != FN_GDN_HEAD || !ggml_is_contiguous(w) ||
         !fn_hc_aligned(x) || !fn_hc_aligned(zr) || !fn_hc_aligned(out) || !fn_hc_aligned(w) ||
-        (out->data != x->data && fn_overlap(out, x)) || (out->data != zr->data && fn_overlap(out, zr)) ||
+        (out->data != x->data && fn_overlap(out, x)) || (out->data != zr->data && fn_overlap(out, zr_root)) ||
         key->ne[0] != heads*FN_GDN_HEAD || key->ne[1] != nt || key->data != out->data) {
         return 0;
     }
@@ -3394,7 +3472,8 @@ static bool fn_gdn_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     const int64_t C  = x->ne[0];
     const int64_t nt = x->ne[1];
     const int64_t K1 = st->ne[0];
-    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[2] != 1 || x->ne[3] != 1 || nt < 1 || nt > FN_MAX_T ||
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ||
+        x->ne[2] != 1 || x->ne[3] != 1 || nt < 1 || nt > FN_MAX_T ||
         K1 != 3 || st->ne[1] != C || st->ne[2] != 1 || concat->ne[0] != K1 + nt || concat->ne[1] != C || concat->ne[2] != 1 ||
         C % FN_GDN_HEAD != 0 || tr->data != x->data || !fn_hc_aligned(x)) {
         if (fn_debug()) {
@@ -3446,14 +3525,18 @@ static bool fn_gdn_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph 
             break;
         }
     }
-    static const ggml_op ops[] = { GGML_OP_SSM_CONV, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW,
-                                   GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY,
-                                   GGML_OP_MUL, GGML_OP_RESHAPE };
+    static const ggml_op ops_rs[] = { GGML_OP_SSM_CONV, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW,
+                                      GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY,
+                                      GGML_OP_MUL, GGML_OP_RESHAPE };
+    static const ggml_op ops_vw[] = { GGML_OP_SSM_CONV, GGML_OP_UNARY, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW,
+                                      GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY,
+                                      GGML_OP_MUL, GGML_OP_RESHAPE };
     // the views of y, the scaled norms and the gate are read by the delta rule
     if (i_conv < 0) {
         return fn_decline("gdn_pre: no conv", ic);
     }
-    if (!ggml_cuda_fn_pattern_closed(cgraph, i_conv, ops, 14, (1u << 4) | (1u << 7) | (1u << 8) | (1u << 12))) {
+    const bool alpha_view = i_conv + 9 < cgraph->n_nodes && cgraph->nodes[i_conv + 9]->op == GGML_OP_VIEW;
+    if (!ggml_cuda_fn_pattern_closed(cgraph, i_conv, alpha_view ? ops_vw : ops_rs, 14, (1u << 4) | (1u << 7) | (1u << 8) | (1u << 12))) {
         if (fn_debug()) {
             fprintf(stderr, "fn-decline: gdn_pre at %d: conv at %d:", ic, i_conv);
             for (int k = 0; k < 16 && i_conv + k < cgraph->n_nodes; ++k) {
@@ -3492,7 +3575,8 @@ static bool fn_gdn_pre_match(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         q->type != GGML_TYPE_F32 || !ggml_is_contiguous(q) || !fn_hc_aligned(q) || !ggml_are_same_shape(q, qv) ||
         k->type != GGML_TYPE_F32 || !ggml_is_contiguous(k) || !fn_hc_aligned(k) || !ggml_are_same_shape(k, kv) ||
         (add->src[0] != alpha && add->src[1] != alpha) || m[11]->src[0] != add || (gate->src[0] != m[11] && gate->src[1] != m[11]) ||
-        alpha->type != GGML_TYPE_F32 || alpha->ne[1] != nt || alpha->ne[2] != 1 || !ggml_is_contiguous(alpha) ||
+        alpha->type != GGML_TYPE_F32 || alpha->ne[1] != nt || alpha->ne[2] != 1 || alpha->ne[3] != 1 ||
+        alpha->nb[0] != sizeof(float) || alpha->nb[1] % sizeof(float) != 0 ||
         dt->type != GGML_TYPE_F32 || ggml_nelements(dt) != n_gate || !ggml_is_contiguous(dt) ||
         ga->type != GGML_TYPE_F32 || ggml_nelements(ga) != n_gate || !ggml_is_contiguous(ga) ||
         gate->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, alpha) || !ggml_is_contiguous(gate) ||
@@ -4008,13 +4092,14 @@ void ggml_cuda_fn_moe_down(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 struct fn_ar_hc_args {
     const ggml_tensor * y;       // the reduced tensor [n_embd, nt]
     const ggml_tensor * z;       // what an ADD adds to it before the write, or null
-    const ggml_tensor * inject;  // MUL_MAT(w_inject [hc*n_embd -> hc], xn_prev)
-    const ggml_tensor * scale0;  // SCALE before the sigmoid
+    const ggml_tensor * inject;  // MUL_MAT(w_inject) or precomputed [hc, nt] view
+    const ggml_tensor * scale0;  // SCALE before the sigmoid (null when precomp_inject)
     const ggml_tensor * scale1;  // SCALE after it
     const ggml_tensor * post;    // DSV4_HC_POST(y, R, gates): dst = R'
     const ggml_tensor * rms;     // RMS_NORM(R')
     const ggml_tensor * mul;     // MUL by w_norm: dst = xn
     int                 n_nodes;
+    bool                precomp_inject = false;
     // the read that follows, if it is one the engine computes: its activations are written with the norm
     const ggml_tensor * xd;      // src[1] of the down MUL_MAT
     const ggml_tensor * pre;     // DSV4_HC_PRE
@@ -4036,60 +4121,129 @@ static bool fn_ar_hc_match(const ggml_tensor * y, ggml_tensor ** next, const int
             return false;
         }
     }
-    if (i + 7 > n_next) {
+    if (i + 5 > n_next) {
         return false;
     }
-    a.y      = y;
-    a.inject = next[i];
-    a.scale0 = next[i + 1];
-    const ggml_tensor * sig = next[i + 2];
-    a.scale1 = next[i + 3];
-    a.post   = next[i + 4];
-    a.rms    = next[i + 5];
-    a.mul    = next[i + 6];
-    a.n_nodes = i + 7;
-    a.xd      = nullptr;
-    a.pre     = nullptr;
-    if (a.inject->op != GGML_OP_MUL_MAT || a.scale0->op != GGML_OP_SCALE || sig->op != GGML_OP_UNARY ||
-        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || a.scale1->op != GGML_OP_SCALE ||
-        a.post->op != GGML_OP_DSV4_HC_POST || a.rms->op != GGML_OP_RMS_NORM || a.mul->op != GGML_OP_MUL) {
+    a.y              = y;
+    a.xd             = nullptr;
+    a.pre            = nullptr;
+    a.precomp_inject = false;
+
+    const ggml_tensor * sig = nullptr;
+    const ggml_tensor * inj_view_node = nullptr;
+    if (next[i]->op == GGML_OP_MUL_MAT) {
+        if (i + 7 > n_next) {
+            return false;
+        }
+        a.inject  = next[i];
+        a.scale0  = next[i + 1];
+        sig       = next[i + 2];
+        a.scale1  = next[i + 3];
+        a.post    = next[i + 4];
+        a.rms     = next[i + 5];
+        a.mul     = next[i + 6];
+        a.n_nodes = i + 7;
+        if (a.scale0->op != GGML_OP_SCALE || sig->op != GGML_OP_UNARY ||
+            ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || a.scale1->op != GGML_OP_SCALE ||
+            a.post->op != GGML_OP_DSV4_HC_POST || a.rms->op != GGML_OP_RMS_NORM || a.mul->op != GGML_OP_MUL) {
+            return false;
+        }
+        if (a.scale0->src[0] != a.inject || sig->src[0] != a.scale0 || a.scale1->src[0] != sig) {
+            return false;
+        }
+    } else if (next[i]->op == GGML_OP_VIEW) {
+        if (i + 6 > n_next) {
+            return false;
+        }
+        a.precomp_inject = true;
+        a.inject         = next[i];
+        inj_view_node    = next[i];
+        a.scale0         = nullptr;
+        sig              = next[i + 1];
+        a.scale1         = next[i + 2];
+        a.post           = next[i + 3];
+        a.rms            = next[i + 4];
+        a.mul            = next[i + 5];
+        a.n_nodes        = i + 6;
+        if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            a.scale1->op != GGML_OP_SCALE || a.post->op != GGML_OP_DSV4_HC_POST ||
+            a.rms->op != GGML_OP_RMS_NORM || a.mul->op != GGML_OP_MUL) {
+            return false;
+        }
+        if (sig->src[0] != a.inject || a.scale1->src[0] != sig) {
+            return false;
+        }
+    } else if (next[i]->op == GGML_OP_UNARY) {
+        a.precomp_inject = true;
+        sig              = next[i];
+        a.inject         = sig->src[0];
+        a.scale0         = nullptr;
+        a.scale1         = next[i + 1];
+        a.post           = next[i + 2];
+        a.rms            = next[i + 3];
+        a.mul            = next[i + 4];
+        a.n_nodes        = i + 5;
+        if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || a.scale1->op != GGML_OP_SCALE ||
+            a.post->op != GGML_OP_DSV4_HC_POST || a.rms->op != GGML_OP_RMS_NORM || a.mul->op != GGML_OP_MUL) {
+            return false;
+        }
+        if (a.inject == nullptr || a.scale1->src[0] != sig) {
+            return false;
+        }
+    } else {
         return false;
     }
-    if (a.scale0->src[0] != a.inject || sig->src[0] != a.scale0 || a.scale1->src[0] != sig ||
-        a.post->src[0] != yv || a.post->src[2] != a.scale1 || a.post->src[3] != nullptr || a.rms->src[0] != a.post) {
+
+    if (a.post->src[0] != yv || a.post->src[2] != a.scale1 || a.post->src[3] != nullptr || a.rms->src[0] != a.post) {
         return false;
     }
     // nothing but the write reads the reduced values, the gates or the norm
-    for (const ggml_tensor * t : { y, yv, a.inject, a.scale0, sig, a.scale1, a.rms }) {
-        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+    for (const ggml_tensor * t : { y, yv, inj_view_node, a.scale0, sig, a.scale1, a.rms }) {
+        if (t != nullptr && (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             return false;
         }
     }
-    const ggml_tensor * R   = a.post->src[1];
-    const ggml_tensor * wi  = a.inject->src[0];
-    const ggml_tensor * xpv = a.inject->src[1];                               // [hc*n_embd, nt]
-    const ggml_tensor * xp  = xpv->view_src != nullptr ? xpv->view_src : xpv; // [n_embd, hc, nt]
-    const int64_t n_embd = y->ne[0];
-    const int64_t nt     = y->ne[1];
+    if (!a.precomp_inject && (a.inject->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    const ggml_tensor * R = a.post->src[1];
+    const int64_t n_embd  = y->ne[0];
+    const int64_t nt      = y->ne[1];
     if (!fn_hc_norm_supported(a.rms, a.mul) || a.post->type != GGML_TYPE_F32 || !ggml_is_contiguous(a.post) ||
         !ggml_are_same_shape(a.post, R) || R->type != GGML_TYPE_F32 || !ggml_is_contiguous(R) || R->ne[0] != n_embd ||
         R->ne[2] != nt || y->type != GGML_TYPE_F32 || !ggml_is_contiguous(y) || y->ne[2] != 1 || y->ne[3] != 1 ||
         nt > GGML_CUDA_AR_WINDOW_BLOCKS || y->nb[1] % 16 != 0 ||
-        (wi->type != GGML_TYPE_F32 && wi->type != GGML_TYPE_F16 && wi->type != GGML_TYPE_BF16) || !ggml_is_contiguous(wi) ||
-        wi->ne[0] != FN_HC*n_embd || wi->ne[1] != FN_HC || ggml_nrows(wi) != FN_HC ||
-        xpv->type != GGML_TYPE_F32 || xpv->data != xp->data || xp->ne[0] != n_embd || xp->ne[1] != FN_HC || xp->ne[2] != nt ||
-        !ggml_is_contiguous(xp) || xpv->ne[0] != FN_HC*n_embd || xpv->ne[1] != nt ||
-        !fn_hc_aligned(y) || !fn_hc_aligned(R) || !fn_hc_aligned(a.post) || !fn_hc_aligned(xp)) {
+        !fn_hc_aligned(y) || !fn_hc_aligned(R) || !fn_hc_aligned(a.post)) {
         return false;
+    }
+    if (a.precomp_inject) {
+        if (a.inject->type != GGML_TYPE_F32 || a.inject->ne[0] != FN_HC || a.inject->ne[1] != nt ||
+            a.inject->ne[2] != 1 || a.inject->ne[3] != 1 || a.inject->nb[0] != sizeof(float) ||
+            a.inject->nb[1] % sizeof(float) != 0) {
+            return false;
+        }
+    } else {
+        const ggml_tensor * wi  = a.inject->src[0];
+        const ggml_tensor * xpv = a.inject->src[1];                               // [hc*n_embd, nt]
+        const ggml_tensor * xp  = xpv->view_src != nullptr ? xpv->view_src : xpv; // [n_embd, hc, nt]
+        if ((wi->type != GGML_TYPE_F32 && wi->type != GGML_TYPE_F16 && wi->type != GGML_TYPE_BF16) || !ggml_is_contiguous(wi) ||
+            wi->ne[0] != FN_HC*n_embd || wi->ne[1] != FN_HC || ggml_nrows(wi) != FN_HC ||
+            xpv->type != GGML_TYPE_F32 || xpv->data != xp->data || xp->ne[0] != n_embd || xp->ne[1] != FN_HC || xp->ne[2] != nt ||
+            !ggml_is_contiguous(xp) || xpv->ne[0] != FN_HC*n_embd || xpv->ne[1] != nt || !fn_hc_aligned(xp)) {
+            return false;
+        }
     }
     // see fn_ar_hc for what may share memory
     if (fn_overlap(a.post, a.mul)) {
         return false;
     }
-    // RESHAPE, RESHAPE and the six nodes of the read
+    if (a.z != nullptr && (fn_overlap(a.z, a.post) || fn_overlap(a.z, a.mul))) {
+        return fn_decline("ar_hc: z overlap", 0);
+    }
+    // RESHAPE, RESHAPE and the six (or seven) nodes of the read
     ggml_cuda_hc_mix_args h;
     if (a.n_nodes + 8 <= n_next && next[a.n_nodes]->op == GGML_OP_RESHAPE && next[a.n_nodes + 1]->op == GGML_OP_RESHAPE &&
-        fn_hc_tail_nodes(next + a.n_nodes + 2, h) && h.mul == a.mul) {
+        fn_hc_tail_nodes(next + a.n_nodes + 2, n_next - (a.n_nodes + 2), h) && h.mul == a.mul) {
         a.xd  = h.mm_down->src[1];
         a.pre = h.pre;
     }
@@ -4112,45 +4266,76 @@ void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_ASSERT((reduced->flags & GGML_TENSOR_FLAG_COMPUTE) != 0);
     const ggml_tensor * y   = a.y;
     const ggml_tensor * R   = a.post->src[1];
-    const ggml_tensor * wi  = a.inject->src[0];
-    const ggml_tensor * xpv = a.inject->src[1];
-    const ggml_tensor * xp  = xpv->view_src != nullptr ? xpv->view_src : xpv;
     const ggml_tensor * wn  = a.mul->src[1];
     const int n_embd = (int) y->ne[0];
     const int nt     = (int) y->ne[1];
     // the units go to the upper half of the slot: the lower half may hold the data of a plain reduction
     GGML_ASSERT((size_t) nt*n_embd*sizeof(float) <= io.wire_bytes/2);
 
-    const float * p0 = (const float *) a.scale0->op_params;
-    const float * p1 = (const float *) a.scale1->op_params;
-    const float4 act = make_float4(p0[0], p0[1], p1[0], p1[1]);
-
     const fn_hc_norm_out o = fn_hc_norm_outputs(ctx, a.mul, a.xd, a.pre);
     {
         static int n_dbg = 0;
         if (getenv("GGML_CUDA_FN_DEBUG") != nullptr && n_dbg++ < 400 && (n_dbg % 97) == 0) {
-            fprintf(stderr, "fn-debug: ar_hc n_next %d xd %d pre %d\n", n_next, a.xd != nullptr, a.pre != nullptr);
+            fprintf(stderr, "fn-debug: ar_hc n_next %d precomp %d xd %d pre %d\n",
+                    n_next, a.precomp_inject, a.xd != nullptr, a.pre != nullptr);
         }
     }
 
+    if (a.precomp_inject) {
+        const ggml_tensor * inj_root = a.inject;
+        while (inj_root->view_src != nullptr) {
+            inj_root = inj_root->view_src;
+        }
+        const float * inj_ptr    = (const float *) a.inject->data;
+        int64_t       inj_stride = a.inject->nb[1]/sizeof(float);
+        if (ctx.fn_hc_inj_buf != nullptr && ctx.fn_hc_inj_src == inj_root->data) {
+            inj_ptr           = ctx.fn_hc_inj_buf;
+            inj_stride        = FN_HC;
+            ctx.fn_hc_inj_src = nullptr;
+        } else if (fn_overlap(inj_root, a.post) || fn_overlap(inj_root, a.mul)) {
+            GGML_ASSERT(ctx.fn_hc_inj_buf != nullptr);
+            CUDA_CHECK(cudaMemcpy2DAsync(ctx.fn_hc_inj_buf, FN_HC*sizeof(float),
+                a.inject->data, a.inject->nb[1], FN_HC*sizeof(float), nt, cudaMemcpyDeviceToDevice, ctx.stream()));
+            inj_ptr    = ctx.fn_hc_inj_buf;
+            inj_stride = FN_HC;
+        }
+        const float * p1 = (const float *) a.scale1->op_params;
+        const float4 act = make_float4(1.0f, 0.0f, p1[0], p1[1]);
+        fn_ar_hc<float, true><<<nt, n_embd/4, 0, ctx.stream()>>>(
+            (const float *) y->data, y->nb[1]/sizeof(float),
+            a.z != nullptr ? (const float *) a.z->data : nullptr, a.z != nullptr ? a.z->nb[1]/sizeof(float) : 0,
+            (uint4 *) (io.wire_mine + io.wire_bytes/2), (const uint4 *) (io.wire_other + io.wire_bytes/2), io.epoch, io.site,
+            nullptr, 0, 0, nullptr, inj_ptr, inj_stride, act,
+            (const float *) R->data, R->nb[1]/sizeof(float), R->nb[2]/sizeof(float),
+            (float *) a.post->data, a.post->nb[1]/sizeof(float), a.post->nb[2]/sizeof(float),
+            (const float *) wn->data, n_embd, ggml_get_op_params_f32(a.rms, 0),
+            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get());
+    } else {
+        const ggml_tensor * wi  = a.inject->src[0];
+        const ggml_tensor * xpv = a.inject->src[1];
+        const ggml_tensor * xp  = xpv->view_src != nullptr ? xpv->view_src : xpv;
+        const float * p0 = (const float *) a.scale0->op_params;
+        const float * p1 = (const float *) a.scale1->op_params;
+        const float4 act = make_float4(p0[0], p0[1], p1[0], p1[1]);
 #define FN_AR_HC(T_inj)                                                                                               \
-    fn_ar_hc<T_inj><<<nt, n_embd/4, 0, ctx.stream()>>>(                                                               \
-        (const float *) y->data, y->nb[1]/sizeof(float),                                                              \
-        a.z != nullptr ? (const float *) a.z->data : nullptr, a.z != nullptr ? a.z->nb[1]/sizeof(float) : 0,          \
-        (uint4 *) (io.wire_mine + io.wire_bytes/2), (const uint4 *) (io.wire_other + io.wire_bytes/2), io.epoch, io.site, \
-        (const float *) xp->data, xp->nb[1]/sizeof(float), xp->nb[2]/sizeof(float),                                   \
-        (const T_inj *) wi->data, act,                                                                                \
-        (const float *) R->data, R->nb[1]/sizeof(float), R->nb[2]/sizeof(float),                                      \
-        (float *) a.post->data, a.post->nb[1]/sizeof(float), a.post->nb[2]/sizeof(float),                             \
-        (const float *) wn->data, n_embd, ggml_get_op_params_f32(a.rms, 0),                                           \
-        (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get())
-    switch (wi->type) {
-        case GGML_TYPE_F32:  FN_AR_HC(float);       break;
-        case GGML_TYPE_F16:  FN_AR_HC(half);        break;
-        case GGML_TYPE_BF16: FN_AR_HC(nv_bfloat16); break;
-        default: GGML_ABORT("fatal error");
-    }
+        fn_ar_hc<T_inj, false><<<nt, n_embd/4, 0, ctx.stream()>>>(                                                    \
+            (const float *) y->data, y->nb[1]/sizeof(float),                                                          \
+            a.z != nullptr ? (const float *) a.z->data : nullptr, a.z != nullptr ? a.z->nb[1]/sizeof(float) : 0,      \
+            (uint4 *) (io.wire_mine + io.wire_bytes/2), (const uint4 *) (io.wire_other + io.wire_bytes/2), io.epoch, io.site, \
+            (const float *) xp->data, xp->nb[1]/sizeof(float), xp->nb[2]/sizeof(float),                               \
+            (const T_inj *) wi->data, nullptr, 0, act,                                                                \
+            (const float *) R->data, R->nb[1]/sizeof(float), R->nb[2]/sizeof(float),                                  \
+            (float *) a.post->data, a.post->nb[1]/sizeof(float), a.post->nb[2]/sizeof(float),                         \
+            (const float *) wn->data, n_embd, ggml_get_op_params_f32(a.rms, 0),                                       \
+            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get())
+        switch (wi->type) {
+            case GGML_TYPE_F32:  FN_AR_HC(float);       break;
+            case GGML_TYPE_F16:  FN_AR_HC(half);        break;
+            case GGML_TYPE_BF16: FN_AR_HC(nv_bfloat16); break;
+            default: GGML_ABORT("fatal error");
+        }
 #undef FN_AR_HC
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

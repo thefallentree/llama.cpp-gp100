@@ -35,9 +35,10 @@
 // same mat-vec (which streams the weights: ~2x on the P100), at the precision of Q4_0.
 // P4 with a scale per 16 columns (s16, a Q4_16 tensor): the scale plane has twice the entries, the codes are the same.
 struct ggml_cuda_fn_plane {
-    float * rowscale = nullptr;
-    bool    q4       = false;
-    bool    s16      = false;
+    float * rowscale  = nullptr;
+    bool    q4        = false;
+    bool    s16       = false;
+    int     tail_rows = 0;
 };
 
 bool ggml_cuda_fn_enabled();

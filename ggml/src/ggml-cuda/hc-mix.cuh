@@ -22,9 +22,11 @@ struct ggml_cuda_hc_mix_args {
     const ggml_tensor * mul;      // MUL by w_norm: dst = xn
     const ggml_tensor * mm_down;  // MUL_MAT(w_down [hc*n_embd -> hc_lr], xn)
     const ggml_tensor * scale;    // SCALE (s, b)
+    const ggml_tensor * lo_view = nullptr; // optional VIEW selecting [hc_lr, nt] out of [hc_lr + hc, nt]
     const ggml_tensor * silu;     // SILU: dst = lo
     const ggml_tensor * mm_up;    // MUL_MAT(w_up [hc_lr -> hc*n_embd], lo)
     const ggml_tensor * pre;      // DSV4_HC_PRE (gated): dst = mixed
+    int                 n_nodes = 10;
 };
 
 // Matches the ten nodes from i (RMS_NORM, MUL, RESHAPE, RESHAPE, MUL_MAT, SCALE, SILU, MUL_MAT, RESHAPE,

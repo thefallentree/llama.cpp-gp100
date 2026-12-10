@@ -389,21 +389,46 @@ bool ggml_cuda_hc_mix_match(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_mix_
     if (!enabled || i + 9 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
         return false;
     }
-    static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
-                                   GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
-    const int outputs[] = { i + 2, i + 9 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, 10, ops, outputs, 2)) {
-        return false;
+    const bool merged = i + 10 < cgraph->n_nodes && cgraph->nodes[i + 6]->op == GGML_OP_VIEW;
+    if (merged) {
+        static const ggml_op ops_m[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+                                         GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int outputs_m[] = { i + 2, i + 5, i + 10 };
+        if (!ggml_can_fuse_subgraph(cgraph, i, 11, ops_m, outputs_m, 3)) {
+            return false;
+        }
+        ggml_tensor * const * n = cgraph->nodes + i;
+        a.rms     = n[0];
+        a.mul     = n[1];
+        a.mm_down = n[4];
+        a.scale   = n[5];
+        a.lo_view = n[6];
+        a.silu    = n[7];
+        a.mm_up   = n[8];
+        a.pre     = n[10];
+        a.n_nodes = 11;
+    } else {
+        static const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT,
+                                       GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int outputs[] = { i + 2, i + 9 };
+        if (!ggml_can_fuse_subgraph(cgraph, i, 10, ops, outputs, 2)) {
+            return false;
+        }
+        ggml_tensor * const * n = cgraph->nodes + i;
+        a.rms     = n[0];
+        a.mul     = n[1];
+        a.mm_down = n[4];
+        a.scale   = n[5];
+        a.lo_view = nullptr;
+        a.silu    = n[6];
+        a.mm_up   = n[7];
+        a.pre     = n[9];
+        a.n_nodes = 10;
     }
-    ggml_tensor * const * n = cgraph->nodes + i;
-    a.rms     = n[0];
-    a.mul     = n[1];
-    a.mm_down = n[4];
-    a.scale   = n[5];
-    a.silu    = n[6];
-    a.mm_up   = n[7];
-    a.pre     = n[9];
 
+    ggml_tensor * const * n = cgraph->nodes + i;
+    const ggml_tensor * lo_in = merged ? a.lo_view : a.scale;
+    const ggml_tensor * up_rs = merged ? n[9] : n[8];
     const ggml_tensor * R  = a.rms->src[0];
     const ggml_tensor * wn = a.mul->src[1];
     const ggml_tensor * wd = a.mm_down->src[0];
@@ -411,11 +436,18 @@ bool ggml_cuda_hc_mix_match(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_mix_
     const int64_t n_embd = R->ne[0];
     const int64_t hc     = R->ne[1];
     const int64_t nt     = R->ne[2];
-    const int64_t hc_lr  = wd->ne[1];
+    const int64_t hc_lr  = merged ? a.lo_view->ne[0] : wd->ne[1];
     if (ggml_get_unary_op(a.silu) != GGML_UNARY_OP_SILU || ggml_get_op_params_i32(a.pre, 1) == 0 ||
         a.mul->src[0] != a.rms || a.mm_down->src[1] != n[2] || n[2]->view_src != a.mul || a.scale->src[0] != a.mm_down ||
-        a.silu->src[0] != a.scale || a.mm_up->src[1] != a.silu || a.pre->src[0] != n[3] || n[3]->view_src != a.mul ||
-        a.pre->src[1] != n[8] || n[8]->view_src != a.mm_up) {
+        a.silu->src[0] != lo_in || a.mm_up->src[1] != a.silu || a.pre->src[0] != n[3] || n[3]->view_src != a.mul ||
+        a.pre->src[1] != up_rs || up_rs->view_src != a.mm_up) {
+        return false;
+    }
+    if (merged && (a.lo_view->view_src != a.scale || a.lo_view->data != a.scale->data ||
+                   a.lo_view->ne[0] + HC_MIX_HC != a.scale->ne[0] || a.lo_view->ne[1] != nt ||
+                   a.lo_view->ne[2] != 1 || a.lo_view->ne[3] != 1 ||
+                   a.lo_view->nb[0] != sizeof(float) || a.lo_view->nb[1] != a.scale->nb[1] ||
+                   wd->ne[1] != hc_lr + HC_MIX_HC)) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -430,6 +462,9 @@ bool ggml_cuda_hc_mix_match(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_mix_
         return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
     };
     if (overlap(a.mul, R) || overlap(a.pre, R) || overlap(a.mul, a.pre)) {
+        return false;
+    }
+    if (merged && (overlap(a.scale, R) || overlap(a.scale, a.mul) || overlap(a.scale, a.pre))) {
         return false;
     }
     if (hc != HC_MIX_HC || nt > 2*HC_MIX_MAX_T || R->ne[3] != 1 || n_embd % HC_MIX_UP_COLS != 0 || n_embd % 32 != 0 ||

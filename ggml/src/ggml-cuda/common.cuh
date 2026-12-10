@@ -1679,6 +1679,8 @@ struct ggml_backend_cuda_context {
     float *             fn_router_mem  = nullptr; // the output of a router's second copy: [FN_MAX_T][fn_router_rows]
     int64_t             fn_router_rows = 0;
     const ggml_tensor * fn_router_node = nullptr; // the MUL_MAT node it belongs to
+    float *             fn_hc_inj_buf  = nullptr; // mirrored precomputed HC inject gates: [FN_MAX_T][4]
+    const void *        fn_hc_inj_src  = nullptr; // scale->data written by the most recent fn_hc_inject_p8
 
     const ggml_tensor * fn_moe_down = nullptr;
     ggml_tensor *       fn_moe_dst  = nullptr;

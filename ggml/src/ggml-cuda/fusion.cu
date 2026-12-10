@@ -3021,13 +3021,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_hc_mix_args hc_args;
         if (ggml_cuda_hc_mix_match(cgraph, i, hc_args)) {
             const bool planar = ggml_cuda_fn_planar(hc_args.mm_down->src[0]) || ggml_cuda_fn_planar(hc_args.mm_up->src[0]);
-            if (!planar) {
+            if (!planar && hc_args.lo_view == nullptr) {
                 ggml_cuda_hc_mix(*cuda_ctx, hc_args);
-                return 9;
+                return hc_args.n_nodes - 1;
             }
-            if (ggml_cuda_fn_hc_mix_supported(hc_args)) {
+            if (planar && ggml_cuda_fn_hc_mix_supported(hc_args)) {
                 ggml_cuda_fn_hc_mix(*cuda_ctx, hc_args);
-                return 9;
+                return hc_args.n_nodes - 1;
             }
         }
     }
@@ -3081,7 +3081,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_hc_mix_args hc_args;
         if (ggml_cuda_fn_hc_tail_match(cgraph, i, hc_args)) {
             ggml_cuda_fn_hc_tail(*cuda_ctx, hc_args);
-            return 5;
+            return hc_args.n_nodes - 1;
         }
     }
 

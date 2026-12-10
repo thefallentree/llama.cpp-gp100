@@ -968,6 +968,7 @@ struct server_slot {
 
         if (ptask) {
             res["id_task"] = ptask->id;
+            res["n_prompt_tokens_total"]     = ptask->n_tokens();
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
@@ -1221,6 +1222,35 @@ public:
         metrics.reset_bucket();
     }
 
+    bool try_get_peer_slots_snapshot(bool fail_on_no_slot, json & out, bool & no_slot_avail) {
+        no_slot_avail = false;
+        if (slots_debug != 0 || !peer_snap_active.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (fail_on_no_slot) {
+            no_slot_avail = true;
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mutex_peer_snap);
+            out = peer_snap_slots;
+        }
+        if (out.is_array() && !out.empty() && out[0].is_object()) {
+            const int role = peer_snap_role.load(std::memory_order_relaxed);
+            const int32_t n_tot = peer_snap_prompt_total.load(std::memory_order_relaxed);
+            const int32_t n_prog_tot = peer_snap_prog.n_total.load(std::memory_order_relaxed);
+            const int32_t n_done = peer_snap_prog.n_done.load(std::memory_order_relaxed);
+            out[0]["is_processing"] = true;
+            out[0]["prefill_peer_role"] = role == 1 ? "head" : (role == 2 ? "peer" : "");
+            out[0]["prefill_peer_peers"] = peer_snap_prog.n_peers.load(std::memory_order_relaxed);
+            out[0]["n_prompt_tokens_total"] = n_tot > 0 ? n_tot : n_prog_tot;
+            out[0]["n_prompt_tokens_processed"] = n_done;
+            out[0]["n_prompt_tokens_cache"] = 0;
+            out[0]["n_prompt_tokens"] = n_done;
+        }
+        return true;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1289,6 +1319,37 @@ private:
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+
+    // Lock-free snapshot exposed to /slots while queue_tasks is busy inside synchronous peer prefill
+    std::mutex            mutex_peer_snap;
+    json                  peer_snap_slots;
+    std::atomic<bool>     peer_snap_active{false};
+    std::atomic<int>      peer_snap_role{0}; // 0=none, 1=head, 2=peer
+    std::atomic<int32_t>  peer_snap_prompt_total{0};
+    prefill_peer_progress peer_snap_prog;
+
+    struct peer_slot_snap_guard {
+        server_context_impl * ctx;
+        peer_slot_snap_guard(server_context_impl * ctx_, int role, int32_t prompt_total) : ctx(ctx_) {
+            json snap = json::array();
+            for (const server_slot & s : ctx->slots) {
+                snap.push_back(s.to_json(ctx->slots_debug == 0));
+            }
+            {
+                std::lock_guard<std::mutex> lk(ctx->mutex_peer_snap);
+                ctx->peer_snap_slots = std::move(snap);
+            }
+            ctx->peer_snap_prog.n_done.store(0, std::memory_order_relaxed);
+            ctx->peer_snap_prog.n_total.store(0, std::memory_order_relaxed);
+            ctx->peer_snap_prog.n_peers.store(0, std::memory_order_relaxed);
+            ctx->peer_snap_role.store(role, std::memory_order_relaxed);
+            ctx->peer_snap_prompt_total.store(prompt_total, std::memory_order_relaxed);
+            ctx->peer_snap_active.store(true, std::memory_order_release);
+        }
+        ~peer_slot_snap_guard() {
+            ctx->peer_snap_active.store(false, std::memory_order_release);
+        }
+    };
 
     int n_empty_consecutive = 0;
 
@@ -3649,7 +3710,10 @@ private:
                 }
                 slot.prompt_clear();
             }
-            prefill_peer_serve_conn(fd, ctx_tgt, ctx_dft, spec.get());
+            {
+                peer_slot_snap_guard snap_guard(this, /*role=peer*/ 2, /*prompt_total=*/ 0);
+                prefill_peer_serve_conn(fd, ctx_tgt, ctx_dft, spec.get(), &peer_snap_prog);
+            }
             return true;
         }
 
@@ -5194,16 +5258,24 @@ private:
                         }
                     }
 
-                    // a long cold prompt: its first part split by layers with the peer server (server-prefill-peer.h)
+                    // a long cold prompt (or post-compaction prompt with small cached prefix): split by layers with peer servers
                     // with several slots the pipeline (synchronous in update_slots) runs only while no other slot is processing
                     bool others_idle = true;
                     for (const auto & other : slots) {
                         others_idle = others_idle && (&other == &slot || !other.is_processing());
                     }
-                    if (peer_cfg.enabled() && p0 == 0 && batch.size() == 0 && others_idle && !wait_shared &&
+                    static const int32_t peer_partial_min_eval = getenv("LLAMA_PREFILL_PEER_PARTIAL_MIN_EVAL") ? atoi(getenv("LLAMA_PREFILL_PEER_PARTIAL_MIN_EVAL")) : 16384;
+                    static const int32_t peer_partial_max_pct  = getenv("LLAMA_PREFILL_PEER_PARTIAL_MAX_PCT")  ? atoi(getenv("LLAMA_PREFILL_PEER_PARTIAL_MAX_PCT"))  : 40;
+                    const int32_t n_prompt_cand = slot.task->n_tokens();
+                    const int32_t n_eval_cand   = n_prompt_cand - (int32_t) p0;
+                    const bool peer_cold    = (p0 == 0 && slot.prompt.n_tokens() == 0);
+                    const bool peer_partial = (!peer_cold && p0 > 0 && slot.stats.n_prompt_processed == 0 && peer_partial_min_eval > 0 &&
+                        n_eval_cand >= peer_partial_min_eval &&
+                        (int64_t) p0 * 100 < (int64_t) n_prompt_cand * peer_partial_max_pct);
+                    if (peer_cfg.enabled() && (peer_cold || peer_partial) && batch.size() == 0 && others_idle && !wait_shared &&
                         !input_tokens.has_media() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                        slot.task->n_tokens_shared == 0 && slot.task->n_tokens() >= peer_cfg.min_tokens &&
-                        slot.prompt.n_tokens() == 0 && slot.lora.empty()) {
+                        slot.task->n_tokens_shared == 0 && n_prompt_cand >= peer_cfg.min_tokens &&
+                        slot.lora.empty()) {
                         // all but the last 4 tokens go through the pipeline, in the ubatches the local path would decode
                         // (n_ubatch from 0, then the last n_ubatch before the 4); the checkpoint the local path makes
                         // before those last n_ubatch tokens is assembled from the stages' snapshots at that position
@@ -5236,9 +5308,57 @@ private:
                             }
                             prefill_peer_stats pst;
                             prefill_peer_ckpt  pck;
+                            bool cleared_existing = false;
+                            bool peer_ok = false;
                             common_speculative_catchup_join(spec.get());
-                            if (prefill_peer_run(peer_cfg, ctx_tgt, ctx_dft, spec.get(), slot.id, toks.data(), n_send, peer_ub,
-                                                 ck_arg, &pck, pst, slot.prompt_skip_from)) {
+                            {
+                                peer_slot_snap_guard snap_guard(this, /*role=head*/ 1, n_prompt);
+                                peer_ok = prefill_peer_run(peer_cfg, ctx_tgt, ctx_dft, spec.get(), slot.id, toks.data(), n_send, peer_ub,
+                                                           ck_arg, &pck, pst, slot.prompt_skip_from,
+                                                           /*clear_existing=*/ peer_partial, &cleared_existing, &peer_snap_prog);
+                            }
+                            if (cleared_existing) {
+                                if (slot.prompt_origin != nullptr) {
+                                    auto * origin = slot.prompt_origin;
+                                    std::unique_lock<std::mutex> cache_lk;
+                                    if (prompt_cache) {
+                                        cache_lk = std::unique_lock<std::mutex>(prompt_cache->mtx);
+                                    }
+                                    const bool origin_writable = origin->pin_count == 0 && !origin->writing && !origin->broken;
+                                    if (origin_writable) {
+                                        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
+                                            const auto & cur = *it;
+                                            if (!cur.empty() && cur.n_tokens <= origin->prompt.n_tokens() &&
+                                                    (origin->prompt.checkpoints.empty() || origin->prompt.checkpoints.back().n_tokens < cur.n_tokens)) {
+                                                auto next = std::next(it);
+                                                origin->prompt.checkpoints.splice(origin->prompt.checkpoints.end(), slot.prompt.checkpoints, it);
+                                                it = next;
+                                            } else {
+                                                ++it;
+                                            }
+                                        }
+                                    }
+                                    origin->owner = -1;
+                                    slot.prompt_origin = nullptr;
+                                }
+                                slot.prompt.clear();
+                                slot.stats.n_prompt_cached    = 0;
+                                slot.stats.n_prompt_processed = 0;
+                                if (!slot.task->tokens.has_mtmd) {
+                                    slot.prompt_skip_end  = -1;
+                                    slot.prompt_skip_from = -1;
+                                    const llama_pos end = slot.task->n_tokens() - (n_ubatch + 8);
+                                    const int32_t  tail = llama_set_prompt_end(ctx_tgt, slot.id, end);
+                                    if (tail > 0 && end >= tail + 1024) {
+                                        slot.prompt_skip_end = end;
+                                        static const bool align = getenv("LLAMA_DSV41_SKIP_ALIGN") == nullptr || atoi(getenv("LLAMA_DSV41_SKIP_ALIGN")) != 0;
+                                        slot.prompt_skip_from = align ? end - tail : -1;
+                                    } else {
+                                        llama_set_prompt_end(ctx_tgt, slot.id, -1);
+                                    }
+                                }
+                            }
+                            if (peer_ok) {
                                 for (int32_t i = 0; i < n_send; ++i) {
                                     slot.prompt.tokens.push_back(toks[i]);
                                 }
@@ -5246,6 +5366,10 @@ private:
                                 slot.stats.update_prompt_last();
                                 if (!pck.data_tgt.empty()) {
                                     adopt_checkpoint(slot, pck);
+                                }
+                                if (peer_partial) {
+                                    SLT_INF(slot, "prefill-peer partial-cache bypass: dropped %d cached tokens (%d total), 3-node prefill %d tokens in %.0f ms (%.0f tok/s)\n",
+                                            (int) p0, n_prompt, n_send, pst.t_total_ms, n_send * 1000.0 / std::max(1.0, pst.t_total_ms));
                                 }
                             }
                         }
@@ -6903,6 +7027,20 @@ void server_routes::init_routes() {
         if (!params.endpoint_slots) {
             res->error(format_error_response("This server does not support slots endpoint. Start it with `--slots`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
+        }
+
+        // Fast non-blocking progress snapshot while synchronous peer prefill holds queue_tasks
+        {
+            json out;
+            bool no_slot_avail = false;
+            if (ctx_server.try_get_peer_slots_snapshot(!req.get_param("fail_on_no_slot").empty(), out, no_slot_avail)) {
+                if (no_slot_avail) {
+                    res->error(format_error_response("no slot available", ERROR_TYPE_UNAVAILABLE));
+                    return res;
+                }
+                res->ok(out);
+                return res;
+            }
         }
 
         // request slots data using task queue

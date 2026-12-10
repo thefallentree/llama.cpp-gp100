@@ -134,6 +134,13 @@ struct prefill_peer_stats {
     size_t bytes_state  = 0;
 };
 
+// Lightweight lock-free progress snapshot exposed to /slots while queue_tasks is executing a peer prefill
+struct prefill_peer_progress {
+    std::atomic<int32_t> n_done{0};
+    std::atomic<int32_t> n_total{0};
+    std::atomic<int32_t> n_peers{0};
+};
+
 // one peer of the chain: it runs the layers from layer_begin to the next peer's layer_begin (the last one: to the end)
 struct prefill_peer_stage {
     std::string host;
@@ -168,7 +175,8 @@ struct prefill_peer_config {
 bool prefill_peer_run(const prefill_peer_config & cfg,
                       llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec,
                       llama_seq_id seq_id, const llama_token * tokens, int32_t n_split, int32_t n_ubatch,
-                      int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at = -1);
+                      int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at = -1,
+                      bool clear_existing = false, bool * cleared_out = nullptr, prefill_peer_progress * progress = nullptr);
 
 // align_at > 0: a message ends there (the first row of DeepSeek-V4.1's layer-skip tail), so that no ubatch mixes skipped
 // rows with tail rows: a ubatch the tail starts in runs every layer for all its rows
@@ -189,7 +197,7 @@ void prefill_peer_warmup_dft(llama_context * ctx_dft, const prefill_peer_config 
 // idle (prefill_peer_serve_conn: its memories are taken over and left empty) or refuses it (prefill_peer_refuse).
 int  prefill_peer_listen(int port);
 int  prefill_peer_accept(int lfd);
-void prefill_peer_serve_conn(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec);
+void prefill_peer_serve_conn(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, prefill_peer_progress * progress = nullptr);
 void prefill_peer_refuse(int fd);
 // true while this server is a head (prefill_peer_run): the listener refuses hellos itself then (M3: two heads deadlocked)
 bool prefill_peer_head_active();

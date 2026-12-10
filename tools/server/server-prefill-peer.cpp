@@ -604,10 +604,14 @@ void snapshot_partial(llama_context * ctx, llama_seq_id seq_id, int32_t il_lo, i
 bool prefill_peer_run(const prefill_peer_config & cfg,
                       llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec,
                       llama_seq_id seq_id, const llama_token * tokens, int32_t n_split, int32_t n_ubatch,
-                      int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at) {
+                      int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at,
+                      bool clear_existing, bool * cleared_out, prefill_peer_progress * progress) {
     head_active_guard head_guard;
     const double t0 = now_ms();
     stats = {};
+    if (cleared_out) {
+        *cleared_out = false;
+    }
     if (ckpt) {
         *ckpt = {};
     }
@@ -632,9 +636,10 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         return false;
     };
 
-    // the drafter's pending row and deferred rows as they are here, so the last stage's catch-up starts from them
+    // the drafter's pending row and deferred rows as they are here, so the last stage's catch-up starts from them.
+    // When clear_existing is true (partial-cache bypass), start from an empty speculative state at pos 0.
     std::vector<uint8_t> spec_in;
-    if (spec) {
+    if (spec && !clear_existing) {
         common_speculative_catchup_join(spec);
         common_speculative_get_state(spec, seq_id, spec_in);
     }
@@ -676,6 +681,26 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
     if (fd < 0) {
         ::close(lfd);
         return false;
+    }
+
+    if (clear_existing) {
+        // Peer chain accepted MSG_OK: safe to discard local partial KV/draft state and prefill [0, n_send) cleanly.
+        if (cleared_out) {
+            *cleared_out = true;
+        }
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        }
+        if (spec) {
+            common_speculative_catchup_join(spec);
+            common_speculative_set_state(spec, seq_id, {});
+        }
+    }
+    if (progress) {
+        progress->n_total.store(n_split, std::memory_order_relaxed);
+        progress->n_peers.store((int32_t) n_stages, std::memory_order_relaxed);
+        progress->n_done.store(0, std::memory_order_relaxed);
     }
 
     // the residual after the last local layer of every token comes out as the nextn embeddings
@@ -740,6 +765,9 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         msg.n    = n;
         msg.h    = h;
         ok = snd.push(msg);
+        if (ok && progress) {
+            progress->n_done.store(pos0 + n, std::memory_order_relaxed);
+        }
     }
     llama_set_layer_range(ctx_tgt, 0, -1);
     llama_set_embeddings_nextn_slot(ctx_tgt, 0);
@@ -925,7 +953,7 @@ namespace {
 
 // one head's prompt on a peer: its layers, then the next stage's (forwarded) or the drafter's catch-up (last stage);
 // the state goes straight to the head, the chain passes only a status back
-void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec) {
+void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, prefill_peer_progress * progress = nullptr) {
     const llama_model * model = llama_get_model(ctx_tgt);
     const int64_t width = llama_model_n_embd_out(model);
     const llama_seq_id seq_id = 0;
@@ -995,6 +1023,12 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             ::close(fd_next);
         }
         return;
+    }
+
+    if (progress) {
+        progress->n_total.store(n_split, std::memory_order_relaxed);
+        progress->n_peers.store((int32_t) n_st, std::memory_order_relaxed);
+        progress->n_done.store(0, std::memory_order_relaxed);
     }
 
     LOG_WRN("prefill-peer: %d tokens, layers [%d, %d) here%s, checkpoint at %d (t=%" PRId64 ")\n", n_split, il_lo, il_hi, last ? " + the drafter" : "", n_ckpt, wall_ms());
@@ -1173,6 +1207,9 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
                 err = "the next stage is gone";
                 break;
             }
+            if (progress) {
+                progress->n_done.store(pos0 + n, std::memory_order_relaxed);
+            }
             i_msg++;
             continue;
         }
@@ -1188,6 +1225,9 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             ok = false;
             err = "drafter catch-up failed";
             break;
+        }
+        if (progress) {
+            progress->n_done.store(pos0 + n, std::memory_order_relaxed);
         }
         t_compute += now_ms() - tc;
         if (i_msg < 2) {
@@ -1449,9 +1489,9 @@ void prefill_peer_warmup_dft(llama_context * ctx_dft, const prefill_peer_config 
     }
 }
 
-void prefill_peer_serve_conn(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec) {
+void prefill_peer_serve_conn(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, prefill_peer_progress * progress) {
     tune_socket(fd);
-    serve_one(fd, ctx_tgt, ctx_dft, spec);
+    serve_one(fd, ctx_tgt, ctx_dft, spec, progress);
     // nothing of the head's prompt stays behind
     llama_memory_clear(llama_get_memory(ctx_tgt), true);
     if (ctx_dft) {

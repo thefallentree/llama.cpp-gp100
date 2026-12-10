@@ -8002,6 +8002,108 @@ struct test_mul_mat_id_chain : public test_case {
     }
 };
 
+// Full MoE FFN (gate + up + SwiGLU + down + weighted reduction) with mixed K-quant (Q4_K / Q5_K / Q6_K) weights across n = 1..8
+struct test_moe_kq_ffn : public test_case {
+    const ggml_type type_gate;
+    const ggml_type type_up;
+    const ggml_type type_down;
+    const int n_mats;
+    const int n_used;
+    const int64_t n;
+    const int64_t k;
+    const int64_t m;
+    const bool dup;
+    const bool skip;
+
+    std::string vars() override {
+        return VARS_TO_STR10(type_gate, type_up, type_down, n_mats, n_used, n, k, m, dup, skip);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_KQ_FFN";
+    }
+
+    double max_nmse_err() override {
+        return 1e-3;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_moe_kq_ffn(ggml_type type_gate, ggml_type type_up, ggml_type type_down,
+                    int n_mats, int n_used, int64_t n, int64_t k, int64_t m,
+                    bool dup = false, bool skip = false)
+        : type_gate(type_gate), type_up(type_up), type_down(type_down),
+          n_mats(n_mats), n_used(n_used), n(n), k(k), m(m), dup(dup), skip(skip) {
+        GGML_ASSERT(n_used >= 1 && n_used <= n_mats);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * cur = ggml_reshape_3d(ctx, x, k, 1, n);
+
+        ggml_tensor * ids_raw = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats + 1, n);
+        ggml_set_name(ids_raw, "ids");
+        ggml_tensor * ids = ggml_view_2d(ctx, ids_raw, n_used, n, ids_raw->nb[1], sizeof(int32_t));
+        ggml_set_name(ids, "view_of_ids");
+
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_set_name(weights, "weights");
+
+        ggml_tensor * gate_exps = ggml_new_tensor_3d(ctx, type_gate, k, m, n_mats);
+        ggml_tensor * up_exps   = ggml_new_tensor_3d(ctx, type_up,   k, m, n_mats);
+        ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, type_down, m, k, n_mats);
+
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, up_exps,   cur, ids);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_exps, cur, ids);
+        ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
+        ggml_tensor * down = ggml_mul_mat_id(ctx, down_exps, act, ids);
+
+        ggml_tensor * weighted = ggml_mul(ctx, down, weights);
+        if (n_used == 1) {
+            ggml_tensor * out = ggml_reshape_2d(ctx, weighted, k, n);
+            ggml_set_name(out, "moe_kq_out");
+            return out;
+        }
+
+        std::vector<ggml_tensor *> views(n_used);
+        for (int s = 0; s < n_used; ++s) {
+            views[s] = ggml_view_2d(ctx, weighted, k, n, weighted->nb[2], (size_t) s * weighted->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[s]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int s = 1; s < n_used; ++s) {
+            out = ggml_add(ctx, out, views[s]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        ggml_set_name(out, "moe_kq_out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+        if (dup) {
+            std::default_random_engine rng(1234);
+            ggml_tensor * t = ggml_get_tensor(ctx, "ids");
+            for (int64_t r = 0; r < ggml_nrows(t); ++r) {
+                std::vector<int32_t> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; ++i) {
+                    data[i] = (rng() % 4 == 0) ? (int32_t) (rng() % n_mats) : 0;
+                }
+                if (skip) {
+                    mask_skipped_ids(data, r);
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+            }
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -15734,6 +15836,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {1, 3, 8}) {
         test_cases.emplace_back(new test_mul_mat_id_chain(GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, 3, 16, 6, n, 1024, 768));
         test_cases.emplace_back(new test_mul_mat_id_chain(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, 2, 16, 6, n, 768, 1024));
+    }
+
+    // Qwen4-style & heterogeneous mixed K-quant (Q4_K / Q5_K / Q6_K) MoE decode FFN across n = 1..8 (fn-moe-kq)
+    {
+        const std::array<std::array<ggml_type, 3>, 6> kq_mixes = {{
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K },
+            { GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K },
+            { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K },
+            { GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K },
+            { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K },
+        }};
+        for (const auto & mix : kq_mixes) {
+            for (int n = 1; n <= 8; ++n) {
+                test_cases.emplace_back(new test_moe_kq_ffn(mix[0], mix[1], mix[2], 8, 4, n, 512, 256));
+            }
+        }
+        for (int n : {1, 2, 3, 4, 5, 8}) {
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K,  8, 4, n,  512, 512));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,  6, 4, n,  512, 256, /*dup =*/ true,  /*skip =*/ false));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,  8, 4, n,  512, 256, /*dup =*/ false, /*skip =*/ true));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,  6, 4, n,  512, 256, /*dup =*/ true,  /*skip =*/ true));
+            // Non-tile-aligned row counts for both up+gate (m = 100) and down (m = 100 on MUL_MAT_ID)
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_F32,   8, 4, n,  512, 100));
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8, 4, false, 100, n, 256, 0, true, true));
+        }
     }
 
     // repeated expert ids within a row

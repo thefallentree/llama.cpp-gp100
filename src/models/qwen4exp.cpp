@@ -870,14 +870,33 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
+    // Rows without an output only write their K/V above (the catch-up rows of the accepted tokens, a prompt's rows):
+    // what follows reaches nothing but h_nextn and the logits, and h_nextn is masked to the output rows, so the FFN and
+    // the head run on the output rows only (as the trunk's last layer does, crop_before_nextn). The rows are taken from
+    // the output of the FFN mix: the AllReduce epilogue of attn_output and the HC tail fused with it see the graph as
+    // before (their matmuls read the weights once whatever the row count), the MoE, the shared expert and the router
+    // run on fewer rows. A window of one row (a draft step) has nothing to drop and keeps its graph.
+    // LLAMA_MTP_CROP=0: the FFN on every row, as before.
+    static const bool mtp_crop = getenv("LLAMA_MTP_CROP") == nullptr || atoi(getenv("LLAMA_MTP_CROP")) != 0;
+    const bool crop = mtp_crop && crop_before_nextn(inp_out_ids) && n_outputs < n_tokens;
+
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-    cur    = ffn_mix.cur;
+    cur = ffn_mix.cur;
+    if (crop) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        if (ffn_mix.inject) {
+            ffn_mix.inject = ggml_get_rows(ctx0, ffn_mix.inject, inp_out_ids);
+        }
+        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+    }
     cur    = build_layer_ffn(cur, il);
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
     // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+    ggml_tensor * flat_out = inp_out_ids && !crop ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
@@ -1580,7 +1599,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override {
-        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        mctx      = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        n_threads = params.cparams.n_threads_batch;
         if (emb != nullptr) {
             return emb->ne[1] == (int64_t) params.ubatch.n_tokens;
         }
@@ -1595,6 +1615,8 @@ public:
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
     ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens], gathered here when the table is in host memory
 
+    int n_threads = 1; // the batch threads, for the gather of a prompt ubatch's rows
+
     const llama_model & model;
 
     // the predecessor tokens live in the attention KV cells (ext.tok)
@@ -1602,6 +1624,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<int32_t>     idx_buf;
     std::vector<float>       emb_buf;
 };
 
@@ -1626,7 +1649,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
-    std::vector<int32_t> idx(n_heads * n_tokens);
+    idx_buf.resize(n_heads * n_tokens);
+    auto & idx = idx_buf;
 
     GGML_ASSERT(mctx != nullptr);
 
@@ -1645,7 +1669,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1690,20 +1714,33 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         FN_PROF_T(t_p2);
         emb_buf.resize(idx.size() * head_dim);
-        // the rows are spread over a table of tens of GB: start all the cache misses before the first row is read
-        for (size_t k = 0; k < idx.size(); ++k) {
-            const char * row = (const char *) ple->data + (size_t) idx[k] * ple->nb[1];
-            for (size_t o = 0; o < ple->nb[1]; o += 64) {
-                __builtin_prefetch(row + o);
+        // the rows are spread over a table of tens of GB: start the cache misses before the rows are read
+        const auto gather = [&](size_t k0, size_t k1) {
+            for (size_t k = k0; k < k1; ++k) {
+                const char * row = (const char *) ple->data + (size_t) idx[k] * ple->nb[1];
+                for (size_t o = 0; o < ple->nb[1]; o += 64) {
+                    __builtin_prefetch(row + o);
+                }
             }
-        }
-        for (size_t k = 0; k < idx.size(); ++k) {
-            const char * row = (const char *) ple->data + (size_t) idx[k] * ple->nb[1];
-            if (ple->type == GGML_TYPE_F32) {
-                memcpy(emb_buf.data() + k*head_dim, row, head_dim*sizeof(float));
-            } else {
-                traits->to_float(row, emb_buf.data() + k*head_dim, head_dim);
+            for (size_t k = k0; k < k1; ++k) {
+                const char * row = (const char *) ple->data + (size_t) idx[k] * ple->nb[1];
+                if (ple->type == GGML_TYPE_F32) {
+                    memcpy(emb_buf.data() + k*head_dim, row, head_dim*sizeof(float));
+                } else {
+                    traits->to_float(row, emb_buf.data() + k*head_dim, head_dim);
+                }
             }
+        };
+        // A prompt ubatch reads its rows across persistent host-gather workers: one thread waited on the cache misses
+        // of the 11.5 GB table for 11.6 ms per 1024-token ubatch, in front of the window. LLAMA_PLE_THREADS=n (1 = one
+        // thread), LLAMA_PLE_THREADS_MIN: the ubatch size from which it pays (default 64).
+        static const int ple_threads     = getenv("LLAMA_PLE_THREADS") != nullptr ? std::max(1, atoi(getenv("LLAMA_PLE_THREADS"))) : 0;
+        static const int ple_threads_min = getenv("LLAMA_PLE_THREADS_MIN") != nullptr ? atoi(getenv("LLAMA_PLE_THREADS_MIN")) : 64;
+        const int n_thr_max = ple_threads > 0 ? ple_threads : std::min(8, std::max(1, n_threads));
+        if (n_tokens < ple_threads_min || n_thr_max <= 1) {
+            gather(0, idx.size());
+        } else {
+            llm_graph_parallel_for(n_thr_max, idx.size(), 64, gather);
         }
         FN_PROF_ADD("ple.rows", t_p2);
         FN_PROF_T(t_p3);
@@ -1792,6 +1829,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
             (ple->type == GGML_TYPE_F32 || ggml_get_type_traits(ple->type)->to_float != nullptr)) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
         ggml_set_input(ple_inp->emb);
+        ple_inp->n_threads = cparams.n_threads_batch;
         ggml_tensor * emb = ple_inp->emb;
         res->add_input(std::move(ple_inp));
         cb(emb, "ple_embd", -1);

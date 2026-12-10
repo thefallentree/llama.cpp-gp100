@@ -165,16 +165,21 @@ public:
     std::vector<float>  rows_buf;
 
     float scale_tok = 1.0f;
+    int   n_threads = 1;
 
     const int64_t n_embd = 0;
 };
+
+// Run fn(k0, k1) over [0, n_items) across up to n_threads persistent host-gather workers (sleeping when idle, with
+// the process's initial CPU affinity so a pinned launcher thread does not confine them to one core).
+void llm_graph_parallel_for(int n_threads, size_t n_items, size_t min_items_per_thread, const std::function<void(size_t, size_t)> & fn);
 
 // Whether the rows of tok_embd can be gathered on the host (a table in host memory of a type with to_float):
 // gathering them in set_input saves the CPU split that a get_rows of a host table costs every graph.
 bool llm_graph_tok_embd_host(const ggml_tensor * tok_embd);
 
 // rows ids[0..n) of tok_embd (llm_graph_tok_embd_host) as floats at dst, n_embd = tok_embd->ne[0] apart
-void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, int64_t n, float * dst);
+void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, int64_t n, float * dst, int n_threads = 1);
 
 // the residual rows of a ubatch that starts past layer 0 (llama_set_hc_input): row r of data is the residual of
 // the token at position pos0 + r, width floats each
@@ -232,7 +237,8 @@ public:
 
     // the graph reads the embd input as its token embeddings (built for an embd ubatch: image rows), not the tokens;
     // a graph built for one kind of ubatch is not reused for the other
-    bool embd_in = false;
+    bool embd_in   = false;
+    int  n_threads = 1;
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;

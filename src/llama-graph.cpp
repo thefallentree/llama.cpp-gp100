@@ -39,6 +39,14 @@ FN_PROF_DECL("graph");
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 // dedup helpers
 
@@ -145,6 +153,134 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+#if defined(__linux__)
+// Captured before the CUDA window launcher pins the main decode thread to a single core.
+static cpu_set_t llm_host_gather_cpus;
+static const bool llm_host_gather_cpus_ok = [] {
+    CPU_ZERO(&llm_host_gather_cpus);
+    return sched_getaffinity(0, sizeof(llm_host_gather_cpus), &llm_host_gather_cpus) == 0;
+}();
+#endif
+
+namespace {
+
+struct llm_host_gather_pool {
+    static constexpr int MAX_WORKERS = 15;
+
+    std::mutex              call_mtx;
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+
+    uint64_t gen            = 0;
+    int      active_workers = 0;
+    int      pending        = 0;
+    size_t   n_items        = 0;
+    size_t   chunk          = 0;
+    bool     stop           = false;
+    const std::function<void(size_t, size_t)> * fn = nullptr;
+
+    ~llm_host_gather_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
+    void worker_main(int id, uint64_t seen_init) {
+#if defined(__linux__)
+        if (llm_host_gather_cpus_ok) {
+            pthread_setaffinity_np(pthread_self(), sizeof(llm_host_gather_cpus), &llm_host_gather_cpus);
+        }
+#endif
+        uint64_t seen = seen_init;
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv_work.wait(lock, [&] { return stop || gen != seen; });
+            if (stop) {
+                return;
+            }
+            seen = gen;
+            if (id >= active_workers) {
+                continue;
+            }
+            const auto * f  = fn;
+            const size_t k0 = std::min(n_items, (size_t) (id + 1) * chunk);
+            const size_t k1 = std::min(n_items, k0 + chunk);
+            lock.unlock();
+            if (k0 < k1) {
+                (*f)(k0, k1);
+            }
+            lock.lock();
+            if (--pending == 0) {
+                cv_done.notify_one();
+            }
+        }
+    }
+
+    void run(int n_thr, size_t total, const std::function<void(size_t, size_t)> & user_fn) {
+        std::unique_lock<std::mutex> call_lock(call_mtx, std::try_to_lock);
+        if (!call_lock.owns_lock()) {
+            // another context (e.g. async draft catch-up) is already using the pool
+            user_fn(0, total);
+            return;
+        }
+        size_t c0 = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            const int n_need = std::min(MAX_WORKERS, n_thr - 1);
+            while ((int) workers.size() < n_need) {
+                const int      id      = (int) workers.size();
+                const uint64_t cur_gen = gen;
+                workers.emplace_back([this, id, cur_gen] { worker_main(id, cur_gen); });
+            }
+            fn             = &user_fn;
+            n_items        = total;
+            const int eff  = n_need + 1;
+            chunk          = (total + eff - 1) / eff;
+            active_workers = n_need;
+            pending        = n_need;
+            c0             = std::min(total, chunk);
+            ++gen;
+        }
+        cv_work.notify_all();
+        if (c0 > 0) {
+            user_fn(0, c0);
+        }
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv_done.wait(lock, [&] { return pending == 0; });
+            fn = nullptr;
+        }
+    }
+};
+
+} // namespace
+
+void llm_graph_parallel_for(int n_threads, size_t n_items, size_t min_items_per_thread, const std::function<void(size_t, size_t)> & fn) {
+    if (n_items == 0) {
+        return;
+    }
+    static const int env_threads = getenv("LLAMA_HOST_GATHER_THREADS") != nullptr ? std::max(1, atoi(getenv("LLAMA_HOST_GATHER_THREADS"))) : 0;
+    const int cap = env_threads > 0 ? env_threads : std::min(8, std::max(1, n_threads));
+    const int n_thr = min_items_per_thread > 0
+        ? std::min<int>(cap, (int) ((n_items + min_items_per_thread - 1) / min_items_per_thread))
+        : cap;
+    if (n_thr <= 1 || n_items <= min_items_per_thread) {
+        fn(0, n_items);
+        return;
+    }
+    static llm_host_gather_pool pool;
+    pool.run(n_thr, n_items, fn);
+}
+
 bool llm_graph_tok_embd_host(const ggml_tensor * tok_embd) {
     static const bool enabled = getenv("LLAMA_EMBD_HOST_ROWS") == nullptr || atoi(getenv("LLAMA_EMBD_HOST_ROWS")) != 0;
     return enabled && tok_embd != nullptr && tok_embd->data != nullptr && tok_embd->buffer != nullptr &&
@@ -152,18 +288,39 @@ bool llm_graph_tok_embd_host(const ggml_tensor * tok_embd) {
            (tok_embd->type == GGML_TYPE_F32 || ggml_get_type_traits(tok_embd->type)->to_float != nullptr);
 }
 
-void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, const int64_t n, float * dst) {
-    const int64_t n_embd = tok_embd->ne[0];
-    const auto *  traits = ggml_get_type_traits(tok_embd->type);
-    for (int64_t k = 0; k < n; ++k) {
-        GGML_ASSERT(ids[k] >= 0 && ids[k] < tok_embd->ne[1]);
-        const char * row = (const char *) tok_embd->data + (size_t) ids[k]*tok_embd->nb[1];
-        if (tok_embd->type == GGML_TYPE_F32) {
-            memcpy(dst + k*n_embd, row, n_embd*sizeof(float));
-        } else {
-            traits->to_float(row, dst + k*n_embd, n_embd);
-        }
+void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, const int64_t n, float * dst, const int n_threads) {
+    if (n <= 0) {
+        return;
     }
+    const int64_t n_embd    = tok_embd->ne[0];
+    const size_t  row_bytes = tok_embd->nb[1];
+    const auto *  traits    = ggml_get_type_traits(tok_embd->type);
+    static const int min_tok = getenv("LLAMA_EMBD_THREADS_MIN") != nullptr ? std::max(1, atoi(getenv("LLAMA_EMBD_THREADS_MIN"))) : 64;
+    const auto gather_range = [&](size_t k0, size_t k1) {
+        if (k1 - k0 > 1) {
+            for (size_t k = k0; k < k1; ++k) {
+                GGML_ASSERT(ids[k] >= 0 && ids[k] < tok_embd->ne[1]);
+                const char * row = (const char *) tok_embd->data + (size_t) ids[k]*row_bytes;
+                for (size_t o = 0; o < row_bytes; o += 64) {
+                    __builtin_prefetch(row + o);
+                }
+            }
+        }
+        for (size_t k = k0; k < k1; ++k) {
+            GGML_ASSERT(ids[k] >= 0 && ids[k] < tok_embd->ne[1]);
+            const char * row = (const char *) tok_embd->data + (size_t) ids[k]*row_bytes;
+            if (tok_embd->type == GGML_TYPE_F32) {
+                memcpy(dst + k*n_embd, row, n_embd*sizeof(float));
+            } else {
+                traits->to_float(row, dst + k*n_embd, n_embd);
+            }
+        }
+    };
+    if (n < min_tok || n_threads <= 1) {
+        gather_range(0, (size_t) n);
+        return;
+    }
+    llm_graph_parallel_for(n_threads, (size_t) n, 16, gather_range);
 }
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
@@ -172,13 +329,17 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         const int64_t n_tokens = ubatch->n_tokens;
         GGML_ASSERT(embd && embd->ne[0] == n_embd && embd->ne[1] == n_tokens && tok_embd_host->ne[0] == n_embd);
         rows_buf.resize((size_t) n_tokens*n_embd);
-        for (int64_t i = 0; i < n_tokens; ++i) {
-            const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
-            if (is_embd) {
-                GGML_ASSERT(ubatch->embd);
-                memcpy(rows_buf.data() + i*n_embd, ubatch->embd + i*n_embd, n_embd*sizeof(float));
-            } else {
-                llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*n_embd);
+        if (ubatch->token && !ubatch->is_mixed()) {
+            llm_graph_gather_tok_embd(tok_embd_host, ubatch->token, n_tokens, rows_buf.data(), n_threads);
+        } else {
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
+                if (is_embd) {
+                    GGML_ASSERT(ubatch->embd);
+                    memcpy(rows_buf.data() + i*n_embd, ubatch->embd + i*n_embd, n_embd*sizeof(float));
+                } else {
+                    llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*n_embd, 1);
+                }
             }
         }
         ggml_backend_tensor_set(embd, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
@@ -270,6 +431,7 @@ void llm_graph_input_embd::token_tensors(std::vector<ggml_tensor *> & out) const
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    n_threads = params.cparams.n_threads_batch;
     bool res = true;
 
     if (tok_embd_host != nullptr) {
@@ -297,7 +459,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         const int64_t w = tok_rows->ne[0];
         rows_buf.resize((size_t) n_tokens*w);
         if (ubatch->token && !ubatch->is_mixed()) {
-            llm_graph_gather_tok_embd(tok_embd_host, ubatch->token, n_tokens, rows_buf.data());
+            llm_graph_gather_tok_embd(tok_embd_host, ubatch->token, n_tokens, rows_buf.data(), n_threads);
         } else {
             // image rows (an embd or mixed ubatch) are their own embeddings, the token rows come from the table
             GGML_ASSERT(ubatch->embd && w == n_embd);
@@ -367,6 +529,7 @@ bool llm_graph_input_hc_rows::can_reuse(const llm_graph_params & params) {
 }
 
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
+    n_threads = params.cparams.n_threads_batch;
     bool res = true;
 
     res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
@@ -521,6 +684,12 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
         if (ubatch->output[i]) {
             data[n_outputs++] = i;
         }
+    }
+
+    // a graph built with more output rows than the ubatch marks (a prompt ubatch padded to one output, see
+    // llama_context::decode_impl): the rest read the last row, nothing extracts them
+    for (int i = n_outputs; i < (int) this->n_outputs; ++i) {
+        data[i] = (int32_t) n_tokens - 1;
     }
 }
 
@@ -3044,6 +3213,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+    inp->n_threads = cparams.n_threads_batch;
 
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
@@ -3242,6 +3412,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 }
 
 ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const {
+    inp->n_threads = cparams.n_threads_batch;
     if (ubatch.data && !ubatch.data->embd_state_row.empty()) {
         GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd_state);
 

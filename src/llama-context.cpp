@@ -433,6 +433,17 @@ llama_context::llama_context(
     }
 
     cparams.n_graph_slots = std::max(1u, params.n_graph_slots);
+    {
+        // A recurrent or hybrid model decodes the first token of a sequence with a zeroed state (rs_z >= 0) and the
+        // rest in place (rs_z == -1): with one graph slot (llama-bench, or a caller without speculation) the two shapes
+        // evict each other on every sequence (two rebuilds per tg128 run, ~1.4 ms/tok). Keep at least two small-ubatch
+        // slots (~3 MiB/slot, released on OOM); LLAMA_GRAPH_SLOTS_MIN overrides the floor (1 = single slot).
+        const char * env = getenv("LLAMA_GRAPH_SLOTS_MIN");
+        const uint32_t min_slots = env != nullptr ? (uint32_t) std::max(1, atoi(env)) :
+            (!cparams.embeddings && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+             (llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch)) ? 2u : 1u);
+        cparams.n_graph_slots = std::max(cparams.n_graph_slots, min_slots);
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -3181,6 +3192,26 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
             return -1;
         }
 
+        // A prompt-sized ubatch without outputs, in a batch that outputs (in a later ubatch), is built with one output row
+        // anyway (the last row, read by nothing), so that it has the topology of the ubatch that outputs: the large graphs
+        // share the main scheduler, which keeps one graph (gf_res_prev_active), and a batch of -b 2048 at -ub 1024
+        // alternated 0 and 1 outputs, so every prompt ubatch rebuilt and reallocated its graph (33 ms of the ~780 ms of a
+        // 1024-token ubatch, 48 of 48 misses). The extra row costs the output head on one row (~0.8 ms); a batch without
+        // outputs (the head of a long prompt) keeps its graph of none. Not with backend samplers (they would sample the
+        // row), not for a draft graph, nor when the prompt skip applies (it needs a ubatch without outputs).
+        // LLAMA_PROMPT_OUT_PAD=0: as before.
+        const int32_t n_outputs_real = n_outputs;
+        {
+            static const bool out_pad = getenv("LLAMA_PROMPT_OUT_PAD") == nullptr || atoi(getenv("LLAMA_PROMPT_OUT_PAD")) != 0;
+            const llm_graph_type gtype_cur = ctx_type_to_graph_type(cparams.ctx_type);
+            if (out_pad && n_outputs_real == 0 && n_outputs_all > 0 && !prepare && n_chain == 0 && memory &&
+                    !cparams.embeddings && gtype_cur == LLM_GRAPH_TYPE_DEFAULT &&
+                    (int) ubatch.n_tokens > LLAMA_GRAPH_SLOT_N_TOKENS_MAX && sampling.samplers.empty() &&
+                    !prompt_skip_for(ubatch, 0, gtype_cur)) {
+                n_outputs = 1;
+            }
+        }
+
         FN_PROF_T(t_d4);
         if (prepare) {
             ggml_backend_sched_set_deferred_inputs(sched.get(), true);
@@ -3200,6 +3231,8 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
             }
         }
         FN_PROF_ADD("decode.process_ubatch", t_d4);
+        // the outputs that are read (a padded ubatch has none)
+        n_outputs = n_outputs_real;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

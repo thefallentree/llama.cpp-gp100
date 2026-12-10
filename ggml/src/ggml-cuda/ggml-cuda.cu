@@ -47,6 +47,7 @@
 #include "ggml-cuda/moe-host-cpu.h"
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/fn-engine.cuh"
+#include "ggml-cuda/fn-moe-kq.cuh"
 #include "ggml-cuda/fattn-sel.cuh"
 #include "ggml-cuda/expert-cache.cuh"
 #include "fn-prof.h"
@@ -3587,6 +3588,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     }
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
+        if (ggml_cuda_fn_moe_kq_mmid_supported(src0, src1, dst->src[2], dst)) {
+            return false;
+        }
         // must mirror the routing in ggml_cuda_mul_mat_id: Q4_1_G64 has no generic
         // MMVQ kernel and always takes the sync fallback for indirect mat-muls
         if (ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_Q4_1_G64) {
@@ -4008,6 +4012,10 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32 && !ctx.mmid_force_fallback) {
+        if (ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_fn_moe_kq_mmid_supported(src0, src1, ids, dst)) {
+            ggml_cuda_fn_moe_kq_mmid(ctx, src0, src1, ids, dst);
+            return false;
+        }
         if (ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst)) {
             ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ false,
                     scale_fold ? (const float *) fusion.x_scale->data : nullptr);

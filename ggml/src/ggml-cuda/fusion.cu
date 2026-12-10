@@ -5,6 +5,7 @@
 #include "cpy.cuh"
 #include "dsv4-hc.cuh"
 #include "fn-engine.cuh"
+#include "fn-moe-kq.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "hc-mix.cuh"
@@ -191,9 +192,17 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
-    // fusion is not universally faster on Pascal
+    // fusion is not universally faster on Pascal, except sm_60 batched Q4_K/Q5_K MUL_MAT_ID (mul_mat_vec_q_moe<*, 2, true>,
+    // REG 60/63 STACK 0 SHARED 0), which eliminates duplicate quantize_row_q8_1 + 2nd MMVQ + SwiGLU launches on n >= 2
     if (cc < GGML_CUDA_CC_VOLTA) {
-        return false;
+        const bool sm60_kq_moe_ok =
+            GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_DP4A &&
+            ggml_cuda_fn_moe_kq_enabled() &&
+            tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] >= 2 && src0->ne[0] > 256 &&
+            (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K);
+        if (!sm60_kq_moe_ok) {
+            return false;
+        }
     }
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
@@ -3097,6 +3106,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
+    // sm_60 K-quant (Q4_K / Q5_K / Q6_K) fused gate + up + SwiGLU with in-kernel expert deduplication (n = 1..8)
+    if (node->op == GGML_OP_MUL_MAT_ID && !scaled_mm && i + 2 < cgraph->n_nodes &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+        ggml_tensor *       glu  = cgraph->nodes[i + 2];
+        const ggml_tensor * gate = glu->src[0];
+        const ggml_tensor * up   = glu->src[1];
+        const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                        (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+        const ggml_op ops[3] = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+        const int out_node = i + 2;
+        if (ok && ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out_node, 1) &&
+                ggml_cuda_fn_moe_kq_up_matches(gate, up, glu, cuda_ctx->device, /*check_batch =*/ true) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_node, 1, up->src[1])) {
+            ggml_cuda_fn_moe_kq_up(*cuda_ctx, gate, up, glu);
+            return 2;
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cuda_mmid_cold(node) && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
@@ -3832,7 +3860,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       ggml_cuda_fn_moe_kq_up_matches(gate, up, glu, cuda_ctx->device, /*check_batch =*/ false))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;

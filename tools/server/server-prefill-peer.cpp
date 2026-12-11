@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -24,6 +25,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -51,7 +53,9 @@ constexpr size_t   MAX_CACHE_TOTAL_BYTES  = 8ull << 30;
 // protocol 4: the hello carries n_ckpt; the stages snapshot their recurrent rows (and the drafter) before the ubatch
 // that starts there and return the snapshot with the result
 // protocol 5: uses the rs_replay recurrent state wire format (incompatible with pre-rs_replay v4 peers)
-constexpr uint32_t PROTO_VERSION = 5;
+// protocol 6: prompts with images: the hello carries the rows' M-RoPE positions, the image rows have the token
+// LLAMA_TOKEN_NULL, and a message of image rows (a message holds one kind) has their embeddings behind the residual
+constexpr uint32_t PROTO_VERSION = 6;
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -329,13 +333,33 @@ struct ubatch_msg {
     int32_t       n    = 0;
     float *       h    = nullptr; // the context's nextn buffer (sender) or a pinned slot (receiver)
     int           slot = -1;
+
+    // image rows: their embeddings (n_embd floats per row from embd_off on), kept alive until they are sent
+    std::shared_ptr<const std::vector<float>> embd;
+    size_t                                    embd_off = 0;
 };
+
+// rows [pos0, pos0 + n) of the prompt as a batch, all text or all image rows; pos holds GGML_MROPE_SECTIONS positions per
+// row, or is empty for a plain text prompt (position == row)
+void add_rows(common_batch & batch, const llama_token * tokens, const std::vector<llama_pos> & pos, const ubatch_msg & u, int64_t n_embd, llama_seq_id seq_id) {
+    for (int32_t i = 0; i < u.n; ++i) {
+        const int32_t r = u.pos0 + i;
+        if (pos.empty()) {
+            batch.add(tokens[r], r, seq_id, false);
+        } else if (tokens[r] != LLAMA_TOKEN_NULL) {
+            batch.add(tokens[r], pos[(size_t) r*GGML_MROPE_SECTIONS], seq_id, false);
+        } else {
+            batch.add_embd({ u.embd->data() + u.embd_off + (size_t) i*n_embd, 1, (size_t) n_embd }, &pos[(size_t) r*GGML_MROPE_SECTIONS], seq_id, false);
+        }
+    }
+}
 
 // sends the queued ubatches in order on its own thread straight from the nextn buffer (no copy on the main thread); the
 // main thread waits for n_sent before it reuses a nextn slot
 struct sender {
     int fd = -1;
-    int64_t width = 0;
+    int64_t width  = 0;
+    int64_t n_embd = 0;
     std::mutex m;
     std::condition_variable cv;
     std::deque<ubatch_msg> q;
@@ -345,9 +369,10 @@ struct sender {
     int64_t n_sent   = 0;
     std::thread th;
 
-    void start(int fd_, int64_t width_) {
-        fd    = fd_;
-        width = width_;
+    void start(int fd_, int64_t width_, int64_t n_embd_) {
+        fd     = fd_;
+        width  = width_;
+        n_embd = n_embd_;
         th = std::thread([this]() { run(); });
     }
 
@@ -364,7 +389,8 @@ struct sender {
                 q.pop_front();
             }
             const bool ok = send_val(fd, MSG_UBATCH) && send_val(fd, msg.pos0) && send_val(fd, msg.n) &&
-                            send_all(fd, msg.h, (size_t) msg.n*width*sizeof(float));
+                            send_all(fd, msg.h, (size_t) msg.n*width*sizeof(float)) &&
+                            (!msg.embd || send_all(fd, msg.embd->data() + msg.embd_off, (size_t) msg.n*n_embd*sizeof(float)));
             std::lock_guard<std::mutex> lk(m);
             if (!ok) {
                 failed = true;
@@ -494,11 +520,13 @@ struct result_endpoint {
 
 // HELLO: the prompt, the stages from the receiver on (the receiver is stages[0]) and the result endpoint
 bool send_hello(int fd, const std::vector<prefill_peer_stage> & stages, const llama_token * tokens, int32_t n_split,
-                int32_t n_ubatch, int32_t n_ckpt, const std::vector<uint8_t> & spec_in, int64_t width, const result_endpoint & ep) {
+                int32_t n_ubatch, int32_t n_ckpt, const std::vector<llama_pos> & pos, const std::vector<uint8_t> & spec_in, int64_t width, const result_endpoint & ep) {
     const uint32_t version = PROTO_VERSION;
     const uint32_t n_st    = stages.size();
+    const uint32_t n_pos   = pos.size();
     bool ok = send_val(fd, MSG_HELLO) && send_val(fd, version) && send_val(fd, n_split) && send_val(fd, n_ubatch) && send_val(fd, n_ckpt) &&
-              send_all(fd, tokens, (size_t) n_split*sizeof(llama_token)) && send_blob(fd, spec_in) && send_val(fd, n_st);
+              send_all(fd, tokens, (size_t) n_split*sizeof(llama_token)) && send_val(fd, n_pos) &&
+              (n_pos == 0 || send_all(fd, pos.data(), pos.size()*sizeof(llama_pos))) && send_blob(fd, spec_in) && send_val(fd, n_st);
     for (const auto & st : stages) {
         const int32_t port = st.port, lb = st.layer_begin;
         ok = ok && send_string(fd, st.host) && send_val(fd, port) && send_val(fd, lb);
@@ -605,7 +633,7 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
                       llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec,
                       llama_seq_id seq_id, const llama_token * tokens, int32_t n_split, int32_t n_ubatch,
                       int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at,
-                      bool clear_existing, bool * cleared_out, prefill_peer_progress * progress) {
+                      bool clear_existing, bool * cleared_out, prefill_peer_progress * progress, const prefill_peer_media * media) {
     head_active_guard head_guard;
     const double t0 = now_ms();
     stats = {};
@@ -622,7 +650,12 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         n_ckpt = -1;
     }
 
-    const int64_t width = llama_model_n_embd_out(llama_get_model(ctx_tgt));
+    const int64_t width  = llama_model_n_embd_out(llama_get_model(ctx_tgt));
+    const int64_t n_embd = llama_model_n_embd_inp(llama_get_model(ctx_tgt));
+
+    static const std::vector<llama_pos> no_pos;
+    const std::vector<llama_pos> & pos = media ? media->pos : no_pos;
+    GGML_ASSERT(pos.empty() || pos.size() == (size_t) n_split*GGML_MROPE_SECTIONS);
 
     auto fail = [&](const char * what) {
         LOG_WRN("prefill-peer: %s, the prompt is decoded here\n", what);
@@ -668,7 +701,7 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
             continue;
         }
         ep.host = local_ip(fdc); // this host as the peers reach it
-        if (send_hello(fdc, chain, tokens, n_split, n_ubatch, n_ckpt, spec_in, width, ep)) {
+        if (send_hello(fdc, chain, tokens, n_split, n_ubatch, n_ckpt, pos, spec_in, width, ep)) {
             fd       = fdc;
             split    = chain[0].layer_begin;
             n_stages = chain.size();
@@ -708,7 +741,7 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
     llama_set_layer_range(ctx_tgt, 0, split);
 
     sender snd;
-    snd.start(fd, width);
+    snd.start(fd, width, n_embd);
 
     // one ubatch per message: the chain fills and drains in one ubatch per stage (the ubatches are the ones the local
     // path decodes; LLAMA_PREFILL_PEER_CHUNK=n sends n ubatches per message)
@@ -721,18 +754,49 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
     static hbuf head_ck; // this node's layers' recurrent rows before the ubatch at n_ckpt
     head_ck.clear();
     double t_ck_ms = 0.0;
+    size_t i_img = 0; // the first image that ends after off
+    std::shared_ptr<const std::vector<float>> img_embd;
+    double t_enc_ms = 0.0;
     for (int32_t off = 0; off < n_split && ok; ++i_msg) {
         // the messages are cut at n_ckpt, so the stages see one ubatch that starts there (the local path's last one)
         int32_t n = std::min(n_chunk, (n_ckpt > off ? n_ckpt : n_split) - off);
         if (align_at > off && align_at < off + n) {
             n = align_at - off;   // the skip tail starts on a message boundary
         }
+        // a message holds text rows or rows of one image
+        ubatch_msg msg;
+        if (media) {
+            while (i_img < media->images.size() && media->images[i_img].second <= off) {
+                ++i_img;
+                img_embd.reset();
+            }
+            if (i_img < media->images.size()) {
+                const auto & img = media->images[i_img];
+                n = std::min(n, (off < img.first ? img.first : img.second) - off);
+                if (off >= img.first) {
+                    if (!img_embd) {
+                        // encoded when the pipeline gets here: the ubatches before it are on their way through the
+                        // peers, and a refused prompt has encoded nothing
+                        const double te = now_ms();
+                        img_embd = media->encode(img.first);
+                        t_enc_ms += now_ms() - te;
+                        if (!img_embd || img_embd->size() != (size_t) (img.second - img.first)*n_embd) {
+                            LOG_WRN("prefill-peer: the image at %d did not encode\n", img.first);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    msg.embd     = img_embd;
+                    msg.embd_off = (size_t) (off - img.first)*n_embd;
+                }
+            }
+        }
         const int32_t pos0 = off;
         off += n;
+        msg.pos0 = pos0;
+        msg.n    = n;
         batch.clear();
-        for (int32_t i = 0; i < n; ++i) {
-            batch.add(tokens[pos0 + i], pos0 + i, seq_id, false);
-        }
+        add_rows(batch, tokens, pos, msg, n_embd, seq_id);
         // the slot this ubatch writes was read by the sender n_slots messages ago: wait for that send
         const double tw0 = now_ms();
         if (!snd.wait_sent(i_msg - (n_slots - 1))) {
@@ -760,10 +824,7 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         if (i_msg == 0) {
             LOG_WRN("prefill-peer: first ubatch out after %.0f ms (t=%" PRId64 ")\n", now_ms() - t0, wall_ms());
         }
-        ubatch_msg msg;
-        msg.pos0 = pos0;
-        msg.n    = n;
-        msg.h    = h;
+        msg.h = h;
         ok = snd.push(msg);
         if (ok && progress) {
             progress->n_done.store(pos0 + n, std::memory_order_relaxed);
@@ -781,6 +842,9 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
     }
     const double t_split_done = now_ms();
     LOG_WRN("prefill-peer: split part sent, END (t=%" PRId64 ")\n", wall_ms());
+    if (media) {
+        LOG_WRN("prefill-peer: %zu image(s) encoded in %.0f ms\n", media->images.size(), t_enc_ms);
+    }
 
     // the results: each stage connects here when it is done (the middle stages while the last one still computes), and
     // its part is restored as it lands; the chain's status (OK / error) comes back on fd when every stage is done
@@ -955,10 +1019,11 @@ namespace {
 // the state goes straight to the head, the chain passes only a status back
 void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, prefill_peer_progress * progress = nullptr) {
     const llama_model * model = llama_get_model(ctx_tgt);
-    const int64_t width = llama_model_n_embd_out(model);
+    const int64_t width  = llama_model_n_embd_out(model);
+    const int64_t n_embd = llama_model_n_embd_inp(model);
     const llama_seq_id seq_id = 0;
 
-    uint32_t msg = 0, version = 0, n_st = 0;
+    uint32_t msg = 0, version = 0, n_st = 0, n_pos = 0;
     int32_t  n_split = 0, n_ubatch = 0, n_ckpt = -1;
     if (!recv_val(fd, msg) || msg != MSG_HELLO || !recv_val(fd, version) || version != PROTO_VERSION ||
         !recv_val(fd, n_split) || !recv_val(fd, n_ubatch) || !recv_val(fd, n_ckpt) || n_split <= 0 || n_ubatch <= 0) {
@@ -966,8 +1031,14 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
         return;
     }
     std::vector<llama_token> tokens(n_split);
+    std::vector<llama_pos> pos;
     std::vector<uint8_t> spec_in;
-    if (!recv_all(fd, tokens.data(), tokens.size()*sizeof(llama_token)) || !recv_blob(fd, spec_in) ||
+    if (!recv_all(fd, tokens.data(), tokens.size()*sizeof(llama_token)) || !recv_val(fd, n_pos) ||
+        (n_pos != 0 && n_pos != (uint64_t) n_split*GGML_MROPE_SECTIONS)) {
+        return;
+    }
+    pos.resize(n_pos);
+    if ((n_pos != 0 && !recv_all(fd, pos.data(), pos.size()*sizeof(llama_pos))) || !recv_blob(fd, spec_in) ||
         !recv_val(fd, n_st) || n_st == 0 || n_st > 16) {
         return;
     }
@@ -982,6 +1053,10 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
     }
     result_endpoint ep;
     if (!recv_string(fd, ep.host) || !recv_val(fd, ep.port) || !recv_val(fd, ep.token)) {
+        return;
+    }
+    if (pos.empty() && std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL) != tokens.end()) {
+        LOG_WRN("prefill-peer: bad hello: image rows without positions\n");
         return;
     }
     const int32_t il_lo = stages[0].layer_begin;
@@ -1005,7 +1080,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
     if (!last) {
         fd_next = connect_to(stages[1].host, stages[1].port);
         std::vector<prefill_peer_stage> rest(stages.begin() + 1, stages.end());
-        if (fd_next < 0 || !send_hello(fd_next, rest, tokens.data(), n_split, n_ubatch, n_ckpt, spec_in, width, ep)) {
+        if (fd_next < 0 || !send_hello(fd_next, rest, tokens.data(), n_split, n_ubatch, n_ckpt, pos, spec_in, width, ep)) {
             LOG_WRN("prefill-peer: the next stage %s:%d did not accept the prompt\n", stages[1].host.c_str(), stages[1].port);
             if (fd_next >= 0) {
                 ::close(fd_next);
@@ -1053,7 +1128,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
 
     sender snd;
     if (!last) {
-        snd.start(fd_next, width);
+        snd.start(fd_next, width, n_embd);
     }
     const int n_slots = nextn_slots();
     // WP10: the last stage's drafter catch-up overlaps the next ubatch when the rows are double-buffered
@@ -1093,6 +1168,14 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
                 u.h = ring.slots[u.slot].data;
             }
             good = good && recv_all(fd, u.h, (size_t) u.n*width*sizeof(float));
+            if (good && tokens[u.pos0] == LLAMA_TOKEN_NULL) {
+                auto embd = std::make_shared<std::vector<float>>((size_t) u.n*n_embd);
+                good = recv_all(fd, embd->data(), embd->size()*sizeof(float));
+                u.embd = std::move(embd);
+            }
+            for (int32_t i = 1; good && i < u.n; ++i) {
+                good = (tokens[u.pos0 + i] == LLAMA_TOKEN_NULL) == (tokens[u.pos0] == LLAMA_TOKEN_NULL);
+            }
             std::unique_lock<std::mutex> lk(rx.m);
             if (!good) {
                 if (u.slot >= 0) {
@@ -1144,7 +1227,8 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
         // per-prompt i_msg.
         const int64_t j_catchup = last && catchup_async ? common_speculative_catchup_next(spec) : i_msg;
         if (last && catchup_async) {
-            const bool ok_wait = (pos0 == n_ckpt && n_ckpt > 0)
+            // image rows: the drafter takes them on this thread below, and its decode must not overlap this one (VS1)
+            const bool ok_wait = ((pos0 == n_ckpt && n_ckpt > 0) || u.embd)
                 ? common_speculative_catchup_join(spec)
                 : common_speculative_catchup_wait(spec, j_catchup - n_slots);
             if (!ok_wait) {
@@ -1172,9 +1256,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
         llama_set_hc_input(ctx_tgt, u.h, pos0, n);
         llama_set_embeddings_nextn_slot(ctx_tgt, (int32_t) (j_catchup % n_slots));
         batch.clear();
-        for (int32_t i = 0; i < n; ++i) {
-            batch.add(tokens[pos0 + i], pos0 + i, seq_id, false);
-        }
+        add_rows(batch, tokens.data(), pos, u, n_embd, seq_id);
         const int rc = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         // the rows were copied to the device inside llama_process: the slot takes the next message
         {
@@ -1202,6 +1284,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             out.pos0 = pos0;
             out.n    = n;
             out.h    = h;
+            out.embd = u.embd;
             if (!snd.push(out)) {
                 ok = false;
                 err = "the next stage is gone";
@@ -1214,7 +1297,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             continue;
         }
         const double td = now_ms();
-        if (spec && catchup_async) {
+        if (spec && catchup_async && !u.embd) {
             const float * h = llama_get_embeddings_nextn(ctx_tgt); // waits for the ubatch: its rows are on the host
             if (common_speculative_process_async(spec, batch, h) < 0) {
                 ok = false;
@@ -1225,6 +1308,10 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             ok = false;
             err = "drafter catch-up failed";
             break;
+        }
+        if (u.embd && ctx_dft) {
+            // the next message may write the nextn slot the drafter reads here (no catch-up job counts this one)
+            llama_synchronize(ctx_dft);
         }
         if (progress) {
             progress->n_done.store(pos0 + n, std::memory_order_relaxed);

@@ -503,12 +503,19 @@ void llm_graph_input_hc_rows::set_input(const llama_ubatch * ubatch) {
 
     GGML_ASSERT(src->data != nullptr && "llama_set_hc_input was not called");
 
-    // a cold prompt's rows are contiguous and in order (pos == pos0 + i): one copy straight from the caller's buffer
-    // (a DMA when it is pinned); otherwise gather them first
-    const int64_t r0 = (int64_t) ubatch->pos[0] - src->pos0;
+    // row r belongs to entry r of the batch; the positions cannot tell the rows apart, as all the rows of an image share
+    // one temporal position (M-RoPE)
+    const bool by_idx = ubatch->data && ubatch->data->batch_idxs.size() == (size_t) n_tokens;
+    const auto row_of = [&](int64_t i) -> int64_t {
+        return by_idx ? (int64_t) ubatch->data->batch_idxs[i] : (int64_t) ubatch->pos[i] - src->pos0;
+    };
+
+    // a cold prompt's rows are contiguous and in order: one copy straight from the caller's buffer (a DMA when it is
+    // pinned); otherwise gather them first
+    const int64_t r0 = row_of(0);
     bool contiguous = r0 >= 0 && r0 + n_tokens <= src->n_rows;
     for (int64_t i = 1; contiguous && i < n_tokens; ++i) {
-        contiguous = (int64_t) ubatch->pos[i] - src->pos0 == r0 + i;
+        contiguous = row_of(i) == r0 + i;
     }
     if (contiguous) {
         ggml_backend_tensor_set(rows, src->data + r0*width, 0, (size_t) n_tokens*width*sizeof(float));
@@ -517,8 +524,8 @@ void llm_graph_input_hc_rows::set_input(const llama_ubatch * ubatch) {
 
     buf.resize((size_t) n_tokens*width);
     for (int64_t i = 0; i < n_tokens; ++i) {
-        const int64_t r = (int64_t) ubatch->pos[i] - src->pos0;
-        GGML_ASSERT(r >= 0 && r < src->n_rows && "llama_set_hc_input holds no row for this position");
+        const int64_t r = row_of(i);
+        GGML_ASSERT(r >= 0 && r < src->n_rows && "llama_set_hc_input holds no row for this batch entry");
         memcpy(buf.data() + i*width, src->data + r*width, width*sizeof(float));
     }
     ggml_backend_tensor_set(rows, buf.data(), 0, buf.size()*sizeof(float));

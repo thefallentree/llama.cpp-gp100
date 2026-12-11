@@ -1159,6 +1159,73 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
     return true;
 }
 
+// the embeddings of the image at row idx for a prefill split with peer servers, copied out of the encoder's batch (the next
+// encode reuses it while a sender thread may still read them); nullptr on an error
+static std::shared_ptr<const std::vector<float>> encode_peer_image(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+    const auto * chunk = slot.task->tokens.find_chunk(idx).get();
+    const float * embd = mbatch ? mtmd_batch_get_output_embd(mbatch.get(), chunk) : nullptr;
+    if (embd == nullptr) {
+        if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+            return nullptr;
+        }
+        embd = mtmd_batch_get_output_embd(mbatch.get(), chunk);
+        if (embd == nullptr) {
+            return nullptr;
+        }
+    }
+    const size_t n = mtmd_input_chunk_get_n_tokens(chunk)*llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+    return std::make_shared<std::vector<float>>(embd, embd + n);
+}
+
+// the images of the slot's prompt and the positions of all its rows, for a prefill split with peer servers
+// returns false if the prompt holds media the peers do not take (LLAMA_PREFILL_PEER_MEDIA=0: any media)
+static bool peer_media_rows(const server_slot & slot, prefill_peer_media & out) {
+    const auto & input_tokens = slot.task->tokens;
+    if (!input_tokens.has_media()) {
+        return true;
+    }
+    static const bool on = getenv("LLAMA_PREFILL_PEER_MEDIA") == nullptr || atoi(getenv("LLAMA_PREFILL_PEER_MEDIA")) != 0;
+    if (!on || slot.mctx == nullptr) {
+        return false;
+    }
+    const bool    is_mrope = mtmd_decode_use_mrope(slot.mctx);
+    const int32_t n_rows   = slot.task->n_tokens();
+    out.images.clear();
+    out.pos.resize((size_t) n_rows*GGML_MROPE_SECTIONS);
+    llama_pos pos_0 = 0;
+    for (int32_t i = 0; i < n_rows; ) {
+        llama_pos * p = &out.pos[(size_t) i*GGML_MROPE_SECTIONS];
+        if (input_tokens[i] != LLAMA_TOKEN_NULL) {
+            std::fill(p, p + GGML_MROPE_SECTIONS, pos_0);
+            ++pos_0;
+            ++i;
+            continue;
+        }
+        const auto * chunk = input_tokens.find_chunk(i).get();
+        const auto * image = mtmd_input_chunk_get_tokens_image(chunk);
+        const int32_t n    = (int32_t) mtmd_input_chunk_get_n_tokens(chunk);
+        if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE || image == nullptr || n <= 0 || i + n > n_rows ||
+            mtmd_decode_use_non_causal(slot.mctx, chunk)) {
+            return false;
+        }
+        // the positions of mtmd_helper_decode_image_chunk()
+        for (int32_t j = 0; j < n; ++j, p += GGML_MROPE_SECTIONS) {
+            std::fill(p, p + GGML_MROPE_SECTIONS, pos_0 + j);
+            if (is_mrope) {
+                const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, j);
+                p[0] = rel.t;
+                p[1] = rel.y;
+                p[2] = rel.x;
+                p[3] = rel.z;
+            }
+        }
+        out.images.emplace_back(i, i + n);
+        pos_0 += mtmd_input_chunk_get_n_pos(chunk);
+        i += n;
+    }
+    return true;
+}
+
 //
 // server_context_impl (private implementation)
 //
@@ -5299,24 +5366,35 @@ private:
                     static const int32_t peer_partial_min_eval = getenv("LLAMA_PREFILL_PEER_PARTIAL_MIN_EVAL") ? atoi(getenv("LLAMA_PREFILL_PEER_PARTIAL_MIN_EVAL")) : 16384;
                     static const int32_t peer_partial_max_pct  = getenv("LLAMA_PREFILL_PEER_PARTIAL_MAX_PCT")  ? atoi(getenv("LLAMA_PREFILL_PEER_PARTIAL_MAX_PCT"))  : 40;
                     const int32_t n_prompt_cand = slot.task->n_tokens();
-                    const int32_t n_eval_cand   = n_prompt_cand - (int32_t) p0;
+                    const int32_t n_cached_cand = slot.prompt.n_tokens(); // not p0: an image has fewer positions than rows
+                    const int32_t n_eval_cand   = n_prompt_cand - n_cached_cand;
                     const bool peer_cold    = (p0 == 0 && slot.prompt.n_tokens() == 0);
                     const bool peer_partial = (!peer_cold && p0 > 0 && slot.stats.n_prompt_processed == 0 && peer_partial_min_eval > 0 &&
                         n_eval_cand >= peer_partial_min_eval &&
-                        (int64_t) p0 * 100 < (int64_t) n_prompt_cand * peer_partial_max_pct);
+                        (int64_t) n_cached_cand * 100 < (int64_t) n_prompt_cand * peer_partial_max_pct);
+                    prefill_peer_media peer_media;
                     if (peer_cfg.enabled() && (peer_cold || peer_partial) && batch.size() == 0 && others_idle && !wait_shared &&
-                        !input_tokens.has_media() && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                         slot.task->n_tokens_shared == 0 && n_prompt_cand >= peer_cfg.min_tokens &&
-                        slot.lora.empty()) {
+                        slot.lora.empty() && peer_media_rows(slot, peer_media)) {
                         // all but the last 4 tokens go through the pipeline, in the ubatches the local path would decode
                         // (n_ubatch from 0, then the last n_ubatch before the 4); the checkpoint the local path makes
                         // before those last n_ubatch tokens is assembled from the stages' snapshots at that position
                         const int32_t n_prompt = slot.task->n_tokens();
-                        const int32_t n_split  = n_prompt - 4;
+                        // an image is not cut: a boundary inside one moves to its first row
+                        const auto img_floor = [&](int32_t row) {
+                            for (const auto & img : peer_media.images) {
+                                if (img.first < row && row < img.second) {
+                                    return img.first;
+                                }
+                            }
+                            return row;
+                        };
+                        const int32_t n_split  = img_floor(n_prompt - 4);
                         static const int32_t peer_med_ub  = getenv("LLAMA_PREFILL_PEER_MED_UB")  ? atoi(getenv("LLAMA_PREFILL_PEER_MED_UB"))  : 0;
                         static const int32_t peer_med_max = getenv("LLAMA_PREFILL_PEER_MED_MAX") ? atoi(getenv("LLAMA_PREFILL_PEER_MED_MAX")) : 10240;
                         const int32_t peer_ub  = (peer_med_ub > 0 && n_split < peer_med_max) ? std::min(n_ubatch, peer_med_ub) : n_ubatch;
-                        const int32_t n_ckpt   = n_prompt - (4 + peer_ub);
+                        const int32_t n_ckpt   = img_floor(n_prompt - (4 + peer_ub));
                         // LLAMA_PREFILL_PEER_CKPT=0: no assembled checkpoint (DeepSeek-V4.1: its partial state holds the raw window
                         // and the compressor states at the end of the prompt, the stages' snapshots cannot be put back into it)
                         static const bool peer_ckpt = getenv("LLAMA_PREFILL_PEER_CKPT") == nullptr || atoi(getenv("LLAMA_PREFILL_PEER_CKPT")) != 0;
@@ -5338,6 +5416,15 @@ private:
                             for (int32_t i = 0; i < n_send; ++i) {
                                 toks[i] = input_tokens[i];
                             }
+                            // the images past the split part are left to the local path
+                            while (!peer_media.images.empty() && peer_media.images.back().first >= n_send) {
+                                peer_media.images.pop_back();
+                            }
+                            const bool with_media = !peer_media.images.empty();
+                            if (with_media) {
+                                peer_media.pos.resize((size_t) n_send*GGML_MROPE_SECTIONS);
+                                peer_media.encode = [&slot](int32_t row) { return encode_peer_image(slot, slot.mbatch, row); };
+                            }
                             prefill_peer_stats pst;
                             prefill_peer_ckpt  pck;
                             bool cleared_existing = false;
@@ -5347,7 +5434,8 @@ private:
                                 peer_slot_snap_guard snap_guard(this, /*role=head*/ 1, n_prompt);
                                 peer_ok = prefill_peer_run(peer_cfg, ctx_tgt, ctx_dft, spec.get(), slot.id, toks.data(), n_send, peer_ub,
                                                            ck_arg, &pck, pst, slot.prompt_skip_from,
-                                                           /*clear_existing=*/ peer_partial, &cleared_existing, &peer_snap_prog);
+                                                           /*clear_existing=*/ peer_partial, &cleared_existing, &peer_snap_prog,
+                                                           with_media ? &peer_media : nullptr);
                             }
                             if (cleared_existing) {
                                 if (slot.prompt_origin != nullptr) {
@@ -5391,8 +5479,14 @@ private:
                                 }
                             }
                             if (peer_ok) {
-                                for (int32_t i = 0; i < n_send; ++i) {
-                                    slot.prompt.tokens.push_back(toks[i]);
+                                for (int32_t i = 0; i < n_send; ) {
+                                    if (toks[i] != LLAMA_TOKEN_NULL) {
+                                        slot.prompt.tokens.push_back(toks[i++]);
+                                        continue;
+                                    }
+                                    const auto & chunk = input_tokens.find_chunk(i);
+                                    slot.prompt.tokens.push_back_placeholder(chunk.get());
+                                    i += (int32_t) mtmd_input_chunk_get_n_tokens(chunk.get());
                                 }
                                 slot.stats.n_prompt_processed += n_send;
                                 slot.stats.update_prompt_last();
@@ -5401,7 +5495,7 @@ private:
                                 }
                                 if (peer_partial) {
                                     SLT_INF(slot, "prefill-peer partial-cache bypass: dropped %d cached tokens (%d total), 3-node prefill %d tokens in %.0f ms (%.0f tok/s)\n",
-                                            (int) p0, n_prompt, n_send, pst.t_total_ms, n_send * 1000.0 / std::max(1.0, pst.t_total_ms));
+                                            n_cached_cand, n_prompt, n_send, pst.t_total_ms, n_send * 1000.0 / std::max(1.0, pst.t_total_ms));
                                 }
                             }
                         }

@@ -140,7 +140,8 @@ LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int
 // nextn embedding output (llama_get_embeddings_nextn, unmasked) and the graph has no head (no logits).
 LLAMA_API void llama_set_layer_range(struct llama_context * ctx, int32_t il_begin, int32_t il_end);
 
-// The residual rows for a decode that starts past layer 0: row r (n_embd_out floats) is the token at position pos0 + r.
+// The residual rows for a decode that starts past layer 0: row r (n_embd_out floats) is entry r of the next decode's batch
+// (pos0: the index of the batch's first entry in the prompt; not its position once the prompt holds images).
 LLAMA_API void llama_set_hc_input(struct llama_context * ctx, const float * data, llama_pos pos0, int64_t n_rows);
 
 // A sequence's state restricted to the layers [il_lo, il_hi) (il_hi < 0: to the last). The set call writes only the

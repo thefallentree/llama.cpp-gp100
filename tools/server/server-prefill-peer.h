@@ -31,6 +31,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -167,8 +169,17 @@ struct prefill_peer_config {
     std::vector<std::vector<prefill_peer_stage>> chains() const;
 };
 
+// the images of a prompt: their rows have the token LLAMA_TOKEN_NULL
+struct prefill_peer_media {
+    std::vector<llama_pos> pos; // GGML_MROPE_SECTIONS per row of the split part
+    std::vector<std::pair<int32_t, int32_t>> images; // rows [first, second) of each image, in order, inside the split part
+
+    // the embeddings (n_embd_inp floats per row) of the image that starts at a row, nullptr on an error; called in order
+    std::function<std::shared_ptr<const std::vector<float>>(int32_t)> encode;
+};
+
 // The head: decodes tokens [0, n_split) of seq_id with the peer. The memories of seq_id must be empty on entry and the
-// tokens plain text. On success the target and drafter memories hold the sequence up to n_split as if it had been
+// tokens plain text, or text and images described by media. On success the target and drafter memories hold the sequence up to n_split as if it had been
 // decoded here; on failure seq_id is removed from both memories again and the caller decodes the prompt locally.
 // n_ckpt > 0: the ubatches are cut at n_ckpt and ckpt receives the state at that position (partial: the recurrent rows,
 // the drafter's partial state and the drafter's pending rows), as a checkpoint made there before the local decode would.
@@ -176,7 +187,8 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
                       llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec,
                       llama_seq_id seq_id, const llama_token * tokens, int32_t n_split, int32_t n_ubatch,
                       int32_t n_ckpt, prefill_peer_ckpt * ckpt, prefill_peer_stats & stats, int32_t align_at = -1,
-                      bool clear_existing = false, bool * cleared_out = nullptr, prefill_peer_progress * progress = nullptr);
+                      bool clear_existing = false, bool * cleared_out = nullptr, prefill_peer_progress * progress = nullptr,
+                      const prefill_peer_media * media = nullptr);
 
 // align_at > 0: a message ends there (the first row of DeepSeek-V4.1's layer-skip tail), so that no ubatch mixes skipped
 // rows with tail rows: a ubatch the tail starts in runs every layer for all its rows

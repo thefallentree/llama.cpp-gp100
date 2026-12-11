@@ -2865,7 +2865,23 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         // the same order with the same positions; they are kept as they are and only receive the data
         // M3: without a given layout the saved cells are matched by position, not by cell order: the sender's cells
         // are in position order (a fresh memory), while this sequence may wrap around cells held by others (ghost cells)
-        std::unordered_map<llama_pos, uint32_t> pos_idx;
+        // the cells of an image share one temporal position, their 2D position tells them apart
+        struct cell_key {
+            llama_pos pos, x, y;
+            bool operator==(const cell_key & o) const { return pos == o.pos && x == o.x && y == o.y; }
+        };
+        struct cell_key_hash {
+            size_t operator()(const cell_key & k) const {
+                uint64_t h = (uint32_t) k.pos;
+                h = h*0x9E3779B97F4A7C15ull + (uint32_t) k.x;
+                h = h*0x9E3779B97F4A7C15ull + (uint32_t) k.y;
+                return (size_t) (h ^ (h >> 32));
+            }
+        };
+        const auto key_of = [&](llama_pos pos, const llama_kv_cell_ext & ext) {
+            return has_cell_ext() ? cell_key{ pos, ext.x, ext.y } : cell_key{ pos, 0, 0 };
+        };
+        std::unordered_map<cell_key, uint32_t, cell_key_hash> pos_idx;
         if (sinfo_in) {
             sinfo = *sinfo_in;
         } else {
@@ -2879,7 +2895,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             for (uint32_t i = 0; i < cells.size(); ++i) {
                 if (!cells.is_empty(i) && cells.seq_has(i, dest_seq_id) &&
                     !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), pos_max)) {
-                    pos_idx[cells.pos_get(i)] = i;
+                    pos_idx[key_of(cells.pos_get(i), cells.ext_get(i))] = i;
                 }
             }
         }
@@ -2893,8 +2909,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             uint32_t  n_seq_id;
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
+            llama_kv_cell_ext ext;
             if (has_cell_ext()) {
-                llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
             }
             for (uint32_t j = 0; j < n_seq_id; ++j) {
@@ -2902,7 +2918,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
                 io.read(&seq_id, sizeof(seq_id));
             }
             if (!sinfo_in) {
-                const auto it = pos_idx.find(pos);
+                const auto it = pos_idx.find(key_of(pos, ext));
                 if (it == pos_idx.end()) {
                     LLAMA_LOG_ERROR("%s: layer data: the saved cell %u pos %d is not in the sequence\n", __func__, i, pos);
                     return false;

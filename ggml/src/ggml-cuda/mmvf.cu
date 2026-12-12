@@ -675,6 +675,156 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
     }
 }
 
+// GP100 (sm_60) 16-byte coalesced multi-row BF16 x F32 -> F32 GEMV (ple_key, ple_value, index_q_proj).
+// Streams 8 nv_bfloat16 weights per uint4 load across R rows simultaneously, reusing float4 activations in registers.
+template <int ncols_dst, int nwarps, int R>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps, (ncols_dst <= 4 ? 16 : 8)/nwarps)
+mul_mat_vec_bf16_sm60(
+        const nv_bfloat16 * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t stride_col_y, const int64_t stride_col_dst) {
+    const int row0 = blockIdx.x*R;
+    if (row0 >= nrows) {
+        return;
+    }
+    const int lane     = threadIdx.x;
+    const int tid      = lane + threadIdx.y*WARP_SIZE;
+    const int nthreads = WARP_SIZE*nwarps;
+    const int ncols8   = ncols >> 3;
+
+    const nv_bfloat16 * xr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int ri = row0 + r < nrows ? row0 + r : nrows - 1;
+        xr[r] = x + (size_t) ri*stride_row;
+    }
+
+    float sumf[R][ncols_dst] = {{0.0f}};
+
+    for (int c8 = tid; c8 < ncols8; c8 += nthreads) {
+        uint4 wv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wv[r] = __ldg((const uint4 *) xr[r] + c8);
+        }
+
+        float wf[R][8];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wf[r][0] = __uint_as_float(wv[r].x << 16);
+            wf[r][1] = __uint_as_float(wv[r].x & 0xffff0000u);
+            wf[r][2] = __uint_as_float(wv[r].y << 16);
+            wf[r][3] = __uint_as_float(wv[r].y & 0xffff0000u);
+            wf[r][4] = __uint_as_float(wv[r].z << 16);
+            wf[r][5] = __uint_as_float(wv[r].z & 0xffff0000u);
+            wf[r][6] = __uint_as_float(wv[r].w << 16);
+            wf[r][7] = __uint_as_float(wv[r].w & 0xffff0000u);
+        }
+
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const float4 * yp = (const float4 *) (y + (size_t) j*stride_col_y + (c8 << 3));
+            const float4 y0 = __ldg(yp + 0);
+            const float4 y1 = __ldg(yp + 1);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float acc = sumf[r][j];
+                acc = fmaf(wf[r][0], y0.x, acc);
+                acc = fmaf(wf[r][1], y0.y, acc);
+                acc = fmaf(wf[r][2], y0.z, acc);
+                acc = fmaf(wf[r][3], y0.w, acc);
+                acc = fmaf(wf[r][4], y1.x, acc);
+                acc = fmaf(wf[r][5], y1.y, acc);
+                acc = fmaf(wf[r][6], y1.z, acc);
+                acc = fmaf(wf[r][7], y1.w, acc);
+                sumf[r][j] = acc;
+            }
+        }
+    }
+
+    if constexpr (nwarps == 1) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float v = warp_reduce_sum<WARP_SIZE>(sumf[r][j]);
+                if (lane == r && row0 + r < nrows) {
+                    dst[(size_t) j*stride_col_dst + row0 + r] = v;
+                }
+            }
+        }
+    } else {
+        __shared__ float sh[nwarps][ncols_dst][R];
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float v = warp_reduce_sum<WARP_SIZE>(sumf[r][j]);
+                if (lane == 0) {
+                    sh[threadIdx.y][j][r] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y == 0 && lane < R && row0 + lane < nrows) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                float v = 0.0f;
+#pragma unroll
+                for (int w = 0; w < nwarps; ++w) {
+                    v += sh[w][j][lane];
+                }
+                dst[(size_t) j*stride_col_dst + row0 + lane] = v;
+            }
+        }
+    }
+}
+
+template <int ncols_dst>
+static void launch_mul_mat_vec_bf16_sm60_n(
+        const nv_bfloat16 * x, const float * y, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t stride_col_y, const int64_t stride_col_dst,
+        const int nsm, cudaStream_t stream) {
+    constexpr int R     = ncols_dst == 1 ? 8 : 4; // R = 8 only where each converted weight is used once (STACK 0 margin)
+    const int     ngrid = (nrows + R - 1)/R;
+    const int     nc8   = ncols >> 3;
+    const int     nw    = (nc8 >= 128 && ngrid < 4*nsm) ? 4 : ((nc8 >= 64 && ngrid < 12*nsm) ? 2 : 1);
+    const dim3    grid(ngrid, 1, 1);
+    switch (nw) {
+        case 4:
+            mul_mat_vec_bf16_sm60<ncols_dst, 4, R><<<grid, dim3(WARP_SIZE, 4, 1), 0, stream>>>(
+                x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst);
+            break;
+        case 2:
+            mul_mat_vec_bf16_sm60<ncols_dst, 2, R><<<grid, dim3(WARP_SIZE, 2, 1), 0, stream>>>(
+                x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst);
+            break;
+        default:
+            mul_mat_vec_bf16_sm60<ncols_dst, 1, R><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(
+                x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst);
+            break;
+    }
+}
+
+static void launch_mul_mat_vec_bf16_sm60(
+        const nv_bfloat16 * x, const float * y, float * dst,
+        const int ncols, const int nrows, const int64_t stride_row,
+        const int64_t stride_col_y, const int64_t stride_col_dst,
+        const int ncols_dst, const int nsm, cudaStream_t stream) {
+    switch (ncols_dst) {
+        case 1: launch_mul_mat_vec_bf16_sm60_n<1>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 2: launch_mul_mat_vec_bf16_sm60_n<2>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 3: launch_mul_mat_vec_bf16_sm60_n<3>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 4: launch_mul_mat_vec_bf16_sm60_n<4>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 5: launch_mul_mat_vec_bf16_sm60_n<5>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 6: launch_mul_mat_vec_bf16_sm60_n<6>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 7: launch_mul_mat_vec_bf16_sm60_n<7>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        case 8: launch_mul_mat_vec_bf16_sm60_n<8>(x, y, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst, nsm, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
+
 template<typename T, typename T_y>
 static void mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -684,6 +834,28 @@ static void mul_mat_vec_f_cuda(
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
         const int64_t ids_stride, enum ggml_prec prec, cudaStream_t stream) {
+
+    if constexpr (std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float>) {
+        static const bool sm60_bf16_en = getenv("GGML_CUDA_SM60_BF16_GEMV") == nullptr || atoi(getenv("GGML_CUDA_SM60_BF16_GEMV")) != 0;
+        if (sm60_bf16_en && ids == nullptr &&
+            fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+            fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
+            nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
+            nsamples_x == 1 && nsamples_dst == 1 &&
+            ncols >= 256 && ncols % 8 == 0 && nrows >= 1 &&
+            ncols_dst >= 1 && ncols_dst <= 8 &&
+            stride_row % 8 == 0 && stride_col_y % 4 == 0 &&
+            ((uintptr_t) x) % 16 == 0 && ((uintptr_t) y) % 16 == 0) {
+            const int dev = ggml_cuda_get_device();
+            const int cc  = ggml_cuda_info().devices[dev].cc;
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_DP4A) {
+                launch_mul_mat_vec_bf16_sm60(
+                    x, y, dst, (int) ncols, (int) nrows, stride_row, stride_col_y, stride_col_dst,
+                    (int) ncols_dst, ggml_cuda_info().devices[dev].nsm, stream);
+                return;
+            }
+        }
+    }
 
     if constexpr(std::is_same_v<T, half>) {
         if (prec == GGML_PREC_UNDEFINED) {

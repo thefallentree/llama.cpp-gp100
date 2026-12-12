@@ -1595,7 +1595,7 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         const ggml_tensor * dst) {
     static const bool q5k_enabled      = getenv("GGML_CUDA_MMVQ_Q5K_SM60")          == nullptr || atoi(getenv("GGML_CUDA_MMVQ_Q5K_SM60"))          != 0;
-    static const bool q5k_n1_enabled   = getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60")       != nullptr && atoi(getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60"))       != 0;
+    static const bool q5k_n1_enabled   = getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60")       == nullptr || atoi(getenv("GGML_CUDA_MMVQ_Q5K_N1_SM60"))       != 0;
     static const bool q4k_n1_enabled   = getenv("GGML_CUDA_MMVQ_Q4K_N1_SM60")       != nullptr && atoi(getenv("GGML_CUDA_MMVQ_Q4K_N1_SM60"))       != 0;
     static const bool q6k_en           = getenv("GGML_CUDA_SM60_A16_Q6K")           == nullptr || atoi(getenv("GGML_CUDA_SM60_A16_Q6K"))           != 0;
     static const bool q6k_dense_en     = getenv("GGML_CUDA_SM60_A16_Q6K_DENSE")     == nullptr || atoi(getenv("GGML_CUDA_SM60_A16_Q6K_DENSE"))     != 0;
@@ -1681,7 +1681,12 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
     const bool g64_seq_fold = is_g64 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
                               src1->ne[1] == 1 && src1->ne[2] > 1 && src1->ne[2] <= 8 &&
                               src1->ne[3] == 1 && dst->ne[1] == 1 && dst->ne[2] == src1->ne[2];
-    if (!g64_seq_fold &&
+    const bool k45_flat_fold = (is_q4_k || is_q5_k) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                               (src1->ne[2] > 1 || src1->ne[3] > 1) &&
+                               ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                               dst->ne[0] == src0->ne[1] && dst->ne[1] == src1->ne[1] &&
+                               dst->ne[2] == src1->ne[2] && dst->ne[3] == src1->ne[3];
+    if (!g64_seq_fold && !k45_flat_fold &&
             (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
@@ -1705,7 +1710,8 @@ bool ggml_cuda_mmvq_f16_sm60_supported(
     if (is_q8_0 && (src0->ne[0] % 64 != 0 || src0->ne[1] % 8 != 0 || !ggml_is_contiguous(src0))) {
         return false;
     }
-    const int64_t eff_cols = src1->ne[1] == 1 && src1->ne[2] > 1 ? src1->ne[2] : src1->ne[1];
+    const int64_t eff_cols = k45_flat_fold ? src1->ne[1]*src1->ne[2]*src1->ne[3] :
+                             (src1->ne[1] == 1 && src1->ne[2] > 1 ? src1->ne[2] : src1->ne[1]);
     const int64_t max_cols = g64_seq_fold ? 8 : A16_MAX_COLS;
     const int64_t min_cols = is_q6_k ? q6k_dense_min :
                              (is_g64 || is_q8_0 || (is_q5_k && q5k_n1_enabled) || (is_q4_k && q4k_n1_enabled)) ? 1 : 2;
@@ -1726,11 +1732,14 @@ void ggml_cuda_mmvq_f16_sm60(
         const ggml_tensor * ids, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
-    const int64_t ne00    = src0->ne[0];
-    const int64_t ne01    = src0->ne[1];
-    const bool    is_mmid = ids != nullptr;
-    const bool    seq_fold = !is_mmid && src1->ne[1] == 1 && src1->ne[2] > 1;
-    const int64_t ne11    = is_mmid ? src1->ne[1] : (seq_fold ? src1->ne[2] : src1->ne[1]);
+    const int64_t ne00     = src0->ne[0];
+    const int64_t ne01     = src0->ne[1];
+    const bool    is_mmid  = ids != nullptr;
+    const bool    k45_flat = !is_mmid && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+                             src0->ne[2] == 1 && src0->ne[3] == 1 && (src1->ne[2] > 1 || src1->ne[3] > 1);
+    const bool    seq_fold = !is_mmid && !k45_flat && src1->ne[1] == 1 && src1->ne[2] > 1;
+    const int64_t ne11     = is_mmid ? src1->ne[1] :
+                             (k45_flat ? src1->ne[1]*src1->ne[2]*src1->ne[3] : (seq_fold ? src1->ne[2] : src1->ne[1]));
     const int64_t ne12    = is_mmid ? src1->ne[2] : 1;
     const int64_t nrows1  = ne11*ne12;
     const int     nblocks = (int) (ne00/A16_QK);

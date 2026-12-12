@@ -30,20 +30,24 @@ const char * llama_file_version_name(llama_fver version);
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
-        uint16_t  idx; // source file index
-        size_t   offs; // tensor data offset in the original file
+        uint16_t  idx  = 0; // source file index (UINT16_MAX for host_data)
+        size_t   offs  = 0; // tensor data offset in the original file
 
-        ggml_tensor * tensor;
+        ggml_tensor * tensor = nullptr;
 
         // the array of the file this tensor is a part of (split_single): its data offset and the index of this
         // tensor's first slice in it, so that gather_axis can address any slice of the array
         size_t  base_offs = 0;
         int64_t base_idx  = 0;
 
-        // gather_axis: the tensor's data is these slices of the file (absolute offsets, slice_bytes each), in this
-        // order, instead of the contiguous bytes at offs
-        std::vector<size_t> slice_offs;
-        size_t              slice_bytes = 0;
+        // gather_axis / derive_gather_axis: the tensor's data is these slices of the file (absolute offsets,
+        // slice_bytes each), in this order, instead of the contiguous bytes at offs
+        std::vector<size_t>  slice_offs;
+        size_t               slice_bytes = 0;
+        // add_host_tensor: synthesized tensor data owned in host memory (e.g. an opt-in d2t draft vocab map)
+        std::vector<uint8_t> host_data;
+
+        llama_tensor_weight() = default;
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
@@ -267,6 +271,13 @@ struct llama_model_loader {
     // Unsloth's DeepSeek-V4.1 files). Call it before the tensor is created. False, and nothing changed, if `from` is not in
     // the file or `to` already is.
     bool rename_weight(const std::string & from, const std::string & to);
+
+    // Synthesizes a new tensor `dst` of `order.size()` slices gathered along `axis` from `src` without modifying `src`
+    // (e.g. an opt-in reduced MTP draft head derived from output.weight). Needs -lm none (no mmap).
+    bool derive_gather_axis(const std::string & src, const std::string & dst, int axis, const std::vector<int64_t> & order);
+
+    // Synthesizes a new tensor `name` backed by `nbytes` of caller-provided host bytes (e.g. a d2t map). Needs -lm none.
+    bool add_host_tensor(const std::string & name, enum ggml_type type, const std::vector<int64_t> & ne, const void * data, size_t nbytes);
 
     // the bytes the file holds for a tensor padded with pad_dim (ggml_nbytes otherwise)
     std::map<std::string, size_t> n_bytes_file;

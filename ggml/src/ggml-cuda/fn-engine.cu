@@ -157,13 +157,20 @@ static bool fn_router_enabled() {
     return enabled;
 }
 
+static bool fn_p6_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_FN_P6") == nullptr || atoi(getenv("GGML_CUDA_FN_P6")) != 0;
+    return enabled;
+}
+
 bool ggml_cuda_fn_enabled() {
     static const bool enabled = getenv("GGML_CUDA_FN") == nullptr || atoi(getenv("GGML_CUDA_FN")) != 0;
     return enabled;
 }
 
 bool ggml_cuda_fn_planar(const ggml_tensor * t, ggml_cuda_fn_plane * plane) {
-    if (g_fn_n_planes.load(std::memory_order_relaxed) == 0 || (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_16) || t->data == nullptr) {
+    if (g_fn_n_planes.load(std::memory_order_relaxed) == 0 ||
+        (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_16 && t->type != GGML_TYPE_Q6_K) ||
+        t->data == nullptr) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_fn_mutex);
@@ -192,9 +199,8 @@ static bool fn_plane_of(const ggml_tensor * t, const char ** w, ggml_cuda_fn_pla
         return false;
     }
     *w              = it->second.w;
+    *plane          = ggml_cuda_fn_plane{};
     plane->rowscale = it->second.rowscale;
-    plane->q4       = false;
-    plane->s16      = false;
     return true;
 }
 
@@ -209,9 +215,8 @@ static bool fn_plane_rest(const ggml_tensor * t, const char ** w, ggml_cuda_fn_p
         return false;
     }
     *w              = it->second.w2;
+    *plane          = ggml_cuda_fn_plane{};
     plane->rowscale = it->second.rowscale2;
-    plane->q4       = false;
-    plane->s16      = false;
     return true;
 }
 
@@ -249,8 +254,10 @@ void ggml_cuda_fn_planes_release(const void * base, const size_t size) {
     for (auto it = g_fn_planes.begin(); it != g_fn_planes.end();) {
         const char * p = (const char *) it->first;
         if (p >= (const char *) base && p < (const char *) base + size) {
-            ggml_cuda_set_device(it->second.device);
-            cudaFree(it->second.plane.rowscale);
+            if (it->second.plane.rowscale != nullptr) {
+                ggml_cuda_set_device(it->second.device);
+                cudaFree(it->second.plane.rowscale);
+            }
             it = g_fn_planes.erase(it);
         } else {
             ++it;
@@ -337,6 +344,52 @@ static __global__ void fn_p4s16_repack(const char * __restrict__ src, const int6
     uint32_t *       o = (uint32_t *) (dst + i*(QK4_16/2));
     o[0] = (uint32_t) s[0] | ((uint32_t) s[1] << 16);
     o[1] = (uint32_t) s[2] | ((uint32_t) s[3] << 16);
+}
+
+// one thread per Q6_K super-block (210 B, 256 weights) of `src`: scatters low nibbles (128 B) into dst_ql,
+// high 2-bit crumbs (64 B) into dst_qh, signed int8 scales (16 B) into dst_sc, and fp16 super-block scale (2 B) into dst_d.
+// Within each 16-column group g16, pairs (2p, 2p + 1) are half2-interleaved so LOP3 + HSUB2 decodes directly to 8 half2s.
+static __global__ void __launch_bounds__(256)
+fn_p6_repack_chunk(const char * __restrict__ src, const int64_t n,
+                   uint2 * __restrict__ dst_ql, uint32_t * __restrict__ dst_qh,
+                   int8_t * __restrict__ dst_sc, half * __restrict__ dst_d) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const uint8_t * blk = (const uint8_t *) src + i*210;
+    const uint8_t * ql  = blk;
+    const uint8_t * qh  = blk + 128;
+    const int8_t *  sc  = (const int8_t *) (blk + 192);
+    dst_d[i] = *(const half *) (blk + 208);
+    for (int g16 = 0; g16 < 16; ++g16) {
+        dst_sc[i*16 + g16] = sc[g16];
+        const int n128   = g16 >> 3;
+        const int sub    = g16 & 7;
+        const int q4     = sub >> 1;
+        const int h      = sub & 1;
+        const int ql_off = 64*n128 + 32*(q4 & 1) + 16*h;
+        const int ql_sh  = 4*(q4 >> 1);
+        const int qh_off = 32*n128 + 16*h;
+        const int qh_sh  = 2*q4;
+        uint32_t ql_x = 0, ql_y = 0, qh_w = 0;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const uint32_t l0 = (ql[ql_off + 2*p + 0] >> ql_sh) & 0x0fu;
+            const uint32_t l1 = (ql[ql_off + 2*p + 1] >> ql_sh) & 0x0fu;
+            const uint32_t h0 = (qh[qh_off + 2*p + 0] >> qh_sh) & 0x03u;
+            const uint32_t h1 = (qh[qh_off + 2*p + 1] >> qh_sh) & 0x03u;
+            const uint32_t lw = l0 | (l1 << 16);
+            if (p < 4) {
+                ql_x |= lw << (4*p);
+            } else {
+                ql_y |= lw << (4*(p - 4));
+            }
+            qh_w |= (h0 | (h1 << 16)) << (2*p);
+        }
+        dst_ql[i*16 + g16] = make_uint2(ql_x, ql_y);
+        dst_qh[i*16 + g16] = qh_w;
+    }
 }
 
 // the scale plane: the block scales relative to their row's
@@ -473,6 +526,32 @@ static void fn_copies_optimize(ggml_backend_cuda_context & ctx, const ggml_cgrap
     }
 }
 
+// True iff every graph node reading w's memory reads w directly as MUL_MAT src[0] (guards tied embeddings read by GET_ROWS, views, etc.)
+static bool fn_all_consumers_mul_mat_src0(const ggml_cgraph * cgraph, const ggml_tensor * w) {
+    const char * wb = (const char *) w->data;
+    const char * we = wb + ggml_nbytes(w);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * nd = cgraph->nodes[i];
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = nd->src[j];
+            if (s == nullptr || s->data == nullptr) {
+                continue;
+            }
+            const char * sb = (const char *) s->data;
+            const bool overlaps = (sb >= wb && sb < we) || s->view_src == w;
+            if (!overlaps) {
+                continue;
+            }
+            if (!(nd->op == GGML_OP_MUL_MAT && j == 0 && s->data == w->data &&
+                  s->type == w->type && s->ne[0] == w->ne[0] && s->ne[1] == w->ne[1] &&
+                  s->ne[2] == 1 && s->ne[3] == 1)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
     if (node->op != GGML_OP_MUL_MAT) {
         return false;
@@ -480,15 +559,25 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
     const ggml_tensor * w = node->src[0];
     // Q4_0 and Q4_16 weights as P4 (GGML_CUDA_FN_P4=0: they stay with the generic mat-vec, Q4_16 with cuBLAS)
     static const bool p4 = getenv("GGML_CUDA_FN_P4") == nullptr || atoi(getenv("GGML_CUDA_FN_P4")) != 0;
+    const bool        p6 = fn_p6_enabled() && w->type == GGML_TYPE_Q6_K;
     // only weights in this device's own memory (not host memory, not the tensors of a tensor-split meta device)
-    if ((w->type != GGML_TYPE_Q8_0 && !(p4 && (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16))) || w->data == nullptr || w->buffer == nullptr || w->view_src != nullptr ||
+    if ((w->type != GGML_TYPE_Q8_0 && !p6 && !(p4 && (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16))) ||
+        w->data == nullptr || w->buffer == nullptr || w->view_src != nullptr ||
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(ctx.device) ||
         !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
         return false;
     }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
+        return false;
+    }
     const int64_t cols = w->ne[0];
     const int64_t rows = w->ne[1];
+    if (p6) {
+        return ((uintptr_t) w->data) % 16 == 0 && cols >= 256 && cols <= 32768 && cols % 256 == 0 &&
+               rows >= 1 && rows*cols < ((int64_t) 1 << 31);
+    }
     fn_dense_geom gm;
     // the row widths and tile heights the mat-vec is instantiated for (allow 4-row inject tail on 4-part HC down_inject)
     if (cols % FN_QK != 0 || !fn_dense_geometry(cols, &gm) || rows*cols >= ((int64_t) 1 << 31)) {
@@ -497,11 +586,7 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
     const int tile_rows = fn_dense_tile_rows(cols);
     const bool row_ok = rows % tile_rows == 0 ||
         (w->type == GGML_TYPE_Q8_0 && gm.s == 4 && rows > 4 && (rows - 4) % tile_rows == 0);
-    if (!row_ok) {
-        return false;
-    }
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_DP4A;
+    return row_ok;
 }
 
 void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
@@ -530,12 +615,61 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
                 continue;
             }
         }
+        if (!fn_all_consumers_mul_mat_src0(cgraph, w)) {
+            continue;
+        }
         if (!synced) {
             ggml_cuda_set_device(ctx.device);
             CUDA_CHECK(cudaStreamSynchronize(stream));
             synced = true;
         }
-        const int64_t rows   = w->ne[1];
+        const int64_t rows = w->ne[1];
+        if (w->type == GGML_TYPE_Q6_K) {
+            const int     nsb    = (int) (w->ne[0]/256);
+            const int64_t nblk   = rows*nsb;
+            const size_t  nbytes = ggml_nbytes(w);
+            GGML_ASSERT(nbytes == (size_t) nblk*210);
+
+            const int64_t chunk    = std::min<int64_t>(nblk, 1 << 16);
+            char *        tmp      = nullptr;
+            char *        tail_tmp = nullptr;
+            if (cudaMalloc((void **) &tail_tmp, (size_t) nblk*82) != cudaSuccess ||
+                cudaMalloc((void **) &tmp,      (size_t) chunk*210) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (tmp != nullptr)      { cudaFree(tmp); }
+                if (tail_tmp != nullptr) { cudaFree(tail_tmp); }
+                continue;
+            }
+            uint32_t * qh_tmp = (uint32_t *) tail_tmp;
+            int8_t *   sc_tmp = (int8_t *)   (tail_tmp + (size_t) nblk*64);
+            half *     d_tmp  = (half *)     (tail_tmp + (size_t) nblk*80);
+            for (int64_t b0 = 0; b0 < nblk; b0 += chunk) {
+                const int64_t n = std::min(chunk, nblk - b0);
+                CUDA_CHECK(cudaMemcpyAsync(tmp, (const char *) w->data + (size_t) b0*210, (size_t) n*210, cudaMemcpyDeviceToDevice, stream));
+                fn_p6_repack_chunk<<<(unsigned) ((n + 255)/256), 256, 0, stream>>>(
+                    tmp, n, (uint2 *) ((char *) w->data + (size_t) b0*128),
+                    qh_tmp + b0*16, sc_tmp + b0*16, d_tmp + b0);
+            }
+            CUDA_CHECK(cudaMemcpyAsync((char *) w->data + (size_t) nblk*128, tail_tmp, (size_t) nblk*82, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(tmp));
+            CUDA_CHECK(cudaFree(tail_tmp));
+
+            fn_plane_entry ep6;
+            ep6.device          = ctx.device;
+            ep6.plane.rowscale  = nullptr;
+            ep6.plane.p6        = true;
+            ep6.plane.tail_rows = 0;
+            if (fn_debug()) {
+                fprintf(stderr, "fn-debug: planar %s %s [%lld x %lld] on device %d (P6)\n",
+                        ggml_type_name(w->type), w->name, (long long) w->ne[0], (long long) w->ne[1], ctx.device);
+            }
+            std::lock_guard<std::mutex> lock(g_fn_mutex);
+            g_fn_planes[w->data] = ep6;
+            g_fn_n_planes.store((int) g_fn_planes.size(), std::memory_order_relaxed);
+            continue;
+        }
         const bool    q4     = w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16;
         const bool    s16    = w->type == GGML_TYPE_Q4_16;
         const int     qk     = s16 ? QK4_16 : FN_QK;  // weights per block
@@ -668,6 +802,31 @@ static __global__ void fn_p4_dequantize(const uint2 * __restrict__ W, const half
     fn_store16<dst_t>(y + i*16, s, q);
 }
 
+template <typename dst_t>
+static __global__ void __launch_bounds__(256)
+fn_p6_dequantize(const uint2 * __restrict__ QL, const uint32_t * __restrict__ QH,
+                 const int8_t * __restrict__ SC, const half * __restrict__ D,
+                 const int tpr, const int64_t n16, dst_t * __restrict__ y) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n16) {
+        return;
+    }
+    const int64_t  r    = i / tpr;
+    const int      k    = (int) (i - r*tpr);
+    const uint2    v_ql = QL[i];
+    const uint32_t v_qh = QH[i];
+    const float    s    = __half2float(D[r*(tpr >> 4) + (k >> 4)])*(float) SC[i];
+    int q[16];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const uint32_t ql_w = (p < 4 ? v_ql.x : v_ql.y) >> (4*(p & 3));
+        const uint32_t qh_w = v_qh >> (2*p);
+        q[2*p + 0] = (int) ((ql_w & 0x0fu) | ((qh_w & 0x03u) << 4)) - 32;
+        q[2*p + 1] = (int) (((ql_w >> 16) & 0x0fu) | (((qh_w >> 16) & 0x03u) << 4)) - 32;
+    }
+    fn_store16<dst_t>(y + i*16, s, q);
+}
+
 void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_type dst_type, cudaStream_t stream) {
     ggml_cuda_fn_plane plane;
     GGML_ASSERT(ggml_cuda_fn_planar(src0, &plane));
@@ -675,8 +834,31 @@ void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_ty
     const int64_t cols = src0->ne[0];
     const int     tpr  = (int) (cols/16);
     const int64_t n16  = rows*tpr;
-    const half *  D = (const half *) ((const char *) src0->data + (plane.q4 ? rows*cols/2 : rows*cols));
     const unsigned grid = (unsigned) ((n16 + 255)/256);
+    if (plane.p6) {
+        const int64_t    nblk = rows*(cols/256);
+        const char *     base = (const char *) src0->data;
+        const uint2 *    QL   = (const uint2 *)    base;
+        const uint32_t * QH   = (const uint32_t *) (base + (size_t) nblk*128);
+        const int8_t *   SC   = (const int8_t *)   (base + (size_t) nblk*192);
+        const half *     Dp   = (const half *)     (base + (size_t) nblk*208);
+        switch (dst_type) {
+            case GGML_TYPE_F16:
+                fn_p6_dequantize<half><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (half *) dst);
+                break;
+            case GGML_TYPE_BF16:
+                fn_p6_dequantize<nv_bfloat16><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (nv_bfloat16 *) dst);
+                break;
+            case GGML_TYPE_F32:
+                fn_p6_dequantize<float><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (float *) dst);
+                break;
+            default:
+                GGML_ABORT("fatal error");
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const half * D = (const half *) ((const char *) src0->data + (plane.q4 ? rows*cols/2 : rows*cols));
     if (plane.q4) {
         const uint2 * W = (const uint2 *) src0->data;
 #define FN_P4_DEQ(T, SB) fn_p4_dequantize<T, SB><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, n16, (T *) dst)
@@ -875,6 +1057,38 @@ static __device__ __forceinline__ void fn_p4_decode(const uint2 v, const half2 m
     w[5] = __hsub2(fn_h2(__byte_perm(lo1, 0x64646464, 0x4342)), magic);
     w[6] = __hsub2(fn_h2(__byte_perm(hi1, 0x64646464, 0x4140)), magic);
     w[7] = __hsub2(fn_h2(__byte_perm(hi1, 0x64646464, 0x4342)), magic);
+}
+
+// 16 half2-interleaved 6-bit quants (8 B low nibbles + 4 B high crumbs) -> 8 half2 of exact signed weights (magic 1024 + 32)
+static __device__ __forceinline__ void fn_p6_decode(const uint2 v_ql, const uint32_t v_qh, const half2 magic, half2 * w) {
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t0) : "r"(v_ql.x),       "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t1) : "r"(v_ql.x >>  4), "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t2) : "r"(v_ql.x >>  8), "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t3) : "r"(v_ql.x >> 12), "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t4) : "r"(v_ql.y),       "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t5) : "r"(v_ql.y >>  4), "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t6) : "r"(v_ql.y >>  8), "n"(0x000f000f), "n"(0x64006400));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(t7) : "r"(v_ql.y >> 12), "n"(0x000f000f), "n"(0x64006400));
+
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u0) : "r"(v_qh <<  4), "n"(0x00300030), "r"(t0));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u1) : "r"(v_qh <<  2), "n"(0x00300030), "r"(t1));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u2) : "r"(v_qh),       "n"(0x00300030), "r"(t2));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u3) : "r"(v_qh >>  2), "n"(0x00300030), "r"(t3));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u4) : "r"(v_qh >>  4), "n"(0x00300030), "r"(t4));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u5) : "r"(v_qh >>  6), "n"(0x00300030), "r"(t5));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u6) : "r"(v_qh >>  8), "n"(0x00300030), "r"(t6));
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(u7) : "r"(v_qh >> 10), "n"(0x00300030), "r"(t7));
+
+    w[0] = __hsub2(fn_h2(u0), magic);
+    w[1] = __hsub2(fn_h2(u1), magic);
+    w[2] = __hsub2(fn_h2(u2), magic);
+    w[3] = __hsub2(fn_h2(u3), magic);
+    w[4] = __hsub2(fn_h2(u4), magic);
+    w[5] = __hsub2(fn_h2(u5), magic);
+    w[6] = __hsub2(fn_h2(u6), magic);
+    w[7] = __hsub2(fn_h2(u7), magic);
 }
 
 // a thread's 16 columns of a row by the code width Q: 16 bytes of P8, 8 of P4; sblk: the columns a block scale
@@ -1435,7 +1649,288 @@ static __global__ void fn_sum_parts(const float * __restrict__ parts, const int 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Planar Q6_K ("P6") mat-vec (T = 1..FN_MAX_T)
+
+template <int T, int R, int TPR, int G, int BPS>
+static __global__ void __launch_bounds__(G*TPR, BPS)
+fn_mv_p6(const uint2 * __restrict__ QL, const uint32_t * __restrict__ QH,
+         const int8_t * __restrict__ SC, const half * __restrict__ D,
+         const half2 * __restrict__ X, const int xstride, const float * __restrict__ xscale,
+         float * __restrict__ dst, const int dst_stride, const int rows, const int ntiles) {
+#if defined(FP16_AVAILABLE)
+    constexpr int NW = TPR >= WARP_SIZE ? TPR/WARP_SIZE : 1;
+    __shared__ float s_part[TPR > WARP_SIZE ? G*R*T : 1][(NW | 1)];
+
+    const int tid = threadIdx.x;
+    const int g   = tid / TPR;
+    const int k   = tid - g*TPR;
+    const int nsb = TPR >> 4;
+
+    half2 a[T][8];
+    fn_load_act<T>(X, xstride, k, a);
+
+    float xs_all[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        xs_all[t] = 0.0f;
+    }
+    if constexpr (TPR <= WARP_SIZE) {
+        if (k == 0) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                xs_all[t] = xscale[t];
+            }
+        }
+    }
+    const bool  gather = (TPR > WARP_SIZE) && (tid < G*R*T);
+    const int   gg     = gather ? tid / (R*T) : 0;
+    const int   rem    = gather ? tid - gg*(R*T) : 0;
+    const int   vr     = rem / T;
+    const int   vt     = rem - vr*T;
+    const float xs_g   = gather ? xscale[vt] : 0.0f;
+
+    const half2 magic = __float2half2_rn(1056.0f);
+
+    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const int row_base = tile*(G*R) + g;
+        uint2    v_ql[R];
+        uint32_t v_qh[R];
+        int8_t   v_sc[R];
+        half     v_d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int    row = row_base + r*G;
+            const int    rc  = row < rows ? row : rows - 1;
+            const size_t idx = (size_t) rc*TPR + k;
+            v_ql[r] = __ldg(QL + idx);
+            v_qh[r] = __ldg(QH + idx);
+            v_sc[r] = __ldg(SC + idx);
+            v_d[r]  = __ldg(D  + (size_t) rc*nsb + (k >> 4));
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            half2 w[8];
+            fn_p6_decode(v_ql[r], v_qh[r], magic, w);
+            const float ds = __half2float(v_d[r])*(float) v_sc[r];
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                half2 acc = __hmul2(w[0], a[t][0]);
+#pragma unroll
+                for (int c = 1; c < 8; ++c) {
+                    acc = __hfma2(w[c], a[t][c], acc);
+                }
+                float dot = __half2float(__hadd(__low2half(acc), __high2half(acc)))*ds;
+                if constexpr (TPR <= WARP_SIZE) {
+#pragma unroll
+                    for (int off = TPR/2; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffff, dot, off);
+                    }
+                    const int row = row_base + r*G;
+                    if (k == 0 && row < rows) {
+                        dst[(size_t) t*dst_stride + row] = dot*xs_all[t];
+                    }
+                } else {
+#pragma unroll
+                    for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+                        dot += __shfl_xor_sync(0xffffffff, dot, off);
+                    }
+                    if ((k & (WARP_SIZE - 1)) == 0) {
+                        s_part[(g*R + r)*T + t][k / WARP_SIZE] = dot;
+                    }
+                }
+            }
+        }
+
+        if constexpr (TPR > WARP_SIZE) {
+            __syncthreads();
+            if (gather) {
+                const int row = tile*(G*R) + vr*G + gg;
+                if (row < rows) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < NW; ++w) {
+                        sum += s_part[tid][w];
+                    }
+                    dst[(size_t) vt*dst_stride + row] = sum*xs_g;
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
+    GGML_UNUSED_VARS(QL, QH, SC, D, X, xstride, xscale, dst, dst_stride, rows, ntiles);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int T>
+static __global__ void __launch_bounds__(128, 4)
+fn_mv_p6_loop(const uint2 * __restrict__ QL, const uint32_t * __restrict__ QH,
+              const int8_t * __restrict__ SC, const half * __restrict__ D,
+              const half2 * __restrict__ X, const int xstride, const float * __restrict__ xscale,
+              float * __restrict__ dst, const int dst_stride, const int rows, const int tpr, const int ntiles) {
+#if defined(FP16_AVAILABLE)
+    constexpr int R  = 4;
+    constexpr int NW = 4;
+    __shared__ float s_part[R*T][NW | 1];
+
+    const int   tid   = threadIdx.x;
+    const int   nsb   = tpr >> 4;
+    const half2 magic = __float2half2_rn(1056.0f);
+    const float xs_g  = tid < R*T ? xscale[tid % T] : 0.0f;
+
+    for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
+        const int row_base = tile*R;
+        float sumf[R][T] = {{0.0f}};
+
+        for (int k = tid; k < tpr; k += 128) {
+            uint2    v_ql[R];
+            uint32_t v_qh[R];
+            int8_t   v_sc[R];
+            half     v_d[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int    rc  = row_base + r < rows ? row_base + r : rows - 1;
+                const size_t idx = (size_t) rc*tpr + k;
+                v_ql[r] = __ldg(QL + idx);
+                v_qh[r] = __ldg(QH + idx);
+                v_sc[r] = __ldg(SC + idx);
+                v_d[r]  = __ldg(D  + (size_t) rc*nsb + (k >> 4));
+            }
+            half2 w[R][8];
+            float ds[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                fn_p6_decode(v_ql[r], v_qh[r], magic, w[r]);
+                ds[r] = __half2float(v_d[r])*(float) v_sc[r];
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int4 * ap = (const int4 *) (X + (int64_t) t*xstride + k*8);
+                const int4 a0 = ap[0];
+                const int4 a1 = ap[1];
+                const half2 at[8] = {
+                    fn_h2(a0.x), fn_h2(a0.y), fn_h2(a0.z), fn_h2(a0.w),
+                    fn_h2(a1.x), fn_h2(a1.y), fn_h2(a1.z), fn_h2(a1.w)
+                };
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    half2 acc = __hmul2(w[r][0], at[0]);
+#pragma unroll
+                    for (int c = 1; c < 8; ++c) {
+                        acc = __hfma2(w[r][c], at[c], acc);
+                    }
+                    sumf[r][t] += __half2float(__hadd(__low2half(acc), __high2half(acc)))*ds[r];
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float v = sumf[r][t];
+#pragma unroll
+                for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+                    v += __shfl_xor_sync(0xffffffff, v, off);
+                }
+                if ((tid & (WARP_SIZE - 1)) == 0) {
+                    s_part[r*T + t][tid / WARP_SIZE] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < R*T) {
+            const int row = row_base + tid / T;
+            if (row < rows) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    s += s_part[tid][w];
+                }
+                dst[(size_t) (tid % T)*dst_stride + row] = s*xs_g;
+            }
+        }
+        __syncthreads();
+    }
+#else
+    GGML_UNUSED_VARS(QL, QH, SC, D, X, xstride, xscale, dst, dst_stride, rows, tpr, ntiles);
+    NO_DEVICE_CODE;
+#endif
+}
+
 #ifndef FN_STANDALONE
+
+template <int T, int R, int BPS128, int BPS256>
+static void fn_p6_launch_t(const char * w_base, const int rows, const int cols, const fn_act_slot & x,
+                           float * dst, const int dst_stride, const int nsm, cudaStream_t stream) {
+    const int64_t    nblk = (int64_t) rows*(cols/256);
+    const uint2 *    QL   = (const uint2 *)    w_base;
+    const uint32_t * QH   = (const uint32_t *) (w_base + (size_t) nblk*128);
+    const int8_t *   SC   = (const int8_t *)   (w_base + (size_t) nblk*192);
+    const half *     Dp   = (const half *)     (w_base + (size_t) nblk*208);
+    const half2 *    Xp   = (const half2 *)    fn_act_X(x);
+    const float *    xsp  = fn_act_xs(x);
+    const int        xstr = x.n/2;
+    const int        tpr  = cols/16;
+
+    switch (tpr) {
+        case 16: {
+            const int ntiles = (rows + 8*R - 1)/(8*R);
+            const int grid   = std::max(1, std::min(ntiles, nsm*BPS128));
+            fn_mv_p6<T, R, 16, 8, BPS128><<<grid, 128, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, ntiles);
+            break;
+        }
+        case 32: {
+            const int ntiles = (rows + 4*R - 1)/(4*R);
+            const int grid   = std::max(1, std::min(ntiles, nsm*BPS128));
+            fn_mv_p6<T, R, 32, 4, BPS128><<<grid, 128, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, ntiles);
+            break;
+        }
+        case 64: {
+            const int ntiles = (rows + 2*R - 1)/(2*R);
+            const int grid   = std::max(1, std::min(ntiles, nsm*BPS128));
+            fn_mv_p6<T, R, 64, 2, BPS128><<<grid, 128, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, ntiles);
+            break;
+        }
+        case 128: {
+            const int ntiles = (rows + R - 1)/R;
+            const int grid   = std::max(1, std::min(ntiles, nsm*BPS128));
+            fn_mv_p6<T, R, 128, 1, BPS128><<<grid, 128, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, ntiles);
+            break;
+        }
+        case 256: {
+            const int ntiles = (rows + R - 1)/R;
+            const int grid   = std::max(1, std::min(ntiles, nsm*BPS256));
+            fn_mv_p6<T, R, 256, 1, BPS256><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, ntiles);
+            break;
+        }
+        default: {
+            const int ntiles = (rows + 3)/4;
+            const int grid   = std::max(1, std::min(ntiles, nsm*4));
+            fn_mv_p6_loop<T><<<grid, 128, 0, stream>>>(QL, QH, SC, Dp, Xp, xstr, xsp, dst, dst_stride, rows, tpr, ntiles);
+            break;
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void fn_p6_dispatch(const int nt, const char * w_base, const int rows, const int cols, const fn_act_slot & x,
+                           float * dst, const int dst_stride, const int nsm, cudaStream_t stream) {
+    switch (nt) {
+        case 1: fn_p6_launch_t<1, 8, 6, 3>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 2: fn_p6_launch_t<2, 8, 5, 2>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 3: fn_p6_launch_t<3, 8, 4, 2>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 4: fn_p6_launch_t<4, 8, 4, 2>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 5: fn_p6_launch_t<5, 4, 4, 2>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 6: fn_p6_launch_t<6, 4, 3, 1>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 7: fn_p6_launch_t<7, 4, 3, 1>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        case 8: fn_p6_launch_t<8, 4, 3, 1>(w_base, rows, cols, x, dst, dst_stride, nsm, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // MUL_MAT
@@ -1496,6 +1991,12 @@ bool ggml_cuda_fn_mul_mat_supported(const ggml_tensor * src0, const ggml_tensor 
     // contiguous: the weights are not batched, so every vector multiplies the same matrix
     const int64_t n_vec = src1->ne[1]*src1->ne[2]*src1->ne[3];
     const bool    flat  = src1->ne[2] == 1 && src1->ne[3] == 1 ? true : ggml_is_contiguous(src1) && src0->ne[2] == 1 && src0->ne[3] == 1;
+    if (plane.p6) {
+        return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+               n_vec <= 4*FN_MAX_T && flat && dst->ne[2] == src1->ne[2] && dst->ne[3] == src1->ne[3] &&
+               src1->nb[0] == sizeof(float) && src1->ne[0] == src0->ne[0] && ggml_is_contiguous(dst) &&
+               src0->ne[0] >= 256 && src0->ne[0] <= 32768 && src0->ne[0] % 256 == 0;
+    }
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            n_vec <= 4*FN_MAX_T && flat && dst->ne[2] == src1->ne[2] && dst->ne[3] == src1->ne[3] &&
            src1->nb[0] == sizeof(float) && src1->ne[0] == src0->ne[0] && ggml_is_contiguous(dst) &&
@@ -1532,12 +2033,34 @@ void ggml_cuda_fn_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     ggml_cuda_fn_plane plane;
     fn_dense_geom      gm;
     const char *       codes = nullptr;
-    GGML_ASSERT(fn_plane_of(src0, &codes, &plane) && fn_dense_geometry(src0->ne[0], &gm));
+    GGML_ASSERT(fn_plane_of(src0, &codes, &plane));
     const int     cols  = (int) src0->ne[0];
     const int     nsm   = ggml_cuda_info().devices[ctx.device].nsm;
     const int64_t s1    = src1->nb[1]/sizeof(float);
     const int64_t sd    = dst->nb[1]/sizeof(float);
     const int64_t n_vec = src1->ne[1]*src1->ne[2]*src1->ne[3]; // contiguous beyond ne[1], see ggml_cuda_fn_mul_mat_supported
+
+    if (plane.p6) {
+        const int rows = (int) src0->ne[1];
+        if (n_vec <= FN_MAX_T) {
+            const int    nt = (int) n_vec;
+            const auto & x  = fn_act_get(ctx, src1, (const float *) src1->data, s1, cols, nt);
+            fn_p6_dispatch(nt, codes, rows, cols, x, (float *) dst->data, (int) sd, nsm, ctx.stream());
+            return;
+        }
+        fn_act_slot x;
+        ggml_cuda_pool_alloc<char> xm(ctx.pool(), (size_t) FN_MAX_T*cols*sizeof(half) + FN_MAX_T*sizeof(float));
+        x.mem = xm.get();
+        x.n   = cols;
+        for (int64_t c0 = 0; c0 < n_vec; c0 += FN_MAX_T) {
+            const int nt = (int) std::min<int64_t>(FN_MAX_T, n_vec - c0);
+            fn_act_h16<<<nt, FN_ACT_TPB, 0, ctx.stream()>>>((const float *) src1->data + c0*s1, s1, cols, fn_gain(cols), fn_act_X(x), fn_act_xs(x));
+            fn_p6_dispatch(nt, codes, rows, cols, x, (float *) dst->data + c0*sd, (int) sd, nsm, ctx.stream());
+        }
+        return;
+    }
+
+    GGML_ASSERT(fn_dense_geometry(src0->ne[0], &gm));
 
     if (n_vec <= FN_MAX_T) {
         const int    nt = (int) n_vec;
@@ -1583,6 +2106,7 @@ int ggml_cuda_fn_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
         const char *       codes = nullptr;
         if (node->op != GGML_OP_MUL_MAT || node->src[1] != first->src[1] || node->src[0]->ne[0] != first->src[0]->ne[0] ||
             node->src[1]->ne[1] > FN_MAX_T || node->flags != first->flags || ggml_is_empty(node) ||
+            !fn_plane_of(node->src[0], &codes, &plane) || plane.p6 ||
             !ggml_cuda_fn_mul_mat_supported(node->src[0], node->src[1], node) ||
             !fn_dense_geometry(node->src[0]->ne[0], &gm) || gm.s != 1) {
             break;
@@ -2969,7 +3493,7 @@ static bool fn_hc_tail_supported(const ggml_cuda_hc_mix_args & a) {
     const int64_t hc_lr  = merged ? a.lo_view->ne[0] : wd->ne[1];
     fn_dense_geom gm;
     ggml_cuda_fn_plane pd, pu;
-    if (!ggml_cuda_fn_planar(wd, &pd) || !ggml_cuda_fn_planar(wu, &pu) || pu.q4) {
+    if (!ggml_cuda_fn_planar(wd, &pd) || !ggml_cuda_fn_planar(wu, &pu) || pd.p6 || pu.p6 || pu.q4) {
         return false;
     }
     if (merged) {
@@ -3202,7 +3726,10 @@ bool ggml_cuda_fn_shexp_supported(const ggml_cuda_shexp_args & a) {
     const ggml_tensor * wgi = a.ginp->src[0];
     const int64_t n_ff = wg->ne[1];
     fn_dense_geom gu, gd;
-    return ggml_cuda_fn_enabled() && ggml_cuda_fn_planar(wg) && ggml_cuda_fn_planar(wu) && ggml_cuda_fn_planar(wd) &&
+    ggml_cuda_fn_plane pg, pu, pd;
+    return ggml_cuda_fn_enabled() &&
+           ggml_cuda_fn_planar(wg, &pg) && ggml_cuda_fn_planar(wu, &pu) && ggml_cuda_fn_planar(wd, &pd) &&
+           !pg.p6 && !pu.p6 && !pd.p6 &&
            x->ne[1] <= FN_MAX_T && fn_dense_geometry(wg->ne[0], &gu) && gu.s == 1 && fn_dense_geometry(wd->ne[0], &gd) && gd.s == 1 &&
            n_ff <= 4*FN_ACT_TPB && (wgi->type == GGML_TYPE_F32 || wgi->type == GGML_TYPE_BF16) && ggml_is_contiguous(x);
 }

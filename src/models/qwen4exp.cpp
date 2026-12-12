@@ -7,6 +7,7 @@ FN_PROF_DECL("qwen4exp");
 
 #include <algorithm>
 #include <cinttypes>
+#include <fstream>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -285,6 +286,63 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             LLAMA_LOG_INFO("%s: %" PRId64 " spare expert slots per layer on each side (%d tensors padded)\n", __func__, n_spare, n_padded);
         } else {
             n_spare = 0;
+        }
+    }
+
+    // Opt-in reduced MTP draft vocabulary (LLAMA_MTP_DRAFT_VOCAB=<ids.bin>, raw little-endian int32 token ids):
+    // synthesizes d2t and blk.<il>.nextn.shared_head_head.weight from the selected rows of output.weight at load time
+    // without mutating the GGUF, preserving output.weight's quantization (e.g. Q6_K) for planar repacking.
+    if (n_layer_all > n_layer && !(mtp_flags & (TENSOR_SKIP | TENSOR_NOT_REQUIRED))) {
+        const char * vocab_path = getenv("LLAMA_MTP_DRAFT_VOCAB");
+        if (vocab_path != nullptr && vocab_path[0] != '\0' && ml.get_tensor_meta("d2t") == nullptr) {
+            bool has_native_head = false;
+            for (int il = n_layer; il < n_layer_all; ++il) {
+                has_native_head |= ml.get_tensor_meta(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il).str().c_str()) != nullptr;
+            }
+            if (!has_native_head) {
+                std::ifstream fin(vocab_path, std::ios::binary | std::ios::ate);
+                if (!fin) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: cannot open '%s'", vocab_path));
+                }
+                const std::streamsize fbytes = fin.tellg();
+                if (fbytes <= 0 || (fbytes % (std::streamsize) sizeof(int32_t)) != 0) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: '%s' size (%lld bytes) is not a non-empty int32 array",
+                            vocab_path, (long long) fbytes));
+                }
+                const size_t n_raw = (size_t) fbytes / sizeof(int32_t);
+                std::vector<int32_t> raw_ids(n_raw);
+                fin.seekg(0, std::ios::beg);
+                if (!fin.read((char *) raw_ids.data(), fbytes)) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: failed reading '%s'", vocab_path));
+                }
+                std::sort(raw_ids.begin(), raw_ids.end());
+                raw_ids.erase(std::unique(raw_ids.begin(), raw_ids.end()), raw_ids.end());
+                if (raw_ids.size() < 16 || (int64_t) raw_ids.size() > n_vocab) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: '%s' has %zu unique tokens (valid range 16..%" PRId64 ")",
+                            vocab_path, raw_ids.size(), n_vocab));
+                }
+                if (raw_ids.front() < 0 || (int64_t) raw_ids.back() >= n_vocab) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: token id out of range [0, %" PRId64 ") in '%s' (min=%d, max=%d)",
+                            n_vocab, vocab_path, (int) raw_ids.front(), (int) raw_ids.back()));
+                }
+                std::vector<int64_t> order(raw_ids.begin(), raw_ids.end());
+                const std::string out_name = tn(LLM_TENSOR_OUTPUT, "weight").str();
+                const std::string emb_name = tn(LLM_TENSOR_TOKEN_EMBD, "weight").str();
+                const std::string & src_head = ml.get_weight(out_name.c_str()) != nullptr ? out_name : emb_name;
+                const std::string d2t_name = tn(LLM_TENSOR_D2T).str();
+                if (!ml.add_host_tensor(d2t_name, GGML_TYPE_I64, { (int64_t) order.size() }, order.data(), order.size()*sizeof(int64_t))) {
+                    throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: failed to synthesize '%s'", d2t_name.c_str()));
+                }
+                for (int il = n_layer; il < n_layer_all; ++il) {
+                    const std::string dst_head = tn(LLM_TENSOR_NEXTN_SHARED_HEAD_HEAD, "weight", il).str();
+                    if (!ml.derive_gather_axis(src_head, dst_head, 1, order)) {
+                        throw std::runtime_error(format("LLAMA_MTP_DRAFT_VOCAB: failed to derive '%s' from '%s'",
+                                dst_head.c_str(), src_head.c_str()));
+                    }
+                }
+                LLAMA_LOG_INFO("%s: synthesized MTP draft head (%zu / %" PRId64 " tokens) from '%s' using '%s'\n",
+                        __func__, order.size(), n_vocab, src_head.c_str(), vocab_path);
+            }
         }
     }
 

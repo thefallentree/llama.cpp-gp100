@@ -16,6 +16,7 @@ struct gdn_replay_args {
     int64_t         sv1, sv2, sv3;
     int64_t         sg1, sg2, sg3;
     int             n_pend;
+    int             prefetch_max;
     bool            keep;  // write the state after the replay, not the final one
 
     // optional: store the k, v, g, beta inputs of the new tokens (fused cpys)
@@ -178,6 +179,150 @@ gated_delta_net_cuda(const float * q,
             for (int r = 0; r < rows_per_lane; r++) {
                 state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
             }
+        }
+    }
+
+    if constexpr (S_v == 128 && !KDA) {
+        if (n_tokens >= 1 && n_tokens <= rep.prefetch_max) {
+            __shared__ float s_gdn_k[8][128];
+            __shared__ float s_gdn_q[8][128];
+            __shared__ float s_gdn_g[8];
+            __shared__ float s_gdn_b[8];
+
+            for (int t = (int) threadIdx.y; t < (int) n_tokens; t += (int) blockDim.y) {
+                const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+                const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+                const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+
+                float beta_val;
+                if constexpr (!prologue) {
+                    if (beta_sig != nullptr) {
+                        beta_val = 1.0f / (1.0f + expf(-beta_pre[gb_offset]));
+                        if (lane == 0 && blockIdx.z == 0) {
+                            beta_sig[gb_offset] = beta_val;
+                        }
+                    } else {
+                        beta_val = beta[gb_offset];
+                    }
+                } else {
+                    beta_val = 1.0f / (1.0f + expf(-beta[gb_offset]));
+                }
+
+                float g_log = g[gb_offset];
+                if constexpr (prologue) {
+                    const float alpha = g_log + rep.dt[h_idx];
+                    g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+
+                    float4 kv4 = ((const float4 *) k_t)[lane];
+                    float4 qv4 = ((const float4 *) q_t)[lane];
+                    float sk = 0.0f;
+                    sk += kv4.x*kv4.x + kv4.y*kv4.y + kv4.z*kv4.z + kv4.w*kv4.w;
+                    sk = rsqrtf(warp_reduce_sum<32>(sk) / 128 + rep.eps);
+                    float sq = 0.0f;
+                    sq += qv4.x*qv4.x + qv4.y*qv4.y + qv4.z*qv4.z + qv4.w*qv4.w;
+                    sq = rsqrtf(warp_reduce_sum<32>(sq) / 128 + rep.eps);
+
+                    kv4.x = (sk * kv4.x) * rep.qk_scale;
+                    kv4.y = (sk * kv4.y) * rep.qk_scale;
+                    kv4.z = (sk * kv4.z) * rep.qk_scale;
+                    kv4.w = (sk * kv4.w) * rep.qk_scale;
+                    qv4.x = (sq * qv4.x) * rep.qk_scale;
+                    qv4.y = (sq * qv4.y) * rep.qk_scale;
+                    qv4.z = (sq * qv4.z) * rep.qk_scale;
+                    qv4.w = (sq * qv4.w) * rep.qk_scale;
+
+                    ((float4 *) s_gdn_k[t])[lane] = kv4;
+                    ((float4 *) s_gdn_q[t])[lane] = qv4;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int idx = 4 * lane + j;
+                        s_gdn_k[t][idx] = k_t[idx];
+                        s_gdn_q[t][idx] = q_t[idx];
+                    }
+                }
+
+                if constexpr (replay) {
+                    if (rep.st[0] != nullptr && blockIdx.z == 0) {
+                        if (h_idx < neqk1_magic.z) {
+                            float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int idx = 4 * lane + j;
+                                dk[idx] = s_gdn_k[t][idx];
+                            }
+                        }
+                        if (lane == 0) {
+                            rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                            rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                        }
+                    }
+                }
+
+                if (lane == 0) {
+                    s_gdn_g[t] = expf(g_log);
+                    s_gdn_b[t] = beta_val;
+                }
+            }
+            __syncthreads();
+
+            for (int t = 0; t < n_tokens; t++) {
+                const float v_col    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
+                const float g_val    = s_gdn_g[t];
+                const float beta_val = s_gdn_b[t];
+
+                if constexpr (replay) {
+                    if (rep.st[0] != nullptr && lane_in_col == 0) {
+                        rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_col;
+                    }
+                }
+
+                float k_reg[rows_per_lane];
+                float q_reg[rows_per_lane];
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * lanes_per_col + lane_in_col;
+                    k_reg[r]  = s_gdn_k[t][i];
+                    q_reg[r]  = s_gdn_q[t][i];
+                    kv_shard += s_shard[r] * k_reg[r];
+                }
+                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+                const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+                float attn_partial = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r]    = g_val * s_shard[r] + k_reg[r] * delta_col;
+                    attn_partial += s_shard[r] * q_reg[r];
+                }
+                const float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+                if (lane_in_col == 0) {
+                    attn_data[col] = attn_col * scale;
+                }
+                attn_data += H * S_v;
+
+                if constexpr (keep_rs_t) {
+                    // same snapshot slot mapping as the main loop: slot 0 = most recent state
+                    const int target_slot = (int) n_tokens - 1 - t;
+                    if (target_slot >= 0 && target_slot < K) {
+                        float * state_t = state + target_slot * state_slot_stride;
+#pragma unroll
+                        for (int r = 0; r < rows_per_lane; r++) {
+                            state_t[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
+                        }
+                    }
+                }
+            }
+            if constexpr (!keep_rs_t) {
+                if (!replay || !rep.keep) {
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        state[col * S_v + r * lanes_per_col + lane_in_col] = s_shard[r];
+                    }
+                }
+            }
+            return;
         }
     }
 
@@ -632,7 +777,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const ggml_tensor * src_pend  = dst->src[6];
 
+    static const bool gdn_prefetch_en = getenv("GGML_CUDA_GDN_PREFETCH") == nullptr || atoi(getenv("GGML_CUDA_GDN_PREFETCH")) != 0;
     gdn_replay_args rep = {};
+    rep.prefetch_max = gdn_prefetch_en ? 8 : 0;
     if (src_pend) {
         const ggml_tensor * src_pv  = dst->src[7];
         const ggml_tensor * src_pgb = dst->src[8];

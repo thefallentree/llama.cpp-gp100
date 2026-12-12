@@ -8104,6 +8104,64 @@ struct test_moe_kq_ffn : public test_case {
     }
 };
 
+// Planar Q6_K ("P6") consumer-guard test: tied weight tensor read by both GET_ROWS and MUL_MAT must NOT be planar-repacked.
+struct test_p6_tied_guard : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+
+    test_p6_tied_guard(int64_t m, int64_t n, int64_t k) : m(m), n(n), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "P6_TIED_GUARD";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(m, n, k);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    bool use_weight_context() override {
+        return true;
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights != nullptr);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q6_K, k, m);
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        ggml_set_name(w,    "tied_w");
+        ggml_set_name(rows, "rows");
+
+        ggml_tensor * embd = ggml_get_rows(ctx, w, rows);
+        ggml_tensor * out  = ggml_mul_mat(ctx, w, embd);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * c) override {
+        test_case::initialize_tensors(c);
+        if (ggml_tensor * rows = ggml_get_tensor(c, "rows")) {
+            std::vector<int32_t> idx(n);
+            for (int64_t i = 0; i < n; ++i) {
+                idx[i] = (int32_t) ((i * 7 + 3) % m);
+            }
+            ggml_backend_tensor_set(rows, idx.data(), 0, n * sizeof(int32_t));
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -15864,6 +15922,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_F32,   8, 4, n,  512, 100));
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8, 4, false, 100, n, 256, 0, true, true));
         }
+
+        // Planar Q6_K ("P6", weights = true): fn_mv_p6 (n = 1..8 & multi-pass n = 16, 3D broadcast), fn_p6_dequantize (n = 64),
+        // and tied-weight consumer guard (GET_ROWS + MUL_MAT on the same Q6_K weight).
+        for (int n = 1; n <= 8; ++n) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 512, n, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 259, n, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 515, n, 2048, {1, 1}, {1, 1}));
+        }
+        for (int64_t k : {256, 512, 1024, 1536, 4096}) {
+            for (int n : {1, 3, 8}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 67, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 16, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 259, 64, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 128,  4, 2048, {1, 1}, {3, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 259,  1, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 260,  4, 2048, {1, 1}, {3, 1}));
+        test_cases.emplace_back(new test_p6_tied_guard(512, 3, 2048));
+        test_cases.emplace_back(new test_p6_tied_guard(67,  1, 256));
     }
 
     // repeated expert ids within a row

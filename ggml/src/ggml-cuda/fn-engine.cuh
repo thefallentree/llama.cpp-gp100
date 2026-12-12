@@ -34,10 +34,14 @@
 // decodes a word's low and high nibbles as two words of bytes the way it decodes P8. Half the bytes of P8 for the
 // same mat-vec (which streams the weights: ~2x on the P100), at the precision of Q4_0.
 // P4 with a scale per 16 columns (s16, a Q4_16 tensor): the scale plane has twice the entries, the codes are the same.
+// Planar Q6_K ("P6", p6): a [rows x cols] Q6_K tensor repacked in place (210 B per 256 weights, 0 extra VRAM) into
+// four contiguous planes [QL: rows*cols/2 B][QH: rows*cols/4 B][SC: rows*cols/16 B][D: rows*(cols/256)*2 B], with
+// half2-interleaved 16-column groups so LOP3 + HSUB2 decodes 16 weights directly to 8 half2s.
 struct ggml_cuda_fn_plane {
     float * rowscale  = nullptr;
     bool    q4        = false;
     bool    s16       = false;
+    bool    p6        = false;
     int     tail_rows = 0;
 };
 

@@ -1168,6 +1168,113 @@ bool llama_model_loader::gather_axis(const std::string & name, const int axis, c
     return true;
 }
 
+bool llama_model_loader::derive_gather_axis(const std::string & src, const std::string & dst, const int axis, const std::vector<int64_t> & order) {
+    const auto it_a = weights_map.find(src);
+    if (it_a == weights_map.end() || weights_map.find(dst) != weights_map.end() ||
+            axis < 1 || axis >= GGML_MAX_DIMS || order.empty() || dst.size() >= GGML_MAX_NAME) {
+        return false;
+    }
+    const llama_tensor_weight & a = it_a->second;
+    const ggml_tensor * ta = a.tensor;
+    if (!a.slice_offs.empty() || !a.host_data.empty() || n_bytes_file.find(src) != n_bytes_file.end()) {
+        return false;
+    }
+    for (int d = axis + 1; d < GGML_MAX_DIMS; ++d) {
+        if (ta->ne[d] != 1) {
+            return false;
+        }
+    }
+    if (use_mmap) {
+        throw std::runtime_error(format("%s: derived tensor '%s' from '%s' needs the file read without mmap (-lm none)",
+                __func__, dst.c_str(), src.c_str()));
+    }
+    const size_t  slice = ta->nb[axis];
+    const int64_t n_src = ta->ne[axis];
+    if (slice == 0) {
+        return false;
+    }
+    std::vector<size_t> offs(order.size());
+    for (size_t j = 0; j < order.size(); ++j) {
+        const int64_t r = order[j];
+        if (r < 0 || r >= n_src) {
+            return false;
+        }
+        offs[j] = a.base_offs + (size_t) (a.base_idx + r)*slice;
+    }
+    if (!ctx_synth) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*1024,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_synth.reset(ggml_init(params));
+        if (!ctx_synth) {
+            return false;
+        }
+    }
+    int64_t ne[GGML_MAX_DIMS];
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        ne[d] = ta->ne[d];
+    }
+    ne[axis] = (int64_t) order.size();
+    ggml_tensor * tb = ggml_new_tensor(ctx_synth.get(), ta->type, GGML_MAX_DIMS, ne);
+    if (tb == nullptr) {
+        return false;
+    }
+    ggml_set_name(tb, dst.c_str());
+    llama_tensor_weight b = a;
+    b.tensor      = tb;
+    b.base_idx    = 0;
+    b.slice_offs  = std::move(offs);
+    b.slice_bytes = slice;
+    weights_map.emplace(dst, std::move(b));
+    n_tensors++;
+    return true;
+}
+
+bool llama_model_loader::add_host_tensor(const std::string & name, enum ggml_type type, const std::vector<int64_t> & ne_in, const void * data, size_t nbytes) {
+    if (weights_map.find(name) != weights_map.end() || name.size() >= GGML_MAX_NAME ||
+            ne_in.empty() || ne_in.size() > GGML_MAX_DIMS || (nbytes > 0 && data == nullptr)) {
+        return false;
+    }
+    if (use_mmap) {
+        throw std::runtime_error(format("%s: synthesized tensor '%s' needs the file read without mmap (-lm none)",
+                __func__, name.c_str()));
+    }
+    if (!ctx_synth) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*1024,
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_synth.reset(ggml_init(params));
+        if (!ctx_synth) {
+            return false;
+        }
+    }
+    int64_t ne[GGML_MAX_DIMS] = { 1, 1, 1, 1 };
+    for (size_t d = 0; d < ne_in.size(); ++d) {
+        if (ne_in[d] < 1) {
+            return false;
+        }
+        ne[d] = ne_in[d];
+    }
+    ggml_tensor * tb = ggml_new_tensor(ctx_synth.get(), type, (int) ne_in.size(), ne);
+    if (tb == nullptr || ggml_nbytes(tb) != nbytes) {
+        return false;
+    }
+    ggml_set_name(tb, name.c_str());
+    llama_tensor_weight b;
+    b.idx    = UINT16_MAX;
+    b.tensor = tb;
+    if (nbytes > 0) {
+        b.host_data.assign((const uint8_t *) data, (const uint8_t *) data + nbytes);
+    }
+    weights_map.emplace(name, std::move(b));
+    n_tensors++;
+    return true;
+}
+
 struct ggml_tensor * llama_model_loader::get_tensor_meta(const char * name) const {
     const auto * weight = get_weight(name);
     if (!weight) {
@@ -1991,6 +2098,10 @@ void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
 
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
+    if (!w.host_data.empty()) {
+        GGML_ASSERT(offs + size <= w.host_data.size());
+        return w.host_data.data() + offs;
+    }
 
     const void * data = buf;
 
@@ -2168,6 +2279,13 @@ bool llama_model_loader::load_all_data(
         }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
+
+        if (!weight->host_data.empty()) {
+            GGML_ASSERT(!from_mapping && n_size == weight->host_data.size());
+            ggml_backend_tensor_set(cur, weight->host_data.data(), 0, n_size);
+            size_done += ggml_nbytes(cur);
+            continue;
+        }
 
         if (!weight->slice_offs.empty()) {
             // gather_axis: the slices of the file in the tensor's order (never mapped: gather_axis refuses mmap)

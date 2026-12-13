@@ -4007,7 +4007,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
     bool extracted = false;
-    if (cparams.embeddings_layer_inp_dev) {
+    if (cparams.embeddings_layer_inp_dev || cparams.layer_begin > 0 || cparams.layer_end >= 0) {
         return extracted;
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {

@@ -791,8 +791,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
     }
 
+    const bool ranged = cparams.layer_begin > 0 || cparams.layer_end >= 0;
     for (int il = il_begin; il < il_end; ++il) {
-        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        const bool want_layer_inp = !ranged && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (want_layer_inp && layer_inp_tap == TAP_MEAN) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);

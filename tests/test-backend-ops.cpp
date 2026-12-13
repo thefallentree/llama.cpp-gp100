@@ -8162,6 +8162,110 @@ struct test_p6_tied_guard : public test_case {
     }
 };
 
+// Fused planar Q8_0 Hyper-Connection read + fn_hc_down_inj_p8 (merged & unmerged, n = 1..8) + planar prompt F16 reuse (n > 8).
+struct test_fn_hc_down_inj : public test_case {
+    const int64_t n_embd;
+    const int64_t hc_lr;
+    const int64_t n_tokens;
+    const bool    merged;
+
+    test_fn_hc_down_inj(int64_t n_embd, int64_t hc_lr, int64_t n_tokens, bool merged)
+        : n_embd(n_embd), hc_lr(hc_lr), n_tokens(n_tokens), merged(merged) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FN_HC_DOWN_INJ";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, hc_lr, n_tokens, merged);
+    }
+
+    double max_nmse_err() override {
+        return 1e-3;
+    }
+
+    bool use_weight_context() override {
+        return true;
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_ASSERT(ctx_weights != nullptr);
+        constexpr int64_t hc = 4;
+        const auto expand = [&](ggml_tensor * t) {
+            if (mode == MODE_TEST && gf != nullptr) {
+                ggml_build_forward_expand(gf, t);
+            }
+        };
+
+        ggml_tensor * R   = ggml_new_tensor_3d(ctx,         GGML_TYPE_F32,  n_embd, hc, n_tokens);
+        ggml_tensor * wn  = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32,  n_embd, hc);
+        ggml_tensor * wd  = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, hc * n_embd, merged ? (hc_lr + hc) : hc_lr);
+        ggml_tensor * wu  = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, hc_lr, hc * n_embd);
+        ggml_tensor * wb1 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, 128);
+        ggml_tensor * wb2 = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_Q8_0, n_embd, n_embd);
+
+        ggml_tensor * rms = ggml_rms_norm(ctx, R, 1e-5f);
+        ggml_tensor * mul = ggml_mul(ctx, rms, wn);
+        ggml_tensor * xd  = ggml_reshape_2d(ctx, mul, hc * n_embd, n_tokens);
+        expand(xd);
+        ggml_tensor * x3  = ggml_reshape_3d(ctx, mul, n_embd, hc, n_tokens);
+        expand(x3);
+        ggml_tensor * mmd = ggml_mul_mat(ctx, wd, xd);
+        ggml_tensor * sc  = ggml_scale_bias(ctx, mmd, 0.25f, 0.05f);
+
+        ggml_tensor * pre = nullptr;
+        if (merged) {
+            ggml_tensor * lo_v = ggml_view_2d(ctx, sc, hc_lr, n_tokens, sc->nb[1], 0);
+            ggml_tensor * silu = ggml_silu(ctx, lo_v);
+            ggml_tensor * mmu  = ggml_mul_mat(ctx, wu, silu);
+            ggml_tensor * u3   = ggml_reshape_3d(ctx, mmu, n_embd, hc, n_tokens);
+            pre = ggml_dsv4_hc_pre_gated(ctx, x3, u3, 0.25f);
+            expand(pre);
+
+            ggml_tensor * inj_v  = ggml_view_2d(ctx, sc, hc, n_tokens, sc->nb[1], (size_t) hc_lr * sizeof(float));
+            ggml_tensor * post_w = ggml_scale(ctx, ggml_sigmoid(ctx, inj_v), 2.0f);
+            ggml_tensor * y1     = ggml_mul_mat(ctx, wb1, pre);
+            expand(y1);
+            ggml_tensor * y2     = ggml_mul_mat(ctx, wb2, pre);
+            ggml_tensor * y1_pad = ggml_repeat_4d(ctx, y1, n_embd, n_tokens, 1, 1);
+            ggml_tensor * blk    = ggml_add(ctx, y2, y1_pad);
+            ggml_tensor * out    = ggml_dsv4_hc_post(ctx, blk, R, post_w, nullptr);
+            ggml_set_name(out, "fn_hc_down_inj_out");
+            return out;
+        }
+
+        ggml_tensor * silu   = ggml_silu(ctx, sc);
+        ggml_tensor * mmu    = ggml_mul_mat(ctx, wu, silu);
+        ggml_tensor * u3     = ggml_reshape_3d(ctx, mmu, n_embd, hc, n_tokens);
+        pre = ggml_dsv4_hc_pre_gated(ctx, x3, u3, 0.25f);
+        expand(pre);
+        ggml_tensor * y1     = ggml_mul_mat(ctx, wb1, pre);
+        expand(y1);
+        ggml_tensor * y2     = ggml_mul_mat(ctx, wb2, pre);
+        ggml_tensor * y1_pad = ggml_repeat_4d(ctx, y1, n_embd, n_tokens, 1, 1);
+        ggml_tensor * out    = ggml_add(ctx, y2, y1_pad);
+        ggml_set_name(out, "fn_hc_down_inj_out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * c) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(c); t != nullptr; t = ggml_get_next_tensor(c, t)) {
+            if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t, -0.15f, 0.15f);
+            }
+        }
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -10187,6 +10291,141 @@ struct test_topk_moe : public test_case {
             a2[i] = a[i];
             b2[i] = b[i];
         }
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
+};
+
+// Fused F32 router GEMV (MUL_MAT) + topk_moe test (W3-K3: n_expert in {128, 256, 512}, n_tokens in 1..4).
+struct test_topk_moe_gemv : public test_case {
+    const int           n_expert;
+    const int           n_tokens;
+    const int           k_dim;
+    const int           n_expert_used;
+    const bool          with_norm;
+    const bool          bias_probs;
+    const MoeGatingFunc gating_func;
+
+    ggml_tensor * w_router         {};
+    ggml_tensor * x_in             {};
+    ggml_tensor * exp_probs_b      {};
+    ggml_tensor * weights          {};
+    ggml_tensor * selected_experts {};
+
+    test_topk_moe_gemv(int n_expert, int n_tokens, int k_dim, int n_expert_used,
+                       bool with_norm, bool bias_probs, MoeGatingFunc gating_func)
+        : n_expert(n_expert), n_tokens(n_tokens), k_dim(k_dim), n_expert_used(n_expert_used),
+          with_norm(with_norm), bias_probs(bias_probs), gating_func(gating_func) {
+        GGML_ASSERT(n_tokens >= 1 && n_tokens <= 4 && k_dim >= 8 && (k_dim % 2) == 0);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR7(n_expert, n_tokens, k_dim, n_expert_used, with_norm, bias_probs, gating_func);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TOPK_MOE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        const bool   softmax = gating_func == GATING_FUNC_SOFTMAX;
+        const double step    = softmax ? 1.0 / ((double) n_expert * n_expert) : 0.5 / n_expert;
+        const double bmax    = softmax ? 0.125 / n_expert : 0.15;
+
+        std::default_random_engine             rng(4242 + n_expert + 17 * n_tokens + k_dim);
+        std::uniform_real_distribution<double> dist_b(-bmax, bmax);
+        std::uniform_real_distribution<float>  dist_c(-0.05f, 0.05f);
+
+        std::vector<float> bias(n_expert, 0.0f);
+        if (exp_probs_b) {
+            for (float & v : bias) {
+                v = (float) dist_b(rng);
+            }
+            ggml_backend_tensor_set(exp_probs_b, bias.data(), 0, ggml_nbytes(exp_probs_b));
+        }
+
+        // Build non-zero x_in [k_dim, n_tokens] and w_router [k_dim, n_expert] such that columns [0..3] select token r's
+        // exact target logit while paired columns [4..k_dim-1] are all non-zero and cancel cleanly in pairs (+v, -v).
+        std::vector<float> hx((size_t) k_dim * n_tokens, 0.0f);
+        std::vector<float> hw((size_t) k_dim * n_expert, 0.0f);
+        for (int r = 0; r < n_tokens; ++r) {
+            hx[(size_t) r * k_dim + r] = 1.0f;
+            for (int c = 4; c + 1 < k_dim; c += 2) {
+                const float xv = 0.125f * (float) (r + 1) * (1.0f + 0.01f * (float) (c & 7));
+                hx[(size_t) r * k_dim + c]     = xv;
+                hx[(size_t) r * k_dim + c + 1] = xv;
+            }
+        }
+        for (int e = 0; e < n_expert; ++e) {
+            for (int c = 4; c + 1 < k_dim; c += 2) {
+                const float wv = dist_c(rng);
+                hw[(size_t) e * k_dim + c]     =  wv;
+                hw[(size_t) e * k_dim + c + 1] = -wv;
+            }
+        }
+
+        std::vector<int> perm(n_expert);
+        for (int i = 0; i < n_expert; ++i) {
+            perm[i] = i;
+        }
+        for (int r = 0; r < n_tokens; ++r) {
+            std::shuffle(perm.begin(), perm.end(), rng);
+            double c0 = 0.25;
+            if (softmax) {
+                double sum = 0.0;
+                for (int i = 0; i < n_expert; ++i) {
+                    sum += perm[i] * step - bias[i];
+                }
+                c0 = (1.0 - sum) / n_expert;
+            }
+            for (int e = 0; e < n_expert; ++e) {
+                const double p = c0 + perm[e] * step - bias[e];
+                const float target_logit = gating_func == GATING_FUNC_SOFTMAX ? (float) std::log(p) :
+                                           gating_func == GATING_FUNC_SIGMOID ? (float) std::log(p / (1.0 - p)) : (float) p;
+                hw[(size_t) e * k_dim + r] = target_logit;
+            }
+        }
+
+        ggml_backend_tensor_set(x_in,     hx.data(), 0, ggml_nbytes(x_in));
+        ggml_backend_tensor_set(w_router, hw.data(), 0, ggml_nbytes(w_router));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w_router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_dim, n_expert);
+        x_in     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_dim, n_tokens);
+        ggml_tensor * logits = ggml_mul_mat(ctx, w_router, x_in);
+
+        exp_probs_b = nullptr;
+        ggml_tensor * probs = (gating_func == GATING_FUNC_SOFTMAX) ? ggml_soft_max(ctx, logits) : ggml_sigmoid(ctx, logits);
+
+        ggml_tensor * selection_probs = probs;
+        if (bias_probs) {
+            exp_probs_b     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            selection_probs = ggml_add(ctx, probs, exp_probs_b);
+        }
+
+        selected_experts = ggml_argsort_top_k(ctx, selection_probs, n_expert_used);
+        weights          = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), selected_experts);
+
+        if (with_norm) {
+            weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);
+            ggml_tensor * weights_sum = ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY);
+            weights = ggml_div(ctx, weights, weights_sum);
+            weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
+        }
+        return weights;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
         std::sort(a2.begin(), a2.end());
         std::sort(b2.begin(), b2.end());
         return nmse(a2.data(), b2.data(), n);
@@ -13655,6 +13894,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
+    // vec4 coalesced DSV4_HC_PRE / DSV4_HC_POST parity (W3-K6)
+    for (int64_t nt : {1, 3, 17, 128}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, nt, false));
+        test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, nt, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, false, true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true,  true));
+        test_cases.emplace_back(new test_dsv4_hc_post(2048, nt, true, true,  false));
+    }
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -14924,6 +15171,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+    for (int64_t nt : {1, 2, 3, 4, 6}) {
+        test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {3 + nt, 2048, 1, 1}, {4, 2048, 1, 1}));
+        test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {3 + nt, 2048, 1, 1}, {4, 2048, 1, 1}, true));
+    }
 
     // fused ssm_conv + (optional) bias_add + silu. The bias-only graph (no silu) is intentionally
     // not tested since there's no fusion for that pattern in ggml_cuda_can_fuse.
@@ -15942,6 +16193,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 260,  4, 2048, {1, 1}, {3, 1}));
         test_cases.emplace_back(new test_p6_tied_guard(512, 3, 2048));
         test_cases.emplace_back(new test_p6_tied_guard(67,  1, 256));
+
+        // Wave 3 parity tests:
+        //   - W3-K1 + W3-K7: fn_hc_down_inj_p8 (merged & unmerged, n = 1..8) + planar prompt F16 reuse (n = 16)
+        for (int64_t nt : {1, 2, 3, 4, 8, 16}) {
+            test_cases.emplace_back(new test_fn_hc_down_inj(2048, 256, nt, true));
+            test_cases.emplace_back(new test_fn_hc_down_inj(2048, 256, nt, false));
+        }
+        //   - W3-K2A: Qwen4 exact-width n = 2..4 mixed Q4_K/Q5_K/Q6_K unique-expert dedup
+        for (int n : {2, 3, 4}) {
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256, /*dup =*/ true, /*skip =*/ false));
+        }
+        //   - W3-K5A + W3-K5B: prefill (n > 8) mmid16 LIFO reuse + LOP3 Q4_K/Q5_K/Q6_K unpack (normal, dup, skip)
+        for (int n : {16, 37, 64}) {
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 16, 8, n, 512, 256, /*dup =*/ false, /*skip =*/ false));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 12, 8, n, 512, 256, /*dup =*/ true,  /*skip =*/ true));
+            test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 12, 6, n, 512, 256, /*dup =*/ true,  /*skip =*/ false));
+        }
     }
 
     // repeated expert ids within a row
@@ -17424,6 +17692,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
 
+    // Fused F32 router GEMV + topk_moe parity (W3-K3: vec4 & scalar cols, n_tokens = 1..4, sigmoid & softmax)
+    for (int nt : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_topk_moe_gemv(256, nt, 2048, 8, true,  false, GATING_FUNC_SIGMOID));
+        test_cases.emplace_back(new test_topk_moe_gemv(256, nt,  256, 8, true,  true,  GATING_FUNC_SIGMOID));
+        test_cases.emplace_back(new test_topk_moe_gemv(256, nt,  130, 8, true,  false, GATING_FUNC_SOFTMAX));
+        test_cases.emplace_back(new test_topk_moe_gemv(128, nt,  256, 8, true,  true,  GATING_FUNC_SIGMOID));
+        test_cases.emplace_back(new test_topk_moe_gemv(512, nt,  256, 8, false, false, GATING_FUNC_SOFTMAX));
+    }
+
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128));
@@ -17553,6 +17830,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    for (int64_t Ts : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_ssm_conv_state(2048, Ts, 1, true,  true));
+        test_cases.emplace_back(new test_ssm_conv_state(2048, Ts, 2, false, false));
+    }
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));

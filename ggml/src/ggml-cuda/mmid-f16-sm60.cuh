@@ -11,6 +11,11 @@ bool ggml_cuda_mmid_f16_sm60_supported(const ggml_tensor * src0, const ggml_tens
 void ggml_cuda_mmid_f16_sm60(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
                              bool skip_cold = false, const char * cold_vram = nullptr, const float * expert_scale = nullptr);
 
+// LIFO-scoped ctx.pool() reuse of bounds/ids_dst/tile tables and converted activations across consecutive
+// prefill MUL_MAT_ID MoE nodes ({up, gate, GLU, down} or {up, gate}, 0 persistent/peak VRAM delta, W3-K5A).
+// Returns number of extra nodes consumed (3, 1, or 0 if not matched).
+int ggml_cuda_try_mmid16_prefill_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
 // Prompt batches of a hot/cold MoE read every cold expert, so all of them are copied to VRAM: by DMA on a second
 // stream into a ring of slots (GGML_CUDA_COLD_PREFETCH_SLOTS, default 3) that runs on across the graphs of a ubatch:
 // the order of the cold ops repeats every ubatch, so the pieces of the next layer's ops are copied while this layer's

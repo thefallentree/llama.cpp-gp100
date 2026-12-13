@@ -215,6 +215,15 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // the number of unmasked nextn output slots (llama_set_embeddings_nextn_slot): 1 when the rows are not double-buffered
 LLAMA_API int32_t llama_get_embeddings_nextn_slots(const struct llama_context * ctx);
 
+// Launch-ahead safety fence (LLAMA_SPEC_AHEAD=1): while a target context's gated decode window spins on the device,
+// disallow graph build/gallocr reallocation on the companion draft context (declines with GGML_STATUS_ABORTED instead
+// of calling ggml_gallocr_reserve -> cudaFree or instantiating a new CUDA graph).
+LLAMA_API void llama_set_disallow_graph_alloc(struct llama_context * ctx, bool value);
+
+// True when ctx already holds a warm (n_compute >= 2) single-token, single-output unchained graph slot and pos_next
+// does not sit on a geometric KV / k-pool bucket boundary.
+LLAMA_API bool llama_has_warm_draft_slot(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next);
+
 // DeepSeek-V4.1 exact long-prompt layer skip. Tells the context that the prompt of seq_id ends at pos_end (the position
 // after its last token): a ubatch of that sequence that has no output and lies wholly before pos_end minus the returned
 // number of rows only runs the layers up to the last compressed-stream source (and of that one only what it publishes

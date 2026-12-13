@@ -3,6 +3,7 @@
 #if !defined(GGML_USE_MUSA)
 
 #include "convert.cuh"
+#include "fn-engine.cuh"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -1320,6 +1321,7 @@ bool ggml_cuda_ar_window_allreduce(
         ggml_cuda_set_device(p->devices[i]);
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        ggml_cuda_flush_ar_wred(*cuda_ctx);
         cudaStream_t stream = cuda_ctx->stream();
 
         char * data = static_cast<char *>(tensors[i]->data);
@@ -1425,6 +1427,7 @@ bool ggml_cuda_ar_allreduce_add_rms_norm_mul(
         ggml_cuda_set_device(p->devices[i]);
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        ggml_cuda_flush_ar_wred(*cuda_ctx);
         cudaStream_t stream = cuda_ctx->stream();
 
         char * wire_mine  = p->p2p ? p->dev_buf[peer] + (size_t) slot * p->buf_bytes

@@ -40,6 +40,19 @@ bool ggml_cuda_fn_moe_kq_enabled() {
     return enabled;
 }
 
+static bool fn_moe_kq_n2_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_FN_MOE_KQ_N2") != nullptr && atoi(getenv("GGML_CUDA_FN_MOE_KQ_N2")) != 0;
+    return enabled;
+}
+
+// Unique-expert deduplication group for n = 2..8 decode/verify windows (up to 4 pairs packed per 16-byte group).
+struct alignas(16) fn_moe_kq_group {
+    int32_t  e;
+    uint32_t n_m;
+    uint32_t pairs4;
+    uint32_t pad;
+};
+
 static inline bool fn_moe_kq_is_ktype(const ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
 }
@@ -56,8 +69,7 @@ static constexpr __host__ __device__ bool fn_moe_kq_is_k45(const ggml_type t) {
 // ---- Activation quantization: half2 values + exact FP32 (amax, 0.25 * sum) per 32-element block ----
 
 template <bool vec4>
-static __global__ void __launch_bounds__(FN_MOE_KQ_QBLOCK, 1024 / FN_MOE_KQ_QBLOCK)
-fn_moe_kq_quantize_mmid(
+static __device__ __forceinline__ void fn_moe_kq_quantize_body(
         const float * __restrict__ x, half2 * __restrict__ aq, float2 * __restrict__ ads,
         const int64_t s11, const int64_t s12, const int ne11, const int nblocks) {
 #if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -119,6 +131,99 @@ fn_moe_kq_quantize_mmid(
     qs[4 * kbase + 2 + off] = make_half2(__float2half(v[1]), __float2half(v[3]));
 #else
     GGML_UNUSED_VARS(x, aq, ads, s11, s12, ne11, nblocks);
+#endif
+}
+
+template <bool vec4>
+static __global__ void __launch_bounds__(FN_MOE_KQ_QBLOCK, 1024 / FN_MOE_KQ_QBLOCK)
+fn_moe_kq_quantize_mmid(
+        const float * __restrict__ x, half2 * __restrict__ aq, float2 * __restrict__ ads,
+        const int64_t s11, const int64_t s12, const int ne11, const int nblocks) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    fn_moe_kq_quantize_body<vec4>(x, aq, ads, s11, s12, ne11, nblocks);
+#else
+    GGML_UNUSED_VARS(x, aq, ads, s11, s12, ne11, nblocks);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <bool vec4>
+static __global__ void __launch_bounds__(FN_MOE_KQ_QBLOCK, 1024 / FN_MOE_KQ_QBLOCK)
+fn_moe_kq_quantize_mmid_grp(
+        const float * __restrict__ x, half2 * __restrict__ aq, float2 * __restrict__ ads,
+        const int64_t s11, const int64_t s12, const int ne11, const int nblocks,
+        const int32_t * __restrict__ ids, const int n_used, const int nt, const int si1, const int ne02,
+        fn_moe_kq_group * __restrict__ groups) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // CTA (0, 0) warp 0 builds the unique-expert deduplication table for opt-in GGML_CUDA_FN_MOE_KQ_N2=1.
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < WARP_SIZE) {
+        const int lane   = threadIdx.x;
+        const int npairs = n_used * nt;
+        const int p0     = lane;
+        const int p1     = lane + 32;
+        const int e0     = p0 < npairs ? __ldg(ids + (p0 / n_used) * si1 + (p0 % n_used)) : -2;
+        const int e1     = p1 < npairs ? __ldg(ids + (p1 / n_used) * si1 + (p1 % n_used)) : -2;
+        uint32_t  rem0   = npairs >= 32 ? 0xffffffffu : ((1u << npairs) - 1u);
+        uint32_t  rem1   = npairs >  32 ? (npairs == 64 ? 0xffffffffu : ((1u << (npairs - 32)) - 1u)) : 0u;
+        int       ng     = 0;
+        while (rem0 | rem1) {
+            const int first    = rem0 ? (__ffs((int) rem0) - 1) : (32 + __ffs((int) rem1) - 1);
+            const int target_e = first < 32 ? __shfl_sync(0xffffffffu, e0, first)
+                                            : __shfl_sync(0xffffffffu, e1, first - 32);
+            uint32_t m0, m1;
+            if (target_e < 0 || target_e >= ne02) {
+                m0 = first < 32 ? (1u << first) : 0u;
+                m1 = first >= 32 ? (1u << (first - 32)) : 0u;
+            } else {
+                m0 = __ballot_sync(0xffffffffu, e0 == target_e) & rem0;
+                m1 = __ballot_sync(0xffffffffu, e1 == target_e) & rem1;
+            }
+            uint32_t take0  = 0u;
+            uint32_t take1  = 0u;
+            uint32_t pairs4 = 0u;
+            int      cnt    = 0;
+            uint32_t t0     = m0;
+            uint32_t t1     = m1;
+            while (t0 && cnt < 4) {
+                const int      b   = __ffs((int) t0) - 1;
+                const uint32_t lsb = 1u << b;
+                take0  |= lsb;
+                pairs4 |= ((uint32_t) b) << (8 * cnt);
+                t0     ^= lsb;
+                ++cnt;
+            }
+            while (t1 && cnt < 4) {
+                const int      b   = __ffs((int) t1) - 1;
+                const uint32_t lsb = 1u << b;
+                take1  |= lsb;
+                pairs4 |= ((uint32_t) (32 + b)) << (8 * cnt);
+                t1     ^= lsb;
+                ++cnt;
+            }
+            rem0 &= ~take0;
+            rem1 &= ~take1;
+            if (lane == 0) {
+                fn_moe_kq_group grp;
+                grp.e      = target_e;
+                grp.n_m    = (uint32_t) cnt;
+                grp.pairs4 = pairs4;
+                grp.pad    = 0u;
+                groups[ng] = grp;
+            }
+            ++ng;
+        }
+        for (int g_idx = ng + lane; g_idx < npairs; g_idx += WARP_SIZE) {
+            fn_moe_kq_group empty;
+            empty.e      = -2;
+            empty.n_m    = 0u;
+            empty.pairs4 = 0u;
+            empty.pad    = 0u;
+            groups[g_idx] = empty;
+        }
+    }
+    fn_moe_kq_quantize_body<vec4>(x, aq, ads, s11, s12, ne11, nblocks);
+#else
+    GGML_UNUSED_VARS(x, aq, ads, s11, s12, ne11, nblocks, ids, n_used, nt, si1, ne02, groups);
     NO_DEVICE_CODE;
 #endif
 }
@@ -474,6 +579,78 @@ static __device__ __forceinline__ void fn_kq_up_one_matrix_n1(
     }
 }
 
+template <ggml_type T, int RB>
+static __device__ __forceinline__ void fn_kq_up_one_matrix_mt(
+        const char * __restrict__ w_base, const int stride_row, const int rmax,
+        const int nsuper, const int rem, const int hw, const unsigned int hw_mask,
+        const half2 * __restrict__ aq, const float2 * __restrict__ ads,
+        const int ne11, const int n_used, const int stride_col_aq, const int stride_col_ads,
+        const int n_m, const uint32_t pairs4, float (&smem_m)[RB][4][8]) {
+    constexpr int BLK = fn_moe_kq_blk_bytes(T);
+
+    if (hw >= nsuper) {
+        if (rem == 0) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    smem_m[r][m][hw] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+#pragma unroll 1
+    for (int it = 0, sblk = hw; sblk < nsuper; ++it, sblk += 8) {
+        const char * w_sb = w_base + (size_t) sblk * BLK;
+#pragma unroll 1
+        for (int r = 0; r < RB; ++r) {
+            const int ri = r <= rmax ? r : rmax;
+            const fn_kq_raw<T> raw = fn_kq_load_raw<T>(w_sb + (size_t) ri * stride_row, rem);
+            if constexpr (fn_moe_kq_is_k45(T)) {
+                half2 wlo[4], whi[4];
+                float DA, MA, DB, MB;
+                fn_kq_decode_k45<T>(raw, rem, wlo, whi, DA, MA, DB, MB);
+#pragma unroll 1
+                for (int m = 0; m < n_m; ++m) {
+                    const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                    const int t_out = p / n_used;
+                    const int s_out = p - t_out * n_used;
+                    const int col   = t_out * ne11 + (ne11 == 1 ? 0 : s_out);
+                    const fn_kq_act_k45 act = fn_kq_load_act_k45(
+                        aq  + (size_t) col * stride_col_aq  + sblk * 128,
+                        ads + (size_t) col * stride_col_ads + sblk * 8, rem);
+                    const float v = fn_moe_kq_hw_sum(fn_kq_dot_k45(wlo, whi, DA, MA, DB, MB, act), hw_mask);
+                    if (rem == 0) {
+                        if (it == 0) { smem_m[r][m][hw] = v; } else { smem_m[r][m][hw] += v; }
+                    }
+                }
+            } else {
+                half2 w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1;
+                float d0A, d0B, d1A, d1B;
+                fn_kq_decode_q6k(raw, rem, w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1, d0A, d0B, d1A, d1B);
+#pragma unroll 1
+                for (int m = 0; m < n_m; ++m) {
+                    const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                    const int t_out = p / n_used;
+                    const int s_out = p - t_out * n_used;
+                    const int col   = t_out * ne11 + (ne11 == 1 ? 0 : s_out);
+                    const fn_kq_act_q6k act = fn_kq_load_act_q6k(
+                        aq  + (size_t) col * stride_col_aq  + sblk * 128,
+                        ads + (size_t) col * stride_col_ads + sblk * 8, rem);
+                    const float v = fn_moe_kq_hw_sum(
+                        fn_kq_dot_q6k(w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1, d0A, d0B, d1A, d1B, act),
+                        hw_mask);
+                    if (rem == 0) {
+                        if (it == 0) { smem_m[r][m][hw] = v; } else { smem_m[r][m][hw] += v; }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #endif // defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // ---- Kernel 1: 8-half-warp K-split fused gate + up + SwiGLU for n = 1 (1 final barrier, <= 64 regs, STACK = 0) ----
@@ -560,6 +737,105 @@ fn_moe_kq_up_kernel(
 #else
     GGML_UNUSED_VARS(wg, wu, aq, ads, ids, dst, nsuper, nrows, ne02, nbg1, nbg2, nbu1, nbu2,
                      ne11, stride_col_aq, stride_col_ads, stride_chan_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Multi-token (n = 2..8) fused gate + up + SwiGLU with unique-expert deduplication (RB = 2, <= 64 regs, STACK = 0).
+template <ggml_type TG, ggml_type TU, int RB>
+static __global__ void __launch_bounds__(WARP_SIZE * FN_MOE_KQ_UP_NW, FN_MOE_KQ_UP_MINB)
+fn_moe_kq_up_mt_kernel(
+        const char * __restrict__ wg, const char * __restrict__ wu,
+        const half2 * __restrict__ aq, const float2 * __restrict__ ads,
+        const fn_moe_kq_group * __restrict__ groups, float * __restrict__ dst,
+        const int nsuper, const int nrows, const int ne02,
+        const int64_t nbg1, const int64_t nbg2, const int64_t nbu1, const int64_t nbu2,
+        const int ne11, const int n_used, const int stride_col_aq, const int stride_col_ads,
+        const int stride_chan_dst, const int64_t stride_col_dst) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static_assert(RB <= 4, "RB * 4 must fit in 16 sub-warps");
+    const int lane = threadIdx.x;
+    const int wy   = threadIdx.y;
+    const int row0 = blockIdx.x * RB;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    const uint4    gv     = __ldg((const uint4 *) (groups + blockIdx.y));
+    const int      e      = (int) gv.x;
+    const int      n_m    = (int) gv.y;
+    const uint32_t pairs4 = gv.z;
+    if (n_m == 0) {
+        return;
+    }
+    if (e < 0) {
+        if (wy == 0 && lane < RB && row0 + lane < nrows) {
+            for (int m = 0; m < n_m; ++m) {
+                const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                const int t_out = p / n_used;
+                const int s_out = p - t_out * n_used;
+                dst[(size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst + row0 + lane] = 0.0f;
+            }
+        }
+        return;
+    }
+    if (e >= ne02) {
+        return;
+    }
+
+    __shared__ float smem_g[RB][4][8];
+    __shared__ float smem_u[RB][4][8];
+
+    const int hw_in_w = lane >> 4;
+    const int hw      = wy * 2 + hw_in_w;
+    const int rem     = lane & 15;
+    const unsigned int hw_mask = 0xffffu << (hw_in_w * 16);
+    const int rmax    = nrows - 1 - row0;
+
+    if constexpr (TG == GGML_TYPE_Q4_K && TU == GGML_TYPE_Q5_K) {
+        fn_kq_up_one_matrix_mt<TU, RB>(
+            wu + (size_t) e * nbu2 + (size_t) row0 * nbu1, (int) nbu1, rmax, nsuper,
+            rem, hw, hw_mask, aq, ads, ne11, n_used, stride_col_aq, stride_col_ads, n_m, pairs4, smem_u);
+        fn_kq_up_one_matrix_mt<TG, RB>(
+            wg + (size_t) e * nbg2 + (size_t) row0 * nbg1, (int) nbg1, rmax, nsuper,
+            rem, hw, hw_mask, aq, ads, ne11, n_used, stride_col_aq, stride_col_ads, n_m, pairs4, smem_g);
+    } else {
+        fn_kq_up_one_matrix_mt<TG, RB>(
+            wg + (size_t) e * nbg2 + (size_t) row0 * nbg1, (int) nbg1, rmax, nsuper,
+            rem, hw, hw_mask, aq, ads, ne11, n_used, stride_col_aq, stride_col_ads, n_m, pairs4, smem_g);
+        fn_kq_up_one_matrix_mt<TU, RB>(
+            wu + (size_t) e * nbu2 + (size_t) row0 * nbu1, (int) nbu1, rmax, nsuper,
+            rem, hw, hw_mask, aq, ads, ne11, n_used, stride_col_aq, stride_col_ads, n_m, pairs4, smem_u);
+    }
+
+    __syncthreads();
+
+    const int tid = wy * WARP_SIZE + lane;
+    const int grp = tid >> 3; // 0..15
+    const int sub = tid & 7;  // 0..7
+    const int r   = grp >> 2;
+    const int m   = grp & 3;
+    if (r < RB && m < n_m) {
+        const unsigned int sub_mask = 0xffu << (lane & ~7);
+        float vg = smem_g[r][m][sub];
+        float vu = smem_u[r][m][sub];
+        vg += __shfl_xor_sync(sub_mask, vg, 4, 8);
+        vu += __shfl_xor_sync(sub_mask, vu, 4, 8);
+        vg += __shfl_xor_sync(sub_mask, vg, 2, 8);
+        vu += __shfl_xor_sync(sub_mask, vu, 2, 8);
+        vg += __shfl_xor_sync(sub_mask, vg, 1, 8);
+        vu += __shfl_xor_sync(sub_mask, vu, 1, 8);
+        if (sub == 0 && row0 + r < nrows) {
+            const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+            const int t_out = p / n_used;
+            const int s_out = p - t_out * n_used;
+            dst[(size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst + row0 + r] =
+                ggml_cuda_op_silu_single(vg) * vu;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wg, wu, aq, ads, groups, dst, nsuper, nrows, ne02, nbg1, nbg2, nbu1, nbu2,
+                     ne11, n_used, stride_col_aq, stride_col_ads, stride_chan_dst, stride_col_dst);
     NO_DEVICE_CODE;
 #endif
 }
@@ -693,6 +969,156 @@ fn_moe_kq_down_ns1_kernel(
 #endif
 }
 
+// Multi-token (n = 2..8) zero-barrier, SHARED = 0 nsuper == 1 MUL_MAT_ID with unique-expert deduplication.
+template <ggml_type TD, int RB>
+static __global__ void __launch_bounds__(WARP_SIZE * FN_MOE_KQ_DN_NW, FN_MOE_KQ_DN_MINB)
+fn_moe_kq_down_mt_kernel(
+        const char * __restrict__ wd,
+        const half2 * __restrict__ aq, const float2 * __restrict__ ads,
+        const fn_moe_kq_group * __restrict__ groups, float * __restrict__ dst,
+        const int nrows, const int ne02,
+        const int64_t nbd1, const int64_t nbd2,
+        const int ne11, const int n_used,
+        const int stride_col_aq, const int stride_col_ads,
+        const int stride_chan_dst, const int64_t stride_col_dst) {
+#if defined(FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static_assert((RB % 2) == 0 && RB <= 8, "RB must be even and <= 8");
+
+    const int lane      = threadIdx.x;
+    const int wy        = threadIdx.y;
+    const int hw        = lane >> 4;
+    const int rem       = lane & 15;
+    const int warp_row0 = (blockIdx.x * FN_MOE_KQ_DN_NW + wy) * (2 * RB);
+    if (warp_row0 >= nrows) {
+        return;
+    }
+
+    const uint4    gv     = __ldg((const uint4 *) (groups + blockIdx.y));
+    const int      e      = (int) gv.x;
+    const int      n_m    = (int) gv.y;
+    const uint32_t pairs4 = gv.z;
+    if (n_m == 0) {
+        return;
+    }
+    if (e < 0) {
+        if (lane < 2 * RB && warp_row0 + lane < nrows) {
+            for (int m = 0; m < n_m; ++m) {
+                const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                const int t_out = p / n_used;
+                const int s_out = p - t_out * n_used;
+                dst[(size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst + warp_row0 + lane] = 0.0f;
+            }
+        }
+        return;
+    }
+    if (e >= ne02) {
+        return;
+    }
+
+    const int row0 = warp_row0 + hw * RB;
+    if (row0 >= nrows) {
+        return;
+    }
+
+    const unsigned int hw_mask = 0xffffu << (hw * 16);
+    const int    rmax = nrows - 1 - row0;
+    const char * ptr  = wd + (size_t) e * nbd2 + (size_t) row0 * nbd1;
+
+    if (n_m == 1) {
+        const int p     = (int) (pairs4 & 0xffu);
+        const int t_out = p / n_used;
+        const int s_out = p - t_out * n_used;
+        const int col   = t_out * ne11 + (ne11 == 1 ? 0 : s_out);
+        float *   out   = dst + (size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst;
+        float     my_out = 0.0f;
+        if constexpr (fn_moe_kq_is_k45(TD)) {
+            const fn_kq_act_k45 act = fn_kq_load_act_k45(
+                aq + (size_t) col * stride_col_aq, ads + (size_t) col * stride_col_ads, rem);
+#pragma unroll 1
+            for (int r0 = 0; r0 < RB; r0 += 2) {
+                const int ri0 = r0 <= rmax ? r0 : rmax;
+                const int ri1 = (r0 + 1) <= rmax ? (r0 + 1) : rmax;
+                const fn_kq_raw<TD> raw0 = fn_kq_load_raw<TD>(ptr + (size_t) ri0 * nbd1, rem);
+                const fn_kq_raw<TD> raw1 = fn_kq_load_raw<TD>(ptr + (size_t) ri1 * nbd1, rem);
+                const float vd0 = fn_moe_kq_hw_sum(fn_kq_eval_k45<TD>(raw0, rem, act), hw_mask);
+                const float vd1 = fn_moe_kq_hw_sum(fn_kq_eval_k45<TD>(raw1, rem, act), hw_mask);
+                if (rem == r0)     { my_out = vd0; }
+                if (rem == r0 + 1) { my_out = vd1; }
+            }
+        } else {
+            const fn_kq_act_q6k act = fn_kq_load_act_q6k(
+                aq + (size_t) col * stride_col_aq, ads + (size_t) col * stride_col_ads, rem);
+#pragma unroll 1
+            for (int r0 = 0; r0 < RB; r0 += 2) {
+                const int ri0 = r0 <= rmax ? r0 : rmax;
+                const int ri1 = (r0 + 1) <= rmax ? (r0 + 1) : rmax;
+                const fn_kq_raw<TD> raw0 = fn_kq_load_raw<TD>(ptr + (size_t) ri0 * nbd1, rem);
+                const fn_kq_raw<TD> raw1 = fn_kq_load_raw<TD>(ptr + (size_t) ri1 * nbd1, rem);
+                const float vd0 = fn_moe_kq_hw_sum(fn_kq_eval_q6k(raw0, rem, act), hw_mask);
+                const float vd1 = fn_moe_kq_hw_sum(fn_kq_eval_q6k(raw1, rem, act), hw_mask);
+                if (rem == r0)     { my_out = vd0; }
+                if (rem == r0 + 1) { my_out = vd1; }
+            }
+        }
+        if (rem < RB && row0 + rem < nrows) {
+            out[row0 + rem] = my_out;
+        }
+        return;
+    }
+
+#pragma unroll 1
+    for (int r = 0; r < RB; ++r) {
+        const int ri = r <= rmax ? r : rmax;
+        const fn_kq_raw<TD> raw = fn_kq_load_raw<TD>(ptr + (size_t) ri * nbd1, rem);
+        if constexpr (fn_moe_kq_is_k45(TD)) {
+            half2 wlo[4], whi[4];
+            float DA, MA, DB, MB;
+            fn_kq_decode_k45<TD>(raw, rem, wlo, whi, DA, MA, DB, MB);
+            if (row0 + r < nrows) {
+#pragma unroll 1
+                for (int m = 0; m < n_m; ++m) {
+                    const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                    const int t_out = p / n_used;
+                    const int s_out = p - t_out * n_used;
+                    const int col   = t_out * ne11 + (ne11 == 1 ? 0 : s_out);
+                    const fn_kq_act_k45 act = fn_kq_load_act_k45(
+                        aq + (size_t) col * stride_col_aq, ads + (size_t) col * stride_col_ads, rem);
+                    const float vd = fn_moe_kq_hw_sum(fn_kq_dot_k45(wlo, whi, DA, MA, DB, MB, act), hw_mask);
+                    if (rem == 0) {
+                        dst[(size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst + row0 + r] = vd;
+                    }
+                }
+            }
+        } else {
+            half2 w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1;
+            float d0A, d0B, d1A, d1B;
+            fn_kq_decode_q6k(raw, rem, w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1, d0A, d0B, d1A, d1B);
+            if (row0 + r < nrows) {
+#pragma unroll 1
+                for (int m = 0; m < n_m; ++m) {
+                    const int p     = (int) ((pairs4 >> (8 * m)) & 0xffu);
+                    const int t_out = p / n_used;
+                    const int s_out = p - t_out * n_used;
+                    const int col   = t_out * ne11 + (ne11 == 1 ? 0 : s_out);
+                    const fn_kq_act_q6k act = fn_kq_load_act_q6k(
+                        aq + (size_t) col * stride_col_aq, ads + (size_t) col * stride_col_ads, rem);
+                    const float vd = fn_moe_kq_hw_sum(
+                        fn_kq_dot_q6k(w0A0, w0A1, w0B0, w0B1, w1A0, w1A1, w1B0, w1B1, d0A, d0B, d1A, d1B, act),
+                        hw_mask);
+                    if (rem == 0) {
+                        dst[(size_t) t_out * stride_col_dst + (size_t) s_out * stride_chan_dst + row0 + r] = vd;
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wd, aq, ads, groups, dst, nrows, ne02, nbd1, nbd2,
+                     ne11, n_used, stride_col_aq, stride_col_ads, stride_chan_dst, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // ---- Host validation, scratch management, and template dispatch ----
 
 static bool fn_moe_kq_weight_ok(const ggml_tensor * w, const bool check_data) {
@@ -809,8 +1235,12 @@ bool ggml_cuda_fn_moe_kq_up_matches(
             (glu->nb[1] % sizeof(float)) != 0 || (glu->nb[2] % sizeof(float)) != 0) {
         return false;
     }
-    if (check_batch && gate->src[2] != nullptr && gate->src[2]->ne[1] != 1) {
-        return false;
+    if (check_batch && gate->src[2] != nullptr) {
+        const int64_t nt     = gate->src[2]->ne[1];
+        const int64_t n_used = gate->src[2]->ne[0];
+        if (nt != 1 && !(fn_moe_kq_n2_enabled() && nt >= 2 && nt <= 8 && n_used >= 1 && n_used <= 8)) {
+            return false;
+        }
     }
     return fn_moe_kq_mmid_tensors_ok(gate->src[0], gate->src[1], gate->src[2], gate, device, check_batch) &&
            fn_moe_kq_mmid_tensors_ok(up->src[0],   up->src[1],   up->src[2],   up,   device, check_batch);
@@ -835,8 +1265,11 @@ bool ggml_cuda_fn_moe_kq_mmid_supported(
 
 static void fn_moe_kq_quantize_src1(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        const ggml_tensor * ids, const int ne02,
         ggml_cuda_pool_alloc<half2> & aq_scoped, ggml_cuda_pool_alloc<float2> & ads_scoped,
-        half2 *& aq, float2 *& ads, int & stride_col_aq, int & stride_col_ads) {
+        ggml_cuda_pool_alloc<fn_moe_kq_group> & grp_scoped,
+        half2 *& aq, float2 *& ads, fn_moe_kq_group *& groups,
+        int & stride_col_aq, int & stride_col_ads) {
     cudaStream_t stream = ctx.stream();
     const int64_t ne00   = src1->ne[0];
     const int64_t ne11   = src1->ne[1];
@@ -844,14 +1277,26 @@ static void fn_moe_kq_quantize_src1(
     const int64_t nrows1 = ne11 * ne12;
     const int     nblocks = (int) (ne00 / FN_MOE_KQ_QK);
 
+    const int  n_used     = ids != nullptr ? (int) ids->ne[0] : 0;
+    const int  nt         = ids != nullptr ? (int) ids->ne[1] : 0;
+    const int  si1        = ids != nullptr ? (int) (ids->nb[1] / sizeof(int32_t)) : 0;
+    const bool use_groups = ids != nullptr && fn_moe_kq_n2_enabled() &&
+                            nt >= 2 && nt <= 8 && n_used >= 1 && n_used <= 8;
+
     const size_t aq_bytes  = (size_t) nrows1 * nblocks * (FN_MOE_KQ_QK / 2) * sizeof(half2);
     const size_t ads_bytes = (size_t) nrows1 * nblocks * sizeof(float2);
-    const size_t total     = aq_bytes + ads_bytes;
+    const size_t act_pad   = GGML_PAD(aq_bytes + ads_bytes, 64);
+    const size_t grp_bytes = use_groups ? 64 * sizeof(fn_moe_kq_group) : 0;
+    const size_t total     = act_pad + grp_bytes;
 
+    groups = nullptr;
     const bool cacheable = ctx.a16_cache_stream == nullptr || ctx.a16_cache_stream == stream;
     if (!cacheable) {
         aq  = aq_scoped.alloc(aq_bytes / sizeof(half2));
         ads = ads_scoped.alloc(ads_bytes / sizeof(float2));
+        if (use_groups) {
+            groups = grp_scoped.alloc(64);
+        }
     } else {
         ctx.a16_cache_clear();
         if (total > ctx.a16_cache_cap) {
@@ -864,6 +1309,9 @@ static void fn_moe_kq_quantize_src1(
         ctx.a16_cache_stream = stream;
         aq  = (half2 *)  ctx.a16_cache_mem;
         ads = (float2 *) (ctx.a16_cache_mem + aq_bytes);
+        if (use_groups) {
+            groups = (fn_moe_kq_group *) (ctx.a16_cache_mem + act_pad);
+        }
     }
 
     const int64_t s11 = src1->nb[1] / sizeof(float);
@@ -871,7 +1319,18 @@ static void fn_moe_kq_quantize_src1(
     const int nthreads = nblocks * FN_MOE_KQ_QG;
     const bool vec4 = (s11 % 4) == 0 && (s12 % 4) == 0 && (((uintptr_t) src1->data) % 16) == 0;
     const dim3 grid((nthreads + FN_MOE_KQ_QBLOCK - 1) / FN_MOE_KQ_QBLOCK, (int) nrows1, 1);
-    if (vec4) {
+    if (use_groups) {
+        const int32_t * ids_d = (const int32_t *) ids->data;
+        if (vec4) {
+            fn_moe_kq_quantize_mmid_grp<true><<<grid, FN_MOE_KQ_QBLOCK, 0, stream>>>(
+                (const float *) src1->data, aq, ads, s11, s12, (int) ne11, nblocks,
+                ids_d, n_used, nt, si1, ne02, groups);
+        } else {
+            fn_moe_kq_quantize_mmid_grp<false><<<grid, FN_MOE_KQ_QBLOCK, 0, stream>>>(
+                (const float *) src1->data, aq, ads, s11, s12, (int) ne11, nblocks,
+                ids_d, n_used, nt, si1, ne02, groups);
+        }
+    } else if (vec4) {
         fn_moe_kq_quantize_mmid<true><<<grid, FN_MOE_KQ_QBLOCK, 0, stream>>>(
             (const float *) src1->data, aq, ads, s11, s12, (int) ne11, nblocks);
     } else {
@@ -886,23 +1345,36 @@ static void fn_moe_kq_quantize_src1(
 template <ggml_type TG, ggml_type TU>
 static void fn_moe_kq_launch_up_pair(
         const ggml_tensor * wg_t, const ggml_tensor * wu_t,
-        const half2 * aq, const float2 * ads, const ggml_tensor * ids, ggml_tensor * glu,
+        const half2 * aq, const float2 * ads, const fn_moe_kq_group * groups,
+        const ggml_tensor * ids, ggml_tensor * glu,
         const int ne11, const int stride_col_aq, const int stride_col_ads, cudaStream_t stream) {
-    GGML_ASSERT(ids->ne[1] == 1);
-    constexpr int RB              = (TG == TU) ? 4 : 2;
     const int     nsuper          = (int) (wg_t->ne[0] / 256);
     const int     nrows           = (int) wg_t->ne[1];
     const int     ne02            = (int) wg_t->ne[2];
     const int     n_used          = (int) ids->ne[0];
+    const int     nt              = (int) ids->ne[1];
     const int     stride_chan_dst = (int) (glu->nb[1] / sizeof(float));
+    const int64_t stride_col_dst  = (int64_t) (glu->nb[2] / sizeof(float));
     const dim3    block(WARP_SIZE, FN_MOE_KQ_UP_NW, 1);
-    const dim3    grid((nrows + RB - 1) / RB, n_used, 1);
 
-    fn_moe_kq_up_kernel<TG, TU, RB><<<grid, block, 0, stream>>>(
-        (const char *) wg_t->data, (const char *) wu_t->data, aq, ads,
-        (const int32_t *) ids->data, (float *) glu->data,
-        nsuper, nrows, ne02, wg_t->nb[1], wg_t->nb[2], wu_t->nb[1], wu_t->nb[2],
-        ne11, stride_col_aq, stride_col_ads, stride_chan_dst);
+    if (nt == 1) {
+        constexpr int RB = (TG == TU) ? 4 : 2;
+        const dim3 grid((nrows + RB - 1) / RB, n_used, 1);
+        fn_moe_kq_up_kernel<TG, TU, RB><<<grid, block, 0, stream>>>(
+            (const char *) wg_t->data, (const char *) wu_t->data, aq, ads,
+            (const int32_t *) ids->data, (float *) glu->data,
+            nsuper, nrows, ne02, wg_t->nb[1], wg_t->nb[2], wu_t->nb[1], wu_t->nb[2],
+            ne11, stride_col_aq, stride_col_ads, stride_chan_dst);
+    } else {
+        GGML_ASSERT(groups != nullptr);
+        constexpr int RB = 2;
+        const dim3 grid((nrows + RB - 1) / RB, n_used * nt, 1);
+        fn_moe_kq_up_mt_kernel<TG, TU, RB><<<grid, block, 0, stream>>>(
+            (const char *) wg_t->data, (const char *) wu_t->data, aq, ads,
+            groups, (float *) glu->data,
+            nsuper, nrows, ne02, wg_t->nb[1], wg_t->nb[2], wu_t->nb[1], wu_t->nb[2],
+            ne11, n_used, stride_col_aq, stride_col_ads, stride_chan_dst, stride_col_dst);
+    }
 }
 
 void ggml_cuda_fn_moe_kq_up(
@@ -913,21 +1385,24 @@ void ggml_cuda_fn_moe_kq_up(
     const ggml_tensor * src1 = gate->src[1];
     const ggml_tensor * ids  = gate->src[2];
 
-    ggml_cuda_pool_alloc<half2>  aq_scoped (ctx.pool());
-    ggml_cuda_pool_alloc<float2> ads_scoped(ctx.pool());
-    half2 *  aq  = nullptr;
-    float2 * ads = nullptr;
+    ggml_cuda_pool_alloc<half2>           aq_scoped (ctx.pool());
+    ggml_cuda_pool_alloc<float2>          ads_scoped(ctx.pool());
+    ggml_cuda_pool_alloc<fn_moe_kq_group> grp_scoped(ctx.pool());
+    half2 *           aq     = nullptr;
+    float2 *          ads    = nullptr;
+    fn_moe_kq_group * groups = nullptr;
     int stride_col_aq = 0, stride_col_ads = 0;
-    fn_moe_kq_quantize_src1(ctx, src1, aq_scoped, ads_scoped, aq, ads, stride_col_aq, stride_col_ads);
+    fn_moe_kq_quantize_src1(ctx, src1, ids, (int) wg_t->ne[2], aq_scoped, ads_scoped, grp_scoped,
+                            aq, ads, groups, stride_col_aq, stride_col_ads);
 
     cudaStream_t stream = ctx.stream();
     const int ne11 = (int) src1->ne[1];
 
 #define FN_KQ_UP_DISPATCH_U(TG) \
     switch (wu_t->type) { \
-        case GGML_TYPE_Q4_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q4_K>(wg_t, wu_t, aq, ads, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
-        case GGML_TYPE_Q5_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q5_K>(wg_t, wu_t, aq, ads, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
-        case GGML_TYPE_Q6_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q6_K>(wg_t, wu_t, aq, ads, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
+        case GGML_TYPE_Q4_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q4_K>(wg_t, wu_t, aq, ads, groups, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
+        case GGML_TYPE_Q5_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q5_K>(wg_t, wu_t, aq, ads, groups, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
+        case GGML_TYPE_Q6_K: fn_moe_kq_launch_up_pair<TG, GGML_TYPE_Q6_K>(wg_t, wu_t, aq, ads, groups, ids, glu, ne11, stride_col_aq, stride_col_ads, stream); break; \
         default: GGML_ABORT("unsupported up type in ggml_cuda_fn_moe_kq_up"); \
     }
 
@@ -945,7 +1420,7 @@ void ggml_cuda_fn_moe_kq_up(
 template <ggml_type TD>
 static void fn_moe_kq_launch_down(
         const ggml_tensor * src0, const half2 * aq, const float2 * ads,
-        const ggml_tensor * ids, ggml_tensor * dst,
+        const fn_moe_kq_group * groups, const ggml_tensor * ids, ggml_tensor * dst,
         const int ne11, const int stride_col_aq, const int stride_col_ads, cudaStream_t stream) {
     GGML_ASSERT(src0->ne[0] == 256);
     const int     nrows           = (int) src0->ne[1];
@@ -965,8 +1440,15 @@ static void fn_moe_kq_launch_down(
             (const char *) src0->data, aq, ads, (const int32_t *) ids->data, (float *) dst->data,
             nrows, ne02, src0->nb[1], src0->nb[2],
             ne11, n_used, si1, stride_col_aq, stride_col_ads, stride_chan_dst, stride_col_dst);
+    } else if (groups != nullptr) {
+        constexpr int RB = 4; // 16 rows/CTA with unique-expert dedup across n = 2..8
+        const dim3 grid((nrows + 4 * RB - 1) / (4 * RB), npairs, 1);
+        fn_moe_kq_down_mt_kernel<TD, RB><<<grid, block, 0, stream>>>(
+            (const char *) src0->data, aq, ads, groups, (float *) dst->data,
+            nrows, ne02, src0->nb[1], src0->nb[2],
+            ne11, n_used, stride_col_aq, stride_col_ads, stride_chan_dst, stride_col_dst);
     } else {
-        constexpr int RB = 8; // 32 rows/CTA -> 1536 CTAs (3072 warps) for M = 2048 at n = 3
+        constexpr int RB = 8; // 32 rows/CTA fallback when GGML_CUDA_FN_MOE_KQ_N2=0 or n_used > 8
         const dim3 grid((nrows + 4 * RB - 1) / (4 * RB), npairs, 1);
         fn_moe_kq_down_ns1_kernel<TD, RB><<<grid, block, 0, stream>>>(
             (const char *) src0->data, aq, ads, (const int32_t *) ids->data, (float *) dst->data,
@@ -979,25 +1461,28 @@ void ggml_cuda_fn_moe_kq_mmid(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
-    ggml_cuda_pool_alloc<half2>  aq_scoped (ctx.pool());
-    ggml_cuda_pool_alloc<float2> ads_scoped(ctx.pool());
-    half2 *  aq  = nullptr;
-    float2 * ads = nullptr;
+    ggml_cuda_pool_alloc<half2>           aq_scoped (ctx.pool());
+    ggml_cuda_pool_alloc<float2>          ads_scoped(ctx.pool());
+    ggml_cuda_pool_alloc<fn_moe_kq_group> grp_scoped(ctx.pool());
+    half2 *           aq     = nullptr;
+    float2 *          ads    = nullptr;
+    fn_moe_kq_group * groups = nullptr;
     int stride_col_aq = 0, stride_col_ads = 0;
-    fn_moe_kq_quantize_src1(ctx, src1, aq_scoped, ads_scoped, aq, ads, stride_col_aq, stride_col_ads);
+    fn_moe_kq_quantize_src1(ctx, src1, ids, (int) src0->ne[2], aq_scoped, ads_scoped, grp_scoped,
+                            aq, ads, groups, stride_col_aq, stride_col_ads);
 
     cudaStream_t stream = ctx.stream();
     const int ne11 = (int) src1->ne[1];
 
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
-            fn_moe_kq_launch_down<GGML_TYPE_Q4_K>(src0, aq, ads, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
+            fn_moe_kq_launch_down<GGML_TYPE_Q4_K>(src0, aq, ads, groups, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
             break;
         case GGML_TYPE_Q5_K:
-            fn_moe_kq_launch_down<GGML_TYPE_Q5_K>(src0, aq, ads, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
+            fn_moe_kq_launch_down<GGML_TYPE_Q5_K>(src0, aq, ads, groups, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
             break;
         case GGML_TYPE_Q6_K:
-            fn_moe_kq_launch_down<GGML_TYPE_Q6_K>(src0, aq, ads, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
+            fn_moe_kq_launch_down<GGML_TYPE_Q6_K>(src0, aq, ads, groups, ids, dst, ne11, stride_col_aq, stride_col_ads, stream);
             break;
         default:
             GGML_ABORT("unsupported weight type in ggml_cuda_fn_moe_kq_mmid");

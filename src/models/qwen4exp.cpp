@@ -897,8 +897,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
+    static const bool mtp_crop    = getenv("LLAMA_MTP_CROP")    == nullptr || atoi(getenv("LLAMA_MTP_CROP"))    != 0;
+    static const bool mtp_kv_only = getenv("LLAMA_MTP_KV_ONLY") == nullptr || atoi(getenv("LLAMA_MTP_KV_ONLY")) != 0;
+    const bool kv_only = mtp_crop && mtp_kv_only &&
+                         n_outputs == 0 && !cparams.embeddings && cparams.embeddings_nextn_masked &&
+                         params.chain.tok_in == nullptr && !params.chain.out;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -925,6 +931,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
+
+    if (kv_only) {
+        build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+        return;
+    }
+
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
@@ -935,7 +947,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // before (their matmuls read the weights once whatever the row count), the MoE, the shared expert and the router
     // run on fewer rows. A window of one row (a draft step) has nothing to drop and keeps its graph.
     // LLAMA_MTP_CROP=0: the FFN on every row, as before.
-    static const bool mtp_crop = getenv("LLAMA_MTP_CROP") == nullptr || atoi(getenv("LLAMA_MTP_CROP")) != 0;
     const bool crop = mtp_crop && crop_before_nextn(inp_out_ids) && n_outputs < n_tokens;
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -1228,6 +1239,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their slots, then read all n_pool slots in place:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    static const bool mtp_crop    = getenv("LLAMA_MTP_CROP")    == nullptr || atoi(getenv("LLAMA_MTP_CROP"))    != 0;
+    static const bool mtp_kv_only = getenv("LLAMA_MTP_KV_ONLY") == nullptr || atoi(getenv("LLAMA_MTP_KV_ONLY")) != 0;
+    const auto & gparams = res->get_params();
+    if (mtp_crop && mtp_kv_only && gparams.gtype == LLM_GRAPH_TYPE_DECODER_MTP &&
+            n_outputs == 0 && !cparams.embeddings && cparams.embeddings_nextn_masked &&
+            gparams.chain.tok_in == nullptr && !gparams.chain.out) {
+        return nullptr;
+    }
+
     ggml_tensor * pooled = kpool_cache.pooled_rows(n_pool);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1379,7 +1400,63 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
+    static const bool mtp_crop    = getenv("LLAMA_MTP_CROP")    == nullptr || atoi(getenv("LLAMA_MTP_CROP"))    != 0;
+    static const bool mtp_kv_only = getenv("LLAMA_MTP_KV_ONLY") == nullptr || atoi(getenv("LLAMA_MTP_KV_ONLY")) != 0;
+    const auto & gparams = res->get_params();
+    const bool kv_only = mtp_crop && mtp_kv_only && gparams.gtype == LLM_GRAPH_TYPE_DECODER_MTP &&
+                         n_outputs == 0 && !cparams.embeddings && cparams.embeddings_nextn_masked &&
+                         gparams.chain.tok_in == nullptr && !gparams.chain.out;
+
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
+
+    if (kv_only) {
+        const auto & layer = model.layers[il];
+        ggml_tensor * Kcur = nullptr;
+        ggml_tensor * Vcur = nullptr;
+        if (!layer.wqkv && layer.wk && layer.wv) {
+            Kcur = build_lora_mm(layer.wk, cur);
+            if (layer.wk_b) {
+                Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
+            }
+            Vcur = build_lora_mm(layer.wv, cur);
+            if (layer.wv_b) {
+                Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
+            }
+        } else {
+            auto [Qcur_unused, Ktmp, Vtmp] = build_qkv(layer, cur,
+                    n_embd_head * 2, n_head,
+                    n_embd_head,     n_head_kv,
+                    n_embd_head,     n_head_kv,
+                    il, false);
+            GGML_UNUSED(Qcur_unused);
+            Kcur = Ktmp;
+            Vcur = Vtmp;
+        }
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "Kcur_normed", il);
+
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_rope(Kcur, inp_pos, il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        if (inp->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+        }
+        if (inp->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+        }
+
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
+        return nullptr;
+    }
 
     // Each query head packs the query and gate together.
     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,

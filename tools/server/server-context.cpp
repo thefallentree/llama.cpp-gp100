@@ -1359,9 +1359,9 @@ private:
 
     // launch-ahead of the verification window (llama_decode_prepare): with one slot generating, the drafter's hook
     // prepares the target's decode of the sampled token and n_draft_max placeholders while the draft still runs;
-    // decode() commits it with the draft (LLAMA_SPEC_AHEAD=0 disables it)
+    // decode() commits it with the draft (opt-in via LLAMA_SPEC_AHEAD=1; default 0)
     struct {
-        bool          enabled = true;
+        bool          enabled = false;
         bool          active  = false;   // a window waits on the device for this update's commit
         server_slot * slot    = nullptr;
         int32_t       n_rows  = 0;       // the rows prepared: 1 + n_draft_max
@@ -2011,7 +2011,7 @@ private:
             params_base.cache_idle_slots = false;
         }
         spec_ahead.batch   = common_batch(ctx_tgt);
-        spec_ahead.enabled = getenv("LLAMA_SPEC_AHEAD") == nullptr || atoi(getenv("LLAMA_SPEC_AHEAD")) != 0;
+        spec_ahead.enabled = getenv("LLAMA_SPEC_AHEAD") != nullptr && atoi(getenv("LLAMA_SPEC_AHEAD")) != 0;
 
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
@@ -4777,6 +4777,9 @@ private:
                     }
                     const int32_t rc = llama_decode_prepare(ctx_tgt, b.get());
                     if (rc == 0) {
+                        if (ctx_dft) {
+                            llama_set_disallow_graph_alloc(ctx_dft, true);
+                        }
                         spec_ahead.active = true;
                         spec_ahead.slot   = slot;
                         spec_ahead.n_rows = n_rows;
@@ -4797,6 +4800,9 @@ private:
                 common_speculative_draft(spec.get());
             });
 
+            if (ctx_dft) {
+                llama_set_disallow_graph_alloc(ctx_dft, false);
+            }
             common_speculative_set_launch_hook(spec.get(), nullptr);
 
             if (spec_ahead.active && spec_ahead.slot->state != SLOT_STATE_GENERATING) {
@@ -5637,12 +5643,20 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // break at the last user message, or at user messages at least min step past the last checkpoint,
+                        // gated by the same LLAMA_CKPT_END4_MIN / LLAMA_CKPT_NEAR rules create_checkpoint enforces below
+                        // so a short system header (e.g. 13 tokens) is never split into a cold small-batch decode for 0 checkpoints
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
-                            const auto pos = slot.prompt.n_tokens();
+                            static const int64_t ckpt_near = getenv("LLAMA_CKPT_NEAR") != nullptr ? atoll(getenv("LLAMA_CKPT_NEAR")) : 256;
+                            static const int64_t end4_min  = getenv("LLAMA_CKPT_END4_MIN") != nullptr ? atoll(getenv("LLAMA_CKPT_END4_MIN")) : 0;
+                            const int64_t pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
+                            const int64_t min_step = std::max<int64_t>(params_base.checkpoint_min_step, ckpt_near);
+                            const bool can_ckpt = checkpoints.empty()
+                                ? (end4_min <= 0 || pos >= end4_min)
+                                : (pos > checkpoints.back().n_tokens + min_step);
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step) {
+                            if (can_ckpt && (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -5654,13 +5668,19 @@ private:
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         // LLAMA_CKPT_END4_MIN: skip splitting 4 tokens before the end on short continuations when a
                         // checkpoint already exists within end4_min tokens (avoids a full 48-layer 4-token pass + 112.6 MiB save per agent turn)
+                        // LLAMA_CKPT_SINGLE_END (default 1): when end4_min >= n_ubatch, skip the redundant 4 + n_ubatch split and keep offset 4
                         if (do_checkpoint) {
-                            static const int64_t end4_min = getenv("LLAMA_CKPT_END4_MIN") != nullptr ? atoll(getenv("LLAMA_CKPT_END4_MIN")) : 0;
+                            static const int64_t end4_min   = getenv("LLAMA_CKPT_END4_MIN") != nullptr ? atoll(getenv("LLAMA_CKPT_END4_MIN")) : 0;
+                            static const bool    single_end = getenv("LLAMA_CKPT_SINGLE_END") == nullptr || atoi(getenv("LLAMA_CKPT_SINGLE_END")) != 0;
+                            const bool           skip_pre_ub = single_end && end4_min >= (int64_t) n_ubatch;
                             const int64_t n_last_ckpt = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back().n_tokens;
                             const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset == 4 + n_ubatch && skip_pre_ub) {
+                                    continue;
+                                }
                                 if (offset == 4 && end4_min > 0 && (int64_t) slot.task->n_tokens() - 4 < n_last_ckpt + end4_min) {
                                     continue;
                                 }
@@ -5735,11 +5755,13 @@ private:
                     // the end gets one only when the last checkpoint is more than LLAMA_CKPT_NEAR tokens back (a divergence
                     // there restores that one and re-processes at most that many tokens; a small agent turn otherwise paid
                     // three 113 MiB saves per request)
-                    static const int64_t ckpt_near = getenv("LLAMA_CKPT_NEAR") != nullptr ? atoll(getenv("LLAMA_CKPT_NEAR")) : 256;
-                    static const int64_t end4_min  = getenv("LLAMA_CKPT_END4_MIN") != nullptr ? atoll(getenv("LLAMA_CKPT_END4_MIN")) : 0;
+                    static const int64_t ckpt_near  = getenv("LLAMA_CKPT_NEAR") != nullptr ? atoll(getenv("LLAMA_CKPT_NEAR")) : 256;
+                    static const int64_t end4_min   = getenv("LLAMA_CKPT_END4_MIN") != nullptr ? atoll(getenv("LLAMA_CKPT_END4_MIN")) : 0;
+                    static const bool    single_end = getenv("LLAMA_CKPT_SINGLE_END") == nullptr || atoi(getenv("LLAMA_CKPT_SINGLE_END")) != 0;
+                    const bool           skip_pre_ub = single_end && end4_min >= (int64_t) n_ubatch;
                     const int64_t n_to_end = (int64_t) slot.task->n_tokens() - n_tokens_start;
                     const int64_t n_prev_ckpt = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back().n_tokens;
-                    const bool is_end_offset = (n_to_end == 4 + n_ubatch) ||
+                    const bool is_end_offset = (!skip_pre_ub && n_to_end == 4 + n_ubatch) ||
                         (n_to_end == 4 && (end4_min <= 0 || n_tokens_start >= n_prev_ckpt + end4_min));
                     do_checkpoint = do_checkpoint && (
                             (slot.prompt.checkpoints.empty() && (end4_min <= 0 || n_tokens_start >= end4_min)) ||
@@ -5819,6 +5841,9 @@ private:
 
     // a prepared window (spec_ahead) that nothing commits: released with its placeholders, its rows leave the memory
     void spec_ahead_discard() {
+        if (ctx_dft) {
+            llama_set_disallow_graph_alloc(ctx_dft, false);
+        }
         if (!spec_ahead.active) {
             return;
         }
@@ -5880,6 +5905,9 @@ private:
                 toks[i] = i < n_view ? batch.tokens[i].token : toks[i - 1];
             }
             spec_ahead.active = false;
+            if (ctx_dft) {
+                llama_set_disallow_graph_alloc(ctx_dft, false);
+            }
             catchup_async     = false; // the commit's rows go through the sync path
             if (spec) {
                 common_speculative_catchup_join(spec.get());

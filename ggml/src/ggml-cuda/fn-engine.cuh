@@ -145,3 +145,6 @@ void ggml_cuda_fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mi
 int  ggml_cuda_fn_ar_epilogue_match(const ggml_tensor * reduced, ggml_tensor ** next, int n_next);
 void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor * reduced, ggml_tensor ** next, int n_next,
                               int n_fused, const ggml_cuda_ar_window_io & io);
+
+// Materialize any deferred moe_weighted_reduction (+ trailing ADD) if fn_ar_hc did not consume it (W3-K2B).
+void ggml_cuda_flush_ar_wred(ggml_backend_cuda_context & ctx);

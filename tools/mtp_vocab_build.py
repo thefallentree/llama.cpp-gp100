@@ -36,6 +36,65 @@ SCRIPT_MARKERS = (
     "IDEOGRAPH",
 )
 
+# True LaTeX, math, and code operator characters (excludes ordinary prose punctuation ,.;:?!'").
+MATH_CODE_OP_CHARS = frozenset("\\^_{}$[]()=<>+-*/%|&~")
+
+UNICODE_MATH_EXTRA = frozenset(
+    "∀∃∈∉∋⊂⊃⊆⊇∪∩∧∨¬⇒⇔↔→←↑↓↦↪≤≥≠≈≡≢∝∞∂∇∑∏∫∮√∛∜±∓×÷⋅∘∙⊕⊗⊥∥∠∟⌊⌋⌈⌉⟨⟩"
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ℕℤℚℝℂℙℵℓℏ"
+)
+
+# High-value LaTeX macro names, mathematical proof vocabulary, and STEM/CS stems
+# whose BPE merge IDs sit above 50K..248K when local corpora lack LaTeX proof text.
+# Prefix-anchored (after optional leading whitespace) so short 2-3 char LaTeX macros
+# never false-match inside unrelated words (e.g. 'to' in 'into', 'pi' in 'topic').
+MATH_LATEX_STEM_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:theorem|lemma|corollar|proposit|conjectur|hypothes|axiom|postulat"
+    r"|inducti|factori|binomial|binom|polynom|monomi|asymptot|logarith|exponent|primorial"
+    r"|derivat|integr|determinant|eigen|matric|matrix|vector|tensor|manifold|topolog"
+    r"|isomorph|homomorph|automorph|endomorph|biject|surject|injectiv|homeomorph"
+    r"|converg|diverg|inequal|suprem|infim|maxima|minima|extrem|monoton|convex|concav"
+    r"|modulo|congruen|divisib|coprime|totient|valuat|prime"
+    r"|equiv|forall|exists|subset|supset|wedge|implies|mapsto|infty"
+    r"|mathcal|mathbb|mathrm|mathbf|mathsf|mathtt|mathfrak|mathscr|textbf|textit|textrm"
+    r"|operatorname|displaystyle|textstyle|frac|dfrac|tfrac|sqrt|prod|oint"
+    r"|limsup|liminf|sinh|cosh|tanh|arcsin|arccos|arctan"
+    r"|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa"
+    r"|lambda|varpi|varrho|sigma|varsigma|upsilon|varphi|omega"
+    r"|cdot|cdots|ldots|vdots|ddots|times|circ|bullet|oplus|otimes|perp|parallel"
+    r"|leq|geq|neq|approx|simeq|cong|propto|partial|nabla|lfloor|rfloor|lceil|rceil"
+    r"|bigg|langle|rangle|lvert|rvert|lVert|rVert|quad|qquad"
+    r"|align|equation|multiline|pmatrix|bmatrix|vmatrix"
+    r"|eqref| proof|remark|definition"
+    r"|bertrand|chebyshev|kummer|ummer|legendre|euler|fermat|cauchy|riemann|gauss|fourier"
+    r"|laplace|taylor|stirling|dirichlet|dedekind|noether|galois|jacobi|lagrange"
+    r"|hamilton|hermit|hilbert|banach|lebesgue|borel|markov|poisson|bernoulli|ramsey)[a-zA-Z]*"
+    r"|(?:cup|cap|vee|neg|iff|to|sum|int|lim|sup|inf|max|min|arg|deg|det|dim|gcd|lcm|hom|ker"
+    r"|lg|ln|log|Pr|sec|csc|sin|cos|tan|cot|exp|mu|nu|xi|pi|rho|tau|phi|chi|psi"
+    r"|div|pm|mp|sim|big|Big|Bigg|begin|end|cases|array|label|ref|cite)"
+    r")$",
+    re.IGNORECASE,
+)
+
+DIAGNOSTIC_PROBES = (
+    " theorem",
+    " Lemma",
+    " lemma",
+    " proof",
+    "^n",
+    "{k",
+    " factorial",
+    "equiv",
+    "Lambda",
+    " ∀",
+    "ummer",
+    " Bertrand",
+    " prime",
+    " floor",
+    "frac",
+)
+
 # Pre-tokenization regex matching Qwen3.5 / Qwen4 (single-digit numbers, contractions,
 # optional leading non-alnum before letter runs, punctuation+newlines, whitespace).
 PRETOKEN_RE = re.compile(
@@ -351,6 +410,77 @@ def default_domain_corpora(workspace: Path) -> dict[str, list[str]]:
     }
 
 
+def decode_token_utf8(token: str) -> str | None:
+    try:
+        payload = bytes(BYTE_DEC[ch] for ch in token)
+        return payload.decode("utf-8")
+    except (KeyError, UnicodeDecodeError):
+        return None
+
+
+def classify_unobserved_tiers(
+    tok: Qwen4BPETokenizer,
+    excluded: set[int],
+    base_hi: int,
+    per_script: int,
+) -> tuple[list[int], list[int], list[int], list[int], list[int]]:
+    """Partition unobserved base tokens into priority fill tiers across all 0..base_hi IDs:
+    1. math_code_op_ids: pure-ASCII tokens containing LaTeX/math/code operators (\\ ^ _ { } $ [ ] ( ) = < > + - * / % | & ~)
+    2. unicode_math_greek_ids: tokens containing Unicode math symbols (Sm / UNICODE_MATH_EXTRA) or Greek letters
+    3. math_stem_ids: pure-ASCII tokens matching LaTeX macro / proof / STEM stems (e.g. ' theorem', ' factorial', ' Bertrand')
+    4. script_reserve: compact per-script reserve (default 128/script) for non-Latin scripts
+    5. pure_ascii_ids: remaining pure-ASCII English/identifier stems in BPE merge-rank order
+    """
+    math_code_op_ids: list[int] = []
+    unicode_math_greek_ids: list[int] = []
+    math_stem_ids: list[int] = []
+    script_reserve: list[int] = []
+    pure_ascii_ids: list[int] = []
+    sc_counts: dict[str, int] = collections.defaultdict(int)
+
+    hi = min(base_hi, tok.n_vocab)
+    for tid in range(hi):
+        if tid in excluded:
+            continue
+        tstr = tok.id_to_token.get(tid)
+        if not tstr:
+            continue
+        dec = decode_token_utf8(tstr)
+        if dec is not None and dec and all((32 <= ord(c) < 127) or c in "\n\r\t" for c in dec):
+            if any(c in MATH_CODE_OP_CHARS for c in dec):
+                math_code_op_ids.append(tid)
+            elif MATH_LATEX_STEM_RE.search(dec):
+                math_stem_ids.append(tid)
+            else:
+                pure_ascii_ids.append(tid)
+            continue
+
+        if dec is not None and dec:
+            is_umath = False
+            for ch in dec:
+                if ch in UNICODE_MATH_EXTRA or unicodedata.category(ch) == "Sm":
+                    is_umath = True
+                    break
+                if "\u0370" <= ch <= "\u03ff" or "\u1f00" <= ch <= "\u1fff":
+                    # Greek and Coptic / Greek Extended
+                    is_umath = True
+                    break
+            if is_umath:
+                unicode_math_greek_ids.append(tid)
+                continue
+
+        if per_script > 0:
+            added_any = False
+            for sc in decode_token_scripts(tstr):
+                if sc != "LATIN" and sc_counts[sc] < per_script:
+                    sc_counts[sc] += 1
+                    added_any = True
+            if added_any:
+                script_reserve.append(tid)
+
+    return math_code_op_ids, unicode_math_greek_ids, math_stem_ids, script_reserve, pure_ascii_ids
+
+
 def select_vocab(
     tok: Qwen4BPETokenizer,
     domain_counts: dict[str, collections.Counter[int]],
@@ -358,7 +488,7 @@ def select_vocab(
     limit: int,
     per_script: int,
     special_pad_hi: int = 248128,
-) -> np.ndarray:
+) -> tuple[np.ndarray, dict[str, int]]:
     if not (16 <= limit <= tok.n_vocab):
         raise ValueError(f"invalid limit {limit} for vocab size {tok.n_vocab}")
 
@@ -387,54 +517,53 @@ def select_vocab(
         if tid not in mandatory
     ]
 
-    # Multiscript reserve for non-Latin scripts before pure BPE merge-rank fill.
-    script_reserve: list[int] = []
-    if per_script > 0:
-        sc_counts: dict[str, int] = collections.defaultdict(int)
-        seen_tmp = set(mandatory) | set(ranked_observed[: max(0, limit - len(mandatory))])
-        for tid in range(min(base_hi, tok.n_vocab)):
-            if tid in seen_tmp:
-                continue
-            tstr = tok.id_to_token.get(tid)
-            if not tstr:
-                continue
-            added_any = False
-            for sc in decode_token_scripts(tstr):
-                if sc != "LATIN" and sc_counts[sc] < per_script:
-                    sc_counts[sc] += 1
-                    added_any = True
-            if added_any:
-                script_reserve.append(tid)
-
     selected: list[int] = sorted(mandatory)
     seen = set(selected)
+    tier_added: dict[str, int] = {"mandatory": len(selected)}
 
-    # Reserve a modest multiscript tail if observed corpus alone would crowd it out,
-    # otherwise fill observed -> multiscript -> BPE rank order (0..base_hi).
-    reserve_budget = min(len(script_reserve), max(0, limit // 16))
-    obs_cap = limit - len(selected) - reserve_budget
-    for tid in ranked_observed:
-        if len(selected) >= len(mandatory) + obs_cap:
-            break
+    # Keep room for multiscript backoff even when observed corpus exceeds small limits (e.g. 32K).
+    reserve_floor = min(per_script * 8, max(0, limit // 24)) if per_script > 0 else 0
+    obs_cap = max(0, limit - len(selected) - reserve_floor)
+    n_before = len(selected)
+    for tid in ranked_observed[:obs_cap]:
         if tid not in seen:
             selected.append(tid)
             seen.add(tid)
+    tier_added["observed"] = len(selected) - n_before
 
-    for iterable in (script_reserve, ranked_observed, range(tok.n_vocab)):
-        if len(selected) >= limit:
-            break
-        for tid in iterable:
-            if tid not in seen:
-                selected.append(tid)
-                seen.add(tid)
-                if len(selected) >= limit:
-                    break
+    (
+        math_code_op_ids,
+        unicode_math_greek_ids,
+        math_stem_ids,
+        script_reserve,
+        pure_ascii_ids,
+    ) = classify_unobserved_tiers(tok, seen, base_hi, per_script)
+
+    fill_plan: tuple[tuple[str, Iterable[int]], ...] = (
+        ("script_reserve", script_reserve),
+        ("math_code_operators", math_code_op_ids),
+        ("unicode_math_greek", unicode_math_greek_ids),
+        ("math_latex_stems", math_stem_ids),
+        ("observed_tail", ranked_observed[obs_cap:]),
+        ("pure_ascii_bpe_rank", pure_ascii_ids),
+        ("bpe_rank_fallback", range(tok.n_vocab)),
+    )
+    for tier_name, iterable in fill_plan:
+        n_tier0 = len(selected)
+        if len(selected) < limit:
+            for tid in iterable:
+                if tid not in seen:
+                    selected.append(tid)
+                    seen.add(tid)
+                    if len(selected) >= limit:
+                        break
+        tier_added[tier_name] = len(selected) - n_tier0
 
     arr = np.array(sorted(selected), dtype="<i4")
     assert arr.shape == (limit,), f"expected {limit} ids, got {arr.shape}"
     assert int(arr[0]) >= 0 and int(arr[-1]) < tok.n_vocab
     assert np.all(np.diff(arr) > 0), "token ids must be strictly increasing"
-    return arr
+    return arr, tier_added
 
 
 def coverage_pct(selected_set: set[int], counts: collections.Counter[int], total: int) -> float:
@@ -467,7 +596,7 @@ def main() -> None:
         metavar="LIMIT:PATH",
         help="Output spec LIMIT:PATH (repeatable, e.g. 32768:/path/mtp_vocab_32k.bin)",
     )
-    ap.add_argument("--per-script", type=int, default=256, help="Multiscript backoff reserve per non-Latin script")
+    ap.add_argument("--per-script", type=int, default=128, help="Multiscript backoff reserve per non-Latin script")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -498,8 +627,8 @@ def main() -> None:
     else:
         out_dir = args.workspace / "runs/qwen4-opt"
         specs = [
-            (32768, out_dir / "mtp_vocab_32k.bin"),
-            (65536, out_dir / "mtp_vocab_64k.bin"),
+            (65536, out_dir / "mtp_vocab_64k_v2.bin"),
+            (98304, out_dir / "mtp_vocab_96k_v2.bin"),
         ]
 
     summary: dict[str, object] = {
@@ -512,7 +641,7 @@ def main() -> None:
     }
 
     for limit, out_path in specs:
-        arr = select_vocab(
+        arr, tier_added = select_vocab(
             tok=tok,
             domain_counts=domain_counts,
             domain_totals=domain_totals,
@@ -527,13 +656,27 @@ def main() -> None:
             for d in corpora
         }
         mean_cov = round(sum(cov.values()) / max(1, len(cov)), 3)
+        probe_hits: dict[str, dict[str, object]] = {}
+        n_probe_present = 0
+        n_probe_hit = 0
+        for p in DIAGNOSTIC_PROBES:
+            enc = "".join(BYTE_ENC[b] for b in p.encode("utf-8"))
+            tid = tok.vocab.get(enc)
+            if tid is not None:
+                n_probe_present += 1
+                hit = tid in sel_set
+                n_probe_hit += int(hit)
+                probe_hits[p] = {"tid": tid, "hit": hit}
         summary["outputs"][str(out_path)] = {
             "limit": limit,
             "bytes": out_path.stat().st_size,
             "min_id": int(arr[0]),
             "max_id": int(arr[-1]),
+            "tier_counts": tier_added,
             "coverage_pct": cov,
             "mean_domain_coverage_pct": mean_cov,
+            "math_latex_probes_hit": f"{n_probe_hit}/{n_probe_present}",
+            "math_latex_probes": probe_hits,
         }
 
     print(json.dumps(summary, indent=2))

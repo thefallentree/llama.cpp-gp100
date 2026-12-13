@@ -2,6 +2,73 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+static bool ssm_conv_scalar_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_SSM_CONV_SCALAR") == nullptr ||
+                                atoi(getenv("GGML_CUDA_SSM_CONV_SCALAR")) != 0;
+    return enabled;
+}
+
+// Register-scalar 32-thread CTA specialization for d_conv == 4 decode/verify windows (W3-K4):
+//   - eliminates dynamic register array indexing x[(i + j) % 4] & win[k] (STACK = 0, 0 local-memory STL/LDL);
+//   - 32 threads/CTA launches 4x more CTAs (64 CTAs for d_inner = 2048 across 56 GP100 SMs vs 16 CTAs at 128 threads).
+template <bool apply_silu, size_t split_d_inner, int N_T>
+static __global__ void __launch_bounds__(split_d_inner, 16)
+ssm_conv_scalar_d4_f32(
+        const float * __restrict__ src0, const float * __restrict__ src1, const float * __restrict__ bias,
+        const int src0_nb1, const int src0_nb2, const int src1_nb1,
+        float * __restrict__ dst, const int dst_nb0, const int dst_nb1, const int dst_nb2,
+        const int64_t n_t) {
+    const int tid  = threadIdx.x;
+    const int bidx = blockIdx.x;
+    const int bidy = blockIdx.y;
+
+    const float * x_block = (const float *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1);
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2 + bidy * split_d_inner * dst_nb0);
+
+    const int stride_x = src0_nb1 / sizeof(float);
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    const float * w_row = w_block + tid * stride_w;
+    const float   w0 = w_row[0], w1 = w_row[1], w2 = w_row[2], w3 = w_row[3];
+    const float   b  = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
+
+    const float * x_row = x_block + tid * stride_x;
+    float h0 = x_row[0], h1 = x_row[1], h2 = x_row[2];
+
+    if constexpr (N_T > 0) {
+#pragma unroll
+        for (int i = 0; i < N_T; ++i) {
+            const float xi   = x_row[i + 3];
+            float       sumf = 0.0f;
+            sumf += h0 * w0;
+            sumf += h1 * w1;
+            sumf += h2 * w2;
+            sumf += xi * w3;
+            sumf += b;
+            y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+            h0 = h1;
+            h1 = h2;
+            h2 = xi;
+        }
+    } else {
+        for (int64_t i = 0; i < n_t; ++i) {
+            const float xi   = x_row[i + 3];
+            float       sumf = 0.0f;
+            sumf += h0 * w0;
+            sumf += h1 * w1;
+            sumf += h2 * w2;
+            sumf += xi * w3;
+            sumf += b;
+            y_block[i * stride_y + tid] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+            h0 = h1;
+            h1 = h2;
+            h2 = xi;
+        }
+    }
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,
@@ -191,11 +258,113 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+template <size_t split_d_inner, int N_T>
+static __global__ void __launch_bounds__(split_d_inner, 16)
+ssm_conv_state_scalar_f32(
+        const ggml_cuda_ssm_conv_state args, const float * __restrict__ w_ptr, const int src1_nb1,
+        float * __restrict__ dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+    const int     tid  = threadIdx.x;
+    const int     bidx = blockIdx.x;
+    const int     bidy = blockIdx.y;
+    const int64_t c    = (int64_t) bidy * split_d_inner + tid;
+
+    const int stride_w = src1_nb1 / sizeof(float);
+    const int stride_y = dst_nb1 / sizeof(float);
+
+    const float * w_row   = w_ptr + ((size_t) bidy * split_d_inner + tid) * stride_w;
+    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
+    const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
+    const float * x_seq   = args.x + bidx * args.x_ss + c;
+
+    const float w0 = w_row[0], w1 = w_row[1], w2 = w_row[2], w3 = w_row[3];
+
+    const int64_t jc0 = args.cols ? args.cols[bidx * args.cols_ss + 0] : 0;
+    const int64_t jc1 = args.cols ? args.cols[bidx * args.cols_ss + 1] : 1;
+    const int64_t jc2 = args.cols ? args.cols[bidx * args.cols_ss + 2] : 2;
+    const float win0 = s_seq[jc0 * args.state_sj];
+    const float win1 = s_seq[jc1 * args.state_sj];
+    const float win2 = s_seq[jc2 * args.state_sj];
+
+    float h0 = win0, h1 = win1, h2 = win2;
+    if constexpr (N_T > 0) {
+#pragma unroll
+        for (int i = 0; i < N_T; ++i) {
+            const float xi   = x_seq[i * args.x_st];
+            float       sumf = 0.0f;
+            sumf += h0 * w0;
+            sumf += h1 * w1;
+            sumf += h2 * w2;
+            sumf += xi * w3;
+            y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+            h0 = h1;
+            h1 = h2;
+            h2 = xi;
+        }
+    } else {
+        for (int64_t i = 0; i < n_t; ++i) {
+            const float xi   = x_seq[i * args.x_st];
+            float       sumf = 0.0f;
+            sumf += h0 * w0;
+            sumf += h1 * w1;
+            sumf += h2 * w2;
+            sumf += xi * w3;
+            y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+            h0 = h1;
+            h1 = h2;
+            h2 = xi;
+        }
+    }
+
+    float *       store  = args.store + bidx * args.store_ss + c * args.store_sc;
+    const int64_t nt_eff = N_T > 0 ? N_T : n_t;
+    const int64_t first  = 3 + nt_eff - args.n_dst;
+    for (int64_t k = 0; k < args.n_dst; ++k) {
+        const int64_t idx = first + k;
+        const float   val = idx == 0 ? win0 : (idx == 1 ? win1 : (idx == 2 ? win2 : x_seq[(idx - 3) * args.x_st]));
+        store[k * args.store_sj] = val;
+    }
+}
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
     const int64_t n_t = silu_dst->ne[1];
     const int64_t n_s = silu_dst->ne[2];
+
+    if (ssm_conv_scalar_enabled() && nc == 4 && n_t >= 1 && n_t <= 32 && (nr % 32) == 0) {
+        GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
+        GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
+        GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
+        constexpr int threads_s = 32;
+        const dim3 blocks_s(n_s, nr / threads_s, 1);
+        cudaStream_t stream = ctx.stream();
+        const float * w_d   = (const float *) conv_w->data;
+        float *       dst_d = (float *) silu_dst->data;
+        switch (n_t) {
+            case 1:
+                ssm_conv_state_scalar_f32<threads_s, 1><<<blocks_s, threads_s, 0, stream>>>(
+                    args, w_d, (int) conv_w->nb[1], dst_d, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                break;
+            case 2:
+                ssm_conv_state_scalar_f32<threads_s, 2><<<blocks_s, threads_s, 0, stream>>>(
+                    args, w_d, (int) conv_w->nb[1], dst_d, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                break;
+            case 3:
+                ssm_conv_state_scalar_f32<threads_s, 3><<<blocks_s, threads_s, 0, stream>>>(
+                    args, w_d, (int) conv_w->nb[1], dst_d, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                break;
+            case 4:
+                ssm_conv_state_scalar_f32<threads_s, 4><<<blocks_s, threads_s, 0, stream>>>(
+                    args, w_d, (int) conv_w->nb[1], dst_d, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                break;
+            default:
+                ssm_conv_state_scalar_f32<threads_s, 0><<<blocks_s, threads_s, 0, stream>>>(
+                    args, w_d, (int) conv_w->nb[1], dst_d, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const int threads = 128;
 
@@ -215,6 +384,35 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
                               const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
                               const int dst_nb2, const int64_t nc, const int64_t nr, const int64_t n_t,
                               const int64_t n_s, cudaStream_t stream) {
+    if (ssm_conv_scalar_enabled() && nc == 4 && n_t >= 1 && n_t <= 8 && (nr % 32) == 0) {
+        constexpr int threads_s = 32;
+        const dim3 blocks_s(n_s, nr / threads_s, 1);
+        switch (n_t) {
+            case 1:
+                ssm_conv_scalar_d4_f32<apply_silu, threads_s, 1><<<blocks_s, threads_s, 0, stream>>>(
+                    src0, src1, bias, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                break;
+            case 2:
+                ssm_conv_scalar_d4_f32<apply_silu, threads_s, 2><<<blocks_s, threads_s, 0, stream>>>(
+                    src0, src1, bias, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                break;
+            case 3:
+                ssm_conv_scalar_d4_f32<apply_silu, threads_s, 3><<<blocks_s, threads_s, 0, stream>>>(
+                    src0, src1, bias, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                break;
+            case 4:
+                ssm_conv_scalar_d4_f32<apply_silu, threads_s, 4><<<blocks_s, threads_s, 0, stream>>>(
+                    src0, src1, bias, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                break;
+            default:
+                ssm_conv_scalar_d4_f32<apply_silu, threads_s, 0><<<blocks_s, threads_s, 0, stream>>>(
+                    src0, src1, bias, src0_nb1, src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
+                break;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const int threads = 128;
     GGML_ASSERT(nr % threads == 0);
 

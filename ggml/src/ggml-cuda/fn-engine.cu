@@ -1,6 +1,10 @@
 #include "fn-engine.cuh"
 #include "convert.cuh"
 #include "fattn-sel.cuh"
+#ifndef FN_STANDALONE
+#include "binbcast.cuh"
+#include "moe-weighted-reduction.cuh"
+#endif
 
 #include <atomic>
 #include <cmath>
@@ -760,14 +764,22 @@ static __device__ __forceinline__ void fn_store16(dst_t * __restrict__ yo, const
 
 template <typename dst_t>
 static __global__ void fn_p8_dequantize(const uint4 * __restrict__ W, const half * __restrict__ D,
-                                        const float * __restrict__ rowscale, const int tpr, const int64_t n16,
-                                        dst_t * __restrict__ y) {
+                                        const float * __restrict__ rowscale, const int tpr, const uint3 tpr_fdv,
+                                        const int64_t n16, dst_t * __restrict__ y) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n16) {
         return;
     }
-    const int64_t r = i / tpr;
-    const int     k = (int) (i - r*tpr);
+    int64_t r;
+    int     k;
+    if (n16 <= (int64_t) UINT32_MAX) {
+        const uint2 dm = fast_div_modulo((uint32_t) i, tpr_fdv);
+        r = (int64_t) dm.x;
+        k = (int) dm.y;
+    } else {
+        r = i / tpr;
+        k = (int) (i - r*tpr);
+    }
     const uint4   v = W[i];
     const float   s = __half2float(D[r*(tpr/2) + (k >> 1)])*rowscale[r];
     const uint32_t w[4] = { v.x, v.y, v.z, v.w };
@@ -782,14 +794,22 @@ static __global__ void fn_p8_dequantize(const uint4 * __restrict__ W, const half
 // the P4 layout: a word's low nibbles are its columns 0-3, its high nibbles 4-7; SB: the columns a scale covers
 template <typename dst_t, int SB>
 static __global__ void fn_p4_dequantize(const uint2 * __restrict__ W, const half * __restrict__ D,
-                                        const float * __restrict__ rowscale, const int tpr, const int64_t n16,
-                                        dst_t * __restrict__ y) {
+                                        const float * __restrict__ rowscale, const int tpr, const uint3 tpr_fdv,
+                                        const int64_t n16, dst_t * __restrict__ y) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n16) {
         return;
     }
-    const int64_t r = i / tpr;
-    const int     k = (int) (i - r*tpr);
+    int64_t r;
+    int     k;
+    if (n16 <= (int64_t) UINT32_MAX) {
+        const uint2 dm = fast_div_modulo((uint32_t) i, tpr_fdv);
+        r = (int64_t) dm.x;
+        k = (int) dm.y;
+    } else {
+        r = i / tpr;
+        k = (int) (i - r*tpr);
+    }
     const uint2   v = W[i];
     const float   s = __half2float(D[r*(tpr*16/SB) + k*16/SB])*rowscale[r];
     const uint32_t w[2] = { v.x, v.y };
@@ -806,13 +826,21 @@ template <typename dst_t>
 static __global__ void __launch_bounds__(256)
 fn_p6_dequantize(const uint2 * __restrict__ QL, const uint32_t * __restrict__ QH,
                  const int8_t * __restrict__ SC, const half * __restrict__ D,
-                 const int tpr, const int64_t n16, dst_t * __restrict__ y) {
+                 const int tpr, const uint3 tpr_fdv, const int64_t n16, dst_t * __restrict__ y) {
     const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n16) {
         return;
     }
-    const int64_t  r    = i / tpr;
-    const int      k    = (int) (i - r*tpr);
+    int64_t r;
+    int     k;
+    if (n16 <= (int64_t) UINT32_MAX) {
+        const uint2 dm = fast_div_modulo((uint32_t) i, tpr_fdv);
+        r = (int64_t) dm.x;
+        k = (int) dm.y;
+    } else {
+        r = i / tpr;
+        k = (int) (i - r*tpr);
+    }
     const uint2    v_ql = QL[i];
     const uint32_t v_qh = QH[i];
     const float    s    = __half2float(D[r*(tpr >> 4) + (k >> 4)])*(float) SC[i];
@@ -830,11 +858,12 @@ fn_p6_dequantize(const uint2 * __restrict__ QL, const uint32_t * __restrict__ QH
 void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_type dst_type, cudaStream_t stream) {
     ggml_cuda_fn_plane plane;
     GGML_ASSERT(ggml_cuda_fn_planar(src0, &plane));
-    const int64_t rows = src0->ne[1];
-    const int64_t cols = src0->ne[0];
-    const int     tpr  = (int) (cols/16);
-    const int64_t n16  = rows*tpr;
-    const unsigned grid = (unsigned) ((n16 + 255)/256);
+    const int64_t rows    = src0->ne[1];
+    const int64_t cols    = src0->ne[0];
+    const int     tpr     = (int) (cols/16);
+    const uint3   tpr_fdv = init_fastdiv_values((uint32_t) tpr);
+    const int64_t n16     = rows*tpr;
+    const unsigned grid   = (unsigned) ((n16 + 255)/256);
     if (plane.p6) {
         const int64_t    nblk = rows*(cols/256);
         const char *     base = (const char *) src0->data;
@@ -844,13 +873,13 @@ void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_ty
         const half *     Dp   = (const half *)     (base + (size_t) nblk*208);
         switch (dst_type) {
             case GGML_TYPE_F16:
-                fn_p6_dequantize<half><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (half *) dst);
+                fn_p6_dequantize<half><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, tpr_fdv, n16, (half *) dst);
                 break;
             case GGML_TYPE_BF16:
-                fn_p6_dequantize<nv_bfloat16><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (nv_bfloat16 *) dst);
+                fn_p6_dequantize<nv_bfloat16><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, tpr_fdv, n16, (nv_bfloat16 *) dst);
                 break;
             case GGML_TYPE_F32:
-                fn_p6_dequantize<float><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, n16, (float *) dst);
+                fn_p6_dequantize<float><<<grid, 256, 0, stream>>>(QL, QH, SC, Dp, tpr, tpr_fdv, n16, (float *) dst);
                 break;
             default:
                 GGML_ABORT("fatal error");
@@ -861,7 +890,7 @@ void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_ty
     const half * D = (const half *) ((const char *) src0->data + (plane.q4 ? rows*cols/2 : rows*cols));
     if (plane.q4) {
         const uint2 * W = (const uint2 *) src0->data;
-#define FN_P4_DEQ(T, SB) fn_p4_dequantize<T, SB><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, n16, (T *) dst)
+#define FN_P4_DEQ(T, SB) fn_p4_dequantize<T, SB><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, tpr_fdv, n16, (T *) dst)
         switch (dst_type) {
             case GGML_TYPE_F16:
                 if (plane.s16) { FN_P4_DEQ(half, 16); } else { FN_P4_DEQ(half, 32); }
@@ -882,13 +911,13 @@ void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_ty
     const uint4 * W = (const uint4 *) src0->data;
     switch (dst_type) {
         case GGML_TYPE_F16:
-            fn_p8_dequantize<half><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, n16, (half *) dst);
+            fn_p8_dequantize<half><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, tpr_fdv, n16, (half *) dst);
             break;
         case GGML_TYPE_BF16:
-            fn_p8_dequantize<nv_bfloat16><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, n16, (nv_bfloat16 *) dst);
+            fn_p8_dequantize<nv_bfloat16><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, tpr_fdv, n16, (nv_bfloat16 *) dst);
             break;
         case GGML_TYPE_F32:
-            fn_p8_dequantize<float><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, n16, (float *) dst);
+            fn_p8_dequantize<float><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, tpr_fdv, n16, (float *) dst);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -2771,7 +2800,9 @@ static __global__ void fn_ar_hc(
         const float * R, const int64_t sr_c, const int64_t sr_t,
         float * Rn, const int64_t sd_c, const int64_t sd_t,
         const float * __restrict__ wn, const int n_embd, const float eps,
-        float * xn, const int64_t sxn_c, const int64_t sxn_t, const fn_hc_norm_out o, unsigned long long * dbg) {
+        float * xn, const int64_t sxn_c, const int64_t sxn_t, const fn_hc_norm_out o, unsigned long long * dbg,
+        const float * wred_exps, const float * wred_w, const int wred_n_exp,
+        const float * wred_other, unsigned long long * ar_bar) {
     __shared__ float s_w[FN_HC][FN_HCN_MAX_NW];
     __shared__ float s_tot[FN_HC];
     const int t  = blockIdx.x;
@@ -2781,7 +2812,31 @@ static __global__ void fn_ar_hc(
 
     float4 y4;
     {
-        const float4 v = *(const float4 *) (y + t*sy_t + 4*i);
+        float4 v;
+        if (wred_exps != nullptr) {
+            const int64_t se_e  = n_embd;
+            const int64_t se_t  = (int64_t) wred_n_exp * n_embd;
+            const float * exp_t = wred_exps + (int64_t) t * se_t + 4 * i;
+            const float * wt_t  = wred_w    + (int64_t) t * wred_n_exp;
+            v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int e = 0; e < wred_n_exp; ++e) {
+                const float  we = __ldg(wt_t + e);
+                const float4 fe = *(const float4 *) (exp_t + (int64_t) e * se_e);
+                v.x = fmaf(we, fe.x, v.x);
+                v.y = fmaf(we, fe.y, v.y);
+                v.z = fmaf(we, fe.z, v.z);
+                v.w = fmaf(we, fe.w, v.w);
+            }
+            if (wred_other != nullptr) {
+                const float4 vo = *(const float4 *) (wred_other + (int64_t) t * sy_t + 4 * i);
+                v.x += vo.x;
+                v.y += vo.y;
+                v.z += vo.z;
+                v.w += vo.w;
+            }
+        } else {
+            v = *(const float4 *) (y + t*sy_t + 4*i);
+        }
         const unsigned int t0 = fn_f24(v.x), t1 = fn_f24(v.y), t2 = fn_f24(v.z), t3 = fn_f24(v.w);
         wire_mine[t*n4 + i] = fn_ar_pack(t0, t1, t2, t3, token);
         y4 = make_float4(fn_f24_value(t0), fn_f24_value(t1), fn_f24_value(t2), fn_f24_value(t3));
@@ -2855,6 +2910,19 @@ static __global__ void fn_ar_hc(
 
     const float4 o4  = fn_ar_unpack(u);
     const float4 out = make_float4(y4.x + o4.x + z4.x, y4.y + o4.y + z4.y, y4.z + o4.z + z4.z, y4.w + o4.w + z4.w);
+    if (wred_exps != nullptr) {
+        __syncthreads();
+        if (ar_bar != nullptr) {
+            if (i == 0) {
+                const unsigned long long nb     = (unsigned long long) gridDim.x;
+                const unsigned long long old    = atomicAdd(ar_bar, 1ull);
+                const unsigned long long target = ((old / nb) + 1ull) * nb;
+                while (*(const volatile unsigned long long *) ar_bar < target) {
+                }
+            }
+            __syncthreads();
+        }
+    }
 #pragma unroll
     for (int c = 0; c < FN_HC; ++c) {
         r[c] = make_float4(r[c].x + out.x*gate[c], r[c].y + out.y*gate[c], r[c].z + out.z*gate[c], r[c].w + out.w*gate[c]);
@@ -3484,6 +3552,166 @@ static __global__ void fn_hc_inject_p8(
 #endif
 }
 
+// Single-launch fused HC down + SiLU + FP16 activation quantization + optional tail FN_HC inject rows (W3-K1):
+//   - blocks 0 .. n_lo_blocks - 1 (4 lo rows/CTA, 64 threads/row across full hd columns) compute SiLU(es*(W*x) + eb),
+//     write lo_dst [T][hc_lr], fence to L2, and the last retiring lo CTA quantizes lo_dst -> Xl [T][hc_lr] + xsl [T]
+//     (coherent volatile L2 read on sm_60; resets *retire_cnt = 0u for CUDA Graph replay);
+//   - optional block n_lo_blocks (launched when merged == true) computes the 4 inject rows for all T tokens into
+//     inj_dst + inj_mirror and exits immediately without touching retire_cnt.
+template <int T>
+static __global__ void __launch_bounds__(256, 2)
+fn_hc_down_inj_p8(
+        const uint4 * __restrict__ W_all, const half * __restrict__ D_all, const float * __restrict__ rs_all,
+        const half2 * __restrict__ X, const float * __restrict__ xs,
+        const int hd, const int hc_lr, const int n_lo_blocks,
+        const float es, const float eb, const float gain,
+        float * lo_dst, half * __restrict__ Xl, float * __restrict__ xsl,
+        float * __restrict__ inj_dst, const int64_t inj_stride, float * __restrict__ inj_mirror,
+        unsigned int * retire_cnt) {
+#if defined(FP16_AVAILABLE)
+    __shared__ float s_w1[4][T];
+    __shared__ float s_amax[8];
+    __shared__ int   s_is_last;
+
+    const int  tid     = threadIdx.x;
+    const int  r_local = tid >> 6;         // 0..3 (4 rows per CTA)
+    const int  col_tid = tid & 63;         // 0..63 (64 threads per row)
+    const int  sub_w   = (tid >> 5) & 1;   // 0..1 (2 warps per row)
+    const int  lane    = tid & 31;
+    const bool is_inj  = (int) blockIdx.x == n_lo_blocks;
+    const int  row     = is_inj ? (hc_lr + r_local) : ((int) blockIdx.x * 4 + r_local);
+    const int  hd16    = hd >> 4;
+    const int  hd32    = hd >> 5;
+
+    const uint4 * W_row = W_all + (size_t) row * hd16;
+    const half *  D_row = D_all + (size_t) row * hd32;
+    const half2   magic = __float2half2_rn(1152.0f);
+
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int k = col_tid; k < hd16; k += 64) {
+        const uint4 v = __ldg(W_row + k);
+        const half  d = D_row[k >> 1];
+        half2 w[8];
+        fn_p8_decode(v, magic, w);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int4 * ap = (const int4 *) (X + (int64_t) t * (hd >> 1) + k * 8);
+            const int4 a0 = __ldg(ap + 0);
+            const int4 a1 = __ldg(ap + 1);
+            half2 p = __hmul2(w[0], fn_h2(a0.x));
+            p = __hfma2(w[1], fn_h2(a0.y), p);
+            p = __hfma2(w[2], fn_h2(a0.z), p);
+            p = __hfma2(w[3], fn_h2(a0.w), p);
+            p = __hfma2(w[4], fn_h2(a1.x), p);
+            p = __hfma2(w[5], fn_h2(a1.y), p);
+            p = __hfma2(w[6], fn_h2(a1.z), p);
+            p = __hfma2(w[7], fn_h2(a1.w), p);
+            acc[t] += __half2float(__hmul(__hadd(__low2half(p), __high2half(p)), d));
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
+            acc[t] += __shfl_xor_sync(0xffffffff, acc[t], off);
+        }
+    }
+    if (sub_w == 1 && lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            s_w1[r_local][t] = acc[t];
+        }
+    }
+    __syncthreads();
+
+    if (sub_w == 0 && lane == 0) {
+        const float rs = rs_all[row];
+        if (is_inj) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float val = es * ((acc[t] + s_w1[r_local][t]) * rs * xs[t]) + eb;
+                inj_dst[(int64_t) t * inj_stride + r_local] = val;
+                if (inj_mirror != nullptr) {
+                    inj_mirror[t * FN_HC + r_local] = val;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float z   = es * ((acc[t] + s_w1[r_local][t]) * rs * xs[t]) + eb;
+                const float val = z / (1.0f + expf(-z));
+                lo_dst[(size_t) t * hc_lr + row] = val;
+            }
+        }
+    }
+
+    if (is_inj) {
+        return;
+    }
+
+    __syncthreads();
+    __threadfence();
+    if (tid == 0) {
+        const unsigned int old = atomicAdd(retire_cnt, 1u);
+        if (old == (unsigned int) (n_lo_blocks - 1)) {
+            *(volatile unsigned int *) retire_cnt = 0u;
+            __threadfence();
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last) {
+        return;
+    }
+
+    // Winning CTA: coherent L2 read of lo_dst (no stale sm_60 non-coherent L1/tex lines) -> Xl + xsl.
+    for (int t = 0; t < T; ++t) {
+        const volatile float * lv = (const volatile float *) (lo_dst + (size_t) t * hc_lr);
+        const float v0 = tid < hc_lr ? lv[tid] : 0.0f;
+        const float v1 = (tid + 256) < hc_lr ? lv[tid + 256] : 0.0f;
+        float m = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+        for (int o = WARP_SIZE / 2; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+        }
+        if ((tid & (WARP_SIZE - 1)) == 0) {
+            s_amax[tid / WARP_SIZE] = m;
+        }
+        __syncthreads();
+        m = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            m = fmaxf(m, s_amax[w]);
+        }
+        const float sc = m > 0.0f ? gain / m : 0.0f;
+        if (tid < hc_lr) {
+            Xl[(size_t) t * hc_lr + tid] = __float2half_rn(v0 * sc);
+        }
+        if (tid + 256 < hc_lr) {
+            Xl[(size_t) t * hc_lr + tid + 256] = __float2half_rn(v1 * sc);
+        }
+        if (tid == 0) {
+            xsl[t] = m > 0.0f ? m / gain : 0.0f;
+        }
+        if (t + 1 < T) {
+            __syncthreads();
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_all, D_all, rs_all, X, xs, hd, hc_lr, n_lo_blocks, es, eb, gain,
+                     lo_dst, Xl, xsl, inj_dst, inj_stride, inj_mirror, retire_cnt);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // down, SiLU, up and the gated sum of a read whose xn is in a.mul
 static bool fn_hc_tail_supported(const ggml_cuda_hc_mix_args & a) {
     const ggml_tensor * wd = a.mm_down->src[0];
@@ -3566,15 +3794,51 @@ static void fn_hc_tail(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_a
     const fn_act_slot & sx = fn_act_get(ctx, xd, (const float *) a.mul->data, sxn_t, hd, nt);
     const float es = ggml_get_op_params_f32(a.scale, 0);
     const float eb = ggml_get_op_params_f32(a.scale, 1);
-    fn_dense_wide(ctx, wd, sx, nt, FN_EPI_SILU, es, eb, lo.get(), hc_lr, Xl.get(), xsl.get());
-    if (a.lo_view != nullptr) {
-        const uint4 * W_inj = (const uint4 *) ((const char *) wd->data + (size_t) hc_lr*hd);
-        const half *  D_inj = (const half *)  ((const char *) wd->data + (size_t) wd->ne[1]*hd) + (size_t) hc_lr*(hd/32);
-        fn_hc_inject_p8<<<nt, FN_HC*WARP_SIZE, 0, stream>>>(
-            W_inj, D_inj, pd.rowscale + hc_lr, (const half2 *) fn_act_X(sx), fn_act_xs(sx), hd,
-            es, eb, (float *) a.scale->data + hc_lr, a.scale->nb[1]/sizeof(float), ctx.fn_hc_inj_buf);
-        ctx.fn_hc_inj_src = a.scale->data;
+    static const bool hc_down_inj_fused = getenv("GGML_CUDA_FN_HC_DOWN_INJ") == nullptr ||
+                                          atoi(getenv("GGML_CUDA_FN_HC_DOWN_INJ")) != 0;
+    if (hc_down_inj_fused && !pd.q4 && !pd.p6 && (hc_lr % 4) == 0 && hc_lr <= 512 && (hd % 16) == 0 &&
+            ctx.w3_sync_mem != nullptr) {
+        const int     n_lo_blocks = hc_lr / 4;
+        const bool    merged      = a.lo_view != nullptr;
+        const int     grid_blocks = n_lo_blocks + (merged ? 1 : 0);
+        const uint4 * W_all       = (const uint4 *) wd->data;
+        const half *  D_all       = (const half *) ((const char *) wd->data + (size_t) wd->ne[1] * hd);
+        float *       inj_dst     = merged ? (float *) a.scale->data + hc_lr : nullptr;
+        const int64_t inj_stride  = merged ? (int64_t) (a.scale->nb[1] / sizeof(float)) : 0;
+        const float   gain        = fn_gain(hc_lr);
+#define FN_HC_DOWN_INJ_LAUNCH(NT_VAL)                                                                                \
+        fn_hc_down_inj_p8<NT_VAL><<<grid_blocks, 256, 0, stream>>>(                                                  \
+            W_all, D_all, pd.rowscale, (const half2 *) fn_act_X(sx), fn_act_xs(sx),                                  \
+            hd, hc_lr, n_lo_blocks, es, eb, gain, lo.get(), Xl.get(), xsl.get(),                                     \
+            inj_dst, inj_stride, merged ? ctx.fn_hc_inj_buf : nullptr, ctx.w3_hc_retire());                          \
+        break;
+        switch (nt) {
+            case 1: FN_HC_DOWN_INJ_LAUNCH(1)
+            case 2: FN_HC_DOWN_INJ_LAUNCH(2)
+            case 3: FN_HC_DOWN_INJ_LAUNCH(3)
+            case 4: FN_HC_DOWN_INJ_LAUNCH(4)
+            case 5: FN_HC_DOWN_INJ_LAUNCH(5)
+            case 6: FN_HC_DOWN_INJ_LAUNCH(6)
+            case 7: FN_HC_DOWN_INJ_LAUNCH(7)
+            case 8: FN_HC_DOWN_INJ_LAUNCH(8)
+            default: GGML_ABORT("fatal error");
+        }
+#undef FN_HC_DOWN_INJ_LAUNCH
+        if (merged) {
+            ctx.fn_hc_inj_src = a.scale->data;
+        }
         CUDA_CHECK(cudaGetLastError());
+    } else {
+        fn_dense_wide(ctx, wd, sx, nt, FN_EPI_SILU, es, eb, lo.get(), hc_lr, Xl.get(), xsl.get());
+        if (a.lo_view != nullptr) {
+            const uint4 * W_inj = (const uint4 *) ((const char *) wd->data + (size_t) hc_lr*hd);
+            const half *  D_inj = (const half *)  ((const char *) wd->data + (size_t) wd->ne[1]*hd) + (size_t) hc_lr*(hd/32);
+            fn_hc_inject_p8<<<nt, FN_HC*WARP_SIZE, 0, stream>>>(
+                W_inj, D_inj, pd.rowscale + hc_lr, (const half2 *) fn_act_X(sx), fn_act_xs(sx), hd,
+                es, eb, (float *) a.scale->data + hc_lr, a.scale->nb[1]/sizeof(float), ctx.fn_hc_inj_buf);
+            ctx.fn_hc_inj_src = a.scale->data;
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     // the output as activations, if the norm left its scales
@@ -4786,6 +5050,22 @@ int ggml_cuda_fn_ar_epilogue_match(const ggml_tensor * reduced, ggml_tensor ** n
     return enabled && fn_ar_hc_match(reduced, next, n_next, a) ? a.n_nodes : 0;
 }
 
+void ggml_cuda_flush_ar_wred(ggml_backend_cuda_context & ctx) {
+    if (ctx.fn_ar_wred_dst == nullptr) {
+        return;
+    }
+    ggml_tensor *       moe_dst  = ctx.fn_ar_wred_moe_dst;
+    const ggml_tensor * experts  = ctx.fn_ar_wred_experts;
+    const ggml_tensor * weights  = ctx.fn_ar_wred_weights;
+    ggml_tensor *       add_node = ctx.fn_ar_wred_add_node;
+    ctx.fn_ar_wred_clear();
+
+    ggml_cuda_op_moe_weighted_reduction(ctx, experts, nullptr, weights, moe_dst);
+    if (add_node != nullptr) {
+        ggml_cuda_op_add(ctx, add_node);
+    }
+}
+
 void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor * reduced, ggml_tensor ** next, const int n_next,
                               const int n_fused, const ggml_cuda_ar_window_io & io) {
     fn_ar_hc_args a;
@@ -4799,12 +5079,38 @@ void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor
     // the units go to the upper half of the slot: the lower half may hold the data of a plain reduction
     GGML_ASSERT((size_t) nt*n_embd*sizeof(float) <= io.wire_bytes/2);
 
+    const float *        wred_exps  = nullptr;
+    const float *        wred_w     = nullptr;
+    int                  wred_n_exp = 0;
+    const float *        wred_other = nullptr;
+    unsigned long long * ar_bar     = nullptr;
+    if (ctx.fn_ar_wred_dst != nullptr) {
+        if (ctx.fn_ar_wred_dst->data == y->data &&
+                ctx.fn_ar_wred_experts->ne[0] == n_embd &&
+                ctx.fn_ar_wred_experts->ne[2] == nt &&
+                y->nb[1] == (size_t) n_embd * sizeof(float)) {
+            wred_exps  = (const float *) ctx.fn_ar_wred_experts->data;
+            wred_w     = (const float *) ctx.fn_ar_wred_weights->data;
+            wred_n_exp = (int) ctx.fn_ar_wred_experts->ne[1];
+            wred_other = ctx.fn_ar_wred_add_other != nullptr ? (const float *) ctx.fn_ar_wred_add_other->data : nullptr;
+            const bool wred_alias = nt > 1 && ctx.w3_sync_mem != nullptr && (
+                fn_overlap(ctx.fn_ar_wred_experts, a.post) || fn_overlap(ctx.fn_ar_wred_experts, a.mul) ||
+                fn_overlap(ctx.fn_ar_wred_weights, a.post) || fn_overlap(ctx.fn_ar_wred_weights, a.mul) ||
+                (ctx.fn_ar_wred_add_other != nullptr &&
+                 (fn_overlap(ctx.fn_ar_wred_add_other, a.post) || fn_overlap(ctx.fn_ar_wred_add_other, a.mul))));
+            ar_bar = wred_alias ? ctx.w3_ar_bar(nt) : nullptr;
+            ctx.fn_ar_wred_clear();
+        } else {
+            ggml_cuda_flush_ar_wred(ctx);
+        }
+    }
+
     const fn_hc_norm_out o = fn_hc_norm_outputs(ctx, a.mul, a.xd, a.pre);
     {
         static int n_dbg = 0;
         if (getenv("GGML_CUDA_FN_DEBUG") != nullptr && n_dbg++ < 400 && (n_dbg % 97) == 0) {
-            fprintf(stderr, "fn-debug: ar_hc n_next %d precomp %d xd %d pre %d\n",
-                    n_next, a.precomp_inject, a.xd != nullptr, a.pre != nullptr);
+            fprintf(stderr, "fn-debug: ar_hc n_next %d precomp %d xd %d pre %d wred %d\n",
+                    n_next, a.precomp_inject, a.xd != nullptr, a.pre != nullptr, wred_exps != nullptr);
         }
     }
 
@@ -4836,7 +5142,8 @@ void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor
             (const float *) R->data, R->nb[1]/sizeof(float), R->nb[2]/sizeof(float),
             (float *) a.post->data, a.post->nb[1]/sizeof(float), a.post->nb[2]/sizeof(float),
             (const float *) wn->data, n_embd, ggml_get_op_params_f32(a.rms, 0),
-            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get());
+            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get(),
+            wred_exps, wred_w, wred_n_exp, wred_other, ar_bar);
     } else {
         const ggml_tensor * wi  = a.inject->src[0];
         const ggml_tensor * xpv = a.inject->src[1];
@@ -4854,7 +5161,8 @@ void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor
             (const float *) R->data, R->nb[1]/sizeof(float), R->nb[2]/sizeof(float),                                  \
             (float *) a.post->data, a.post->nb[1]/sizeof(float), a.post->nb[2]/sizeof(float),                         \
             (const float *) wn->data, n_embd, ggml_get_op_params_f32(a.rms, 0),                                       \
-            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get())
+            (float *) a.mul->data, a.mul->nb[1]/sizeof(float), a.mul->nb[2]/sizeof(float), o, ctx.fn_dbg_get(),       \
+            wred_exps, wred_w, wred_n_exp, wred_other, ar_bar)
         switch (wi->type) {
             case GGML_TYPE_F32:  FN_AR_HC(float);       break;
             case GGML_TYPE_F16:  FN_AR_HC(half);        break;

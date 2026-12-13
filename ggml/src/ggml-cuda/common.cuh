@@ -1682,6 +1682,28 @@ struct ggml_backend_cuda_context {
     float *             fn_hc_inj_buf  = nullptr; // mirrored precomputed HC inject gates: [FN_MAX_T][4]
     const void *        fn_hc_inj_src  = nullptr; // scale->data written by the most recent fn_hc_inject_p8
 
+    // Pre-zeroed 256 B device counter block for CUDA-Graph-safe last-CTA retirement & AllReduce aliasing (Wave 3)
+    char *               w3_sync_mem        = nullptr;
+    unsigned int *       w3_hc_retire()     const { return (unsigned int *) (w3_sync_mem + 0); }
+    unsigned int *       w3_topk_retire()   const { return (unsigned int *) (w3_sync_mem + 32); }
+    unsigned long long * w3_ar_bar(int nt)  const { return ((unsigned long long *) (w3_sync_mem + 64)) + nt; }
+
+    // Deferred moe_weighted_reduction (+ optional trailing PARTIAL ADD) folded into fn_ar_hc (W3-K2B)
+    ggml_tensor *        fn_ar_wred_dst       = nullptr;
+    ggml_tensor *        fn_ar_wred_moe_dst   = nullptr;
+    const ggml_tensor *  fn_ar_wred_experts   = nullptr;
+    const ggml_tensor *  fn_ar_wred_weights   = nullptr;
+    ggml_tensor *        fn_ar_wred_add_node  = nullptr;
+    const ggml_tensor *  fn_ar_wred_add_other = nullptr;
+    void fn_ar_wred_clear() {
+        fn_ar_wred_dst       = nullptr;
+        fn_ar_wred_moe_dst   = nullptr;
+        fn_ar_wred_experts   = nullptr;
+        fn_ar_wred_weights   = nullptr;
+        fn_ar_wred_add_node  = nullptr;
+        fn_ar_wred_add_other = nullptr;
+    }
+
     const ggml_tensor * fn_moe_down = nullptr;
     ggml_tensor *       fn_moe_dst  = nullptr;
     int                 fn_moe_skip = 0;

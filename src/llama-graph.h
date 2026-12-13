@@ -1189,6 +1189,7 @@ public:
 
     // would a graph built with these params have the topology of this one (its inputs aside)?
     bool allow_reuse(const llm_graph_params & params) const { return this->params.allow_reuse(params); }
+    const llm_graph_params & get_params() const { return this->params; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;

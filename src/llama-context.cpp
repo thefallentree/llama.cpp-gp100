@@ -12,6 +12,7 @@ static int     fn_prof_n_window[2] = { 0, 0 };
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -23,11 +24,25 @@ static int     fn_prof_n_window[2] = { 0, 0 };
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+// Pascal sm_60 defaults to 8 hardware work queues (CUDA_DEVICE_MAX_CONNECTIONS=8); ctx_tgt + ctx_dft +
+// ar_pipeline + in_stream create >= 10-14 non-blocking streams per GPU, wrapping modulo 8 and aliasing
+// onto k_in_gate's FIFO hardware queue during LLAMA_SPEC_AHEAD=1 unless raised to 32 before CUDA init.
+namespace {
+struct llama_cuda_max_conn_init {
+    llama_cuda_max_conn_init() {
+#if !defined(_WIN32)
+        setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", /*overwrite =*/ 0);
+#endif
+    }
+} s_llama_cuda_max_conn_init;
+} // namespace
 
 //
 // llama_context
@@ -1713,6 +1728,12 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
         cparams.embeddings_nextn_dev = false;
         h_nextn_dev_alloc();
     }
+
+    // pre-allocate double-buffered unmasked nextn slots at startup so the first prompt request neither
+    // pays a mid-request pinned host realloc nor sees n_slots == 1 before its first decode_impl()
+    if (value && !masked) {
+        output_reserve(cparams.n_seq_max);
+    }
 }
 
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
@@ -2275,6 +2296,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         t_last = t_pu0;
         n_last = n;
     }
+    struct recr_meta_snap {
+        llama_memory_recurrent *             recr = nullptr;
+        uint32_t                             head = 0;
+        uint32_t                             used = 0;
+        uint32_t                             n    = 0;
+        int32_t                              rs_z = -1;
+        std::vector<uint32_t>                rs_idx;
+        std::vector<llama_memory_recurrent::mem_cell> cells;
+    } recr_snap;
+
+    if ((prepare_cur || disallow_graph_alloc) && memory) {
+        if (auto * r = dynamic_cast<llama_memory_recurrent *>(memory.get())) {
+            recr_snap.recr = r;
+        } else if (auto * h = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            recr_snap.recr = h->get_mem_recr();
+        }
+        if (recr_snap.recr) {
+            recr_snap.head   = recr_snap.recr->head;
+            recr_snap.used   = recr_snap.recr->used;
+            recr_snap.n      = recr_snap.recr->n;
+            recr_snap.rs_z   = recr_snap.recr->rs_z;
+            recr_snap.rs_idx = recr_snap.recr->rs_idx;
+            recr_snap.cells  = recr_snap.recr->cells;
+        }
+    }
+
     const bool mctx_ok = !mctx || mctx->apply();
     FN_PROF_ADD("pu.mctx_apply", t_pu0);
     FN_PROF_T(t_pu1);
@@ -2352,6 +2399,35 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
 
+        if ((prepare_cur || disallow_graph_alloc) && (!hit || slot < 0 || gf_slots[slot].n_compute < 2)) {
+            if (memory) {
+                llama_pos pos_min[LLAMA_MAX_SEQ];
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    pos_min[s] = std::numeric_limits<llama_pos>::max();
+                }
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                        memory->seq_rm(s, pos_min[s], -1);
+                    }
+                }
+                if (recr_snap.recr) {
+                    recr_snap.recr->head   = recr_snap.head;
+                    recr_snap.recr->used   = recr_snap.used;
+                    recr_snap.recr->n      = recr_snap.n;
+                    recr_snap.recr->rs_z   = recr_snap.rs_z;
+                    recr_snap.recr->rs_idx = std::move(recr_snap.rs_idx);
+                    recr_snap.recr->cells  = std::move(recr_snap.cells);
+                }
+            }
+            declined_no_window = true;
+            ret = GGML_STATUS_ABORTED;
+            return nullptr;
+        }
+
         if (slot < 0) {
             // take a free slot, otherwise the least recently used one
             slot = 0;
@@ -2371,6 +2447,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res = gf_slots[slot].res.get();
         sch = gf_slots[slot].sched.get();
     } else {
+        if (prepare_cur || disallow_graph_alloc) {
+            if (memory) {
+                llama_pos pos_min[LLAMA_MAX_SEQ];
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    pos_min[s] = std::numeric_limits<llama_pos>::max();
+                }
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    const auto & seq_id = ubatch.seq_id[i][0];
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] != std::numeric_limits<llama_pos>::max()) {
+                        memory->seq_rm(s, pos_min[s], -1);
+                    }
+                }
+                if (recr_snap.recr) {
+                    recr_snap.recr->head   = recr_snap.head;
+                    recr_snap.recr->used   = recr_snap.used;
+                    recr_snap.recr->n      = recr_snap.n;
+                    recr_snap.recr->rs_z   = recr_snap.rs_z;
+                    recr_snap.recr->rs_idx = std::move(recr_snap.rs_idx);
+                    recr_snap.recr->cells  = std::move(recr_snap.cells);
+                }
+            }
+            declined_no_window = true;
+            ret = GGML_STATUS_ABORTED;
+            return nullptr;
+        }
         res = get_gf_res_prev();
         sch = sched.get();
     }
@@ -3213,6 +3317,8 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
         }
 
         FN_PROF_T(t_d4);
+        declined_no_window = false;
+        prepare_cur        = prepare;
         if (prepare) {
             ggml_backend_sched_set_deferred_inputs(sched.get(), true);
             for (auto & slot : gf_slots) {
@@ -3220,6 +3326,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
             }
         }
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        prepare_cur             = false;
         draft_chain.cur_in      = false;
         draft_chain.cur_out     = false;
         draft_chain.cur_in_idx  = 0;
@@ -3235,6 +3342,10 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
         n_outputs = n_outputs_real;
 
         if (!res) {
+            if (declined_no_window) {
+                declined_no_window = false;
+                return prepare ? 3 : 2;
+            }
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3608,13 +3719,16 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // pipelined prefill (server-prefill-peer): the unmasked nextn rows are double-buffered (llama_hc_input::nextn_slot),
     // and a head or peer reserves them at creation, so no pinned reallocation happens on the first ubatch of a prompt
     {
-        // the async drafter catch-up (common_speculative_process_async) reads the previous batch's rows from the other slot
-        static const bool    catchup_env = getenv("LLAMA_SPEC_CATCHUP_ASYNC") == nullptr || atoi(getenv("LLAMA_SPEC_CATCHUP_ASYNC")) != 0;
-        static const bool    peer_env = getenv("LLAMA_PREFILL_PEER") || getenv("LLAMA_PREFILL_PEER_SERVE") || getenv("LLAMA_PREFILL_PEER_LISTEN") ||
-                                        (catchup_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked);
-        static const int32_t n_slots  = std::max(1, getenv("LLAMA_PREFILL_PEER_NEXTN_SLOTS") ? atoi(getenv("LLAMA_PREFILL_PEER_NEXTN_SLOTS")) : (peer_env ? 2 : 1));
+        // the async drafter catch-up (common_speculative_process_async) reads the previous batch's rows from the other slot;
+        // evaluate want_double & n_slots per call (not static!) because cparams.embeddings_nextn is toggled after init
+        static const bool    catchup_env  = getenv("LLAMA_SPEC_CATCHUP_ASYNC") == nullptr || atoi(getenv("LLAMA_SPEC_CATCHUP_ASYNC")) != 0;
+        static const bool    has_peer_env = getenv("LLAMA_PREFILL_PEER") != nullptr || getenv("LLAMA_PREFILL_PEER_SERVE") != nullptr || getenv("LLAMA_PREFILL_PEER_LISTEN") != nullptr;
+        static const int32_t slots_env    = getenv("LLAMA_PREFILL_PEER_NEXTN_SLOTS") != nullptr ? atoi(getenv("LLAMA_PREFILL_PEER_NEXTN_SLOTS")) : 0;
+        const bool           want_double  = has_peer_env ||
+                                            (catchup_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && has_embd_nextn && !cparams.embeddings_nextn_masked);
+        const int32_t        n_slots      = std::max(1, slots_env > 0 ? slots_env : (want_double ? 2 : 1));
         hc_in.nextn_n_slots        = n_slots;
-        hc_in.nextn_reserve_floats = peer_env ? (size_t) n_embd_out * n_batch * n_slots : 0;
+        hc_in.nextn_reserve_floats = want_double ? (size_t) n_embd_out * n_batch * n_slots : 0;
     }
     const size_t nextn_slot_floats = embd_nextn.size;
     const size_t nextn_floats      = (has_embd_nextn && !cparams.embeddings_nextn_masked) ? nextn_slot_floats * hc_in.nextn_n_slots : nextn_slot_floats;
@@ -6528,6 +6642,50 @@ void llama_set_draft_chain(llama_context * ctx, int32_t n_chain) {
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+bool llama_context::has_warm_draft_slot(llama_seq_id seq_id, llama_pos pos_next) const {
+    if (graph_reuse_disable || gf_slots.empty() || pos_next < 4) {
+        return false;
+    }
+    if (const auto * hyb_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get())) {
+        if (seq_id >= 0 && seq_id < LLAMA_MAX_SEQ &&
+                hyb_idx->mem_idx_stale_get()[seq_id] != llama_memory_hybrid_idx::POS_CLEAN) {
+            return false;
+        }
+    }
+    // Decline on geometric KV (2^k > 256) or k-pool (2^k > 64) bucket crossings so step 1 never misses while gated.
+    const uint32_t n_cells = (uint32_t) (pos_next + 1);
+    if (n_cells > 256 && ((n_cells - 1) & (n_cells - 2)) == 0) {
+        return false;
+    }
+    const uint32_t kpool = std::max<uint32_t>(1, model.hparams.indexer_kpool);
+    const uint32_t n_pools = (n_cells + kpool - 1) / kpool;
+    if (n_pools > 64 && ((n_pools - 1) & (n_pools - 2)) == 0) {
+        return false;
+    }
+    const llm_graph_type gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    for (const auto & slot : gf_slots) {
+        if (!slot.valid || slot.n_compute < 2) {
+            continue;
+        }
+        const auto & p = slot.res->get_params();
+        if (p.ubatch.n_tokens == 1 && p.n_outputs == 1 && p.gtype == gtype &&
+                !p.chain.in && !p.chain.out && !p.ubatch.is_mixed() && p.ubatch.token != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_set_disallow_graph_alloc(struct llama_context * ctx, bool value) {
+    if (ctx) {
+        ctx->set_disallow_graph_alloc(value);
+    }
+}
+
+bool llama_has_warm_draft_slot(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next) {
+    return ctx != nullptr && ctx->has_warm_draft_slot(seq_id, pos_next);
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

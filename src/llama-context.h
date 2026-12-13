@@ -611,8 +611,13 @@ private:
 public:
     bool draft_chain_available() const { return draft_chain.tok[0] != nullptr; }
     void set_draft_chain(int32_t n_chain) { draft_chain.n = draft_chain.tok[0] != nullptr ? std::max(0, n_chain) : 0; }
+    void set_disallow_graph_alloc(bool value) { disallow_graph_alloc = value; }
+    bool has_warm_draft_slot(llama_seq_id seq_id, llama_pos pos_next) const;
 
 private:
+    bool prepare_cur          = false;
+    bool disallow_graph_alloc = false;
+    bool declined_no_window   = false;
 
     int  decode_impl(const llama_batch_ext & batch_inp, bool prepare);
     // the outputs of a computed ubatch (the copies to the host, asynchronous)

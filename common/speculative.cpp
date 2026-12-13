@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -2784,14 +2785,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int64_t t_d0 = timing ? ggml_time_us() : 0;
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (timing) { t_phase_us[4] += ggml_time_us() - t_d0; }
-            n_draft_step += 1 + n_chain;
             if (ret != 0) {
-                SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                if (i > 0 && ret == 2) {
+                    // declined by launch-ahead disallow_graph_alloc fence: return the tokens drafted so far
+                    SPC_DBG("llama_process[%d] declined while target window is gated (ret=%d)\n", i, ret);
+                } else {
+                    SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                }
                 break;
             }
+            n_draft_step += 1 + n_chain;
             if (i == 0 && launch_hook) {
-                // the first step computes: the caller's own launch goes here (its host side runs alongside)
-                launch_hook();
+                bool can_ahead = true;
+                if (n_chain == 0 && std::min(params.n_max, active_n_max) > 1 && !chain_heads) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (drafting[seq_id] && !llama_has_warm_draft_slot(ctx_dft, seq_id, dparams[seq_id].pos0 + 1)) {
+                            can_ahead = false;
+                            break;
+                        }
+                    }
+                }
+                if (can_ahead) {
+                    // the first step computes: the caller's own launch goes here (its host side runs alongside)
+                    launch_hook();
+                }
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the

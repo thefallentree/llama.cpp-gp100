@@ -8652,7 +8652,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             session);
 
     // the same tokens as the completion of this request
-    const bool input_special = json_value(body_parsed, "chat_input_special", params.chat_input_special);
+    const bool input_special = json_value(body, "chat_input_special", params.chat_input_special);
     size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};

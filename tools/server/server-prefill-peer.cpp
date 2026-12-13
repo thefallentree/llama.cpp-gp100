@@ -913,14 +913,14 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
                 LOG_WRN("prefill-peer: the layers [%d, %d) did not fit the local sequence\n", res.il_lo, res.il_hi);
                 break;
             }
-            if (!res.st_dft.empty() && ctx_dft) {
+            if (!skip_dft && !res.st_dft.empty() && ctx_dft) {
                 if (llama_state_seq_set_data_ext(ctx_dft, res.st_dft.data(), res.st_dft.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE) != res.st_dft.size()) {
                     ok = false;
                     LOG_WRN("prefill-peer: the drafter state did not load\n");
                     break;
                 }
             }
-            if (!res.st_spec.empty() && spec) {
+            if (!skip_dft && !res.st_spec.empty() && spec) {
                 common_speculative_set_state(spec, seq_id, res.st_spec);
             }
             t_restore += now_ms() - tr1;

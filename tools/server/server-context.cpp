@@ -1923,7 +1923,7 @@ private:
             model_dft = nullptr;
         }
 
-        if (ctx_dft != nullptr && peer_warm_enabled(peer_cfg)) {
+        if (ctx_dft != nullptr && peer_warm_enabled(peer_cfg) && common_speculative_swa_bound(spec.get()) <= 0) {
             prefill_peer_warmup_dft(ctx_dft, peer_cfg.enabled() ? &peer_cfg : nullptr);
         }
 

@@ -1682,11 +1682,27 @@ struct ggml_backend_cuda_context {
     float *             fn_hc_inj_buf  = nullptr; // mirrored precomputed HC inject gates: [FN_MAX_T][4]
     const void *        fn_hc_inj_src  = nullptr; // scale->data written by the most recent fn_hc_inject_p8
 
-    // Pre-zeroed 256 B device counter block for CUDA-Graph-safe last-CTA retirement & AllReduce aliasing (Wave 3)
+    // Pre-zeroed 2048 B device counter & MoE dedup group block for CUDA-Graph-safe retirement, AR barriers & W4-K4 groups
     char *               w3_sync_mem        = nullptr;
     unsigned int *       w3_hc_retire()     const { return (unsigned int *) (w3_sync_mem + 0); }
     unsigned int *       w3_topk_retire()   const { return (unsigned int *) (w3_sync_mem + 32); }
     unsigned long long * w3_ar_bar(int nt)  const { return ((unsigned long long *) (w3_sync_mem + 64)) + nt; }
+    void *               w4_moe_groups()    const { return (void *) (w3_sync_mem + 256); }
+    int32_t *            w4_moe_n_groups()  const { return (int32_t *) (w3_sync_mem + 1280); }
+
+    // Cached W4-K4 deduplicated MoE expert-group table emitted by topk_moe_f32_gemv_cuda (or standalone builder)
+    const void *         w4_moe_grp_ids_data = nullptr;
+    int                  w4_moe_grp_n_used   = 0;
+    int                  w4_moe_grp_nt       = 0;
+    int                  w4_moe_grp_ne02     = 0;
+    int                  w4_moe_grp_si1      = 0;
+    void w4_moe_grp_clear() {
+        w4_moe_grp_ids_data = nullptr;
+        w4_moe_grp_n_used   = 0;
+        w4_moe_grp_nt       = 0;
+        w4_moe_grp_ne02     = 0;
+        w4_moe_grp_si1      = 0;
+    }
 
     // Deferred moe_weighted_reduction (+ optional trailing PARTIAL ADD) folded into fn_ar_hc (W3-K2B)
     ggml_tensor *        fn_ar_wred_dst       = nullptr;
@@ -1829,6 +1845,30 @@ struct ggml_backend_cuda_context {
     // The tensor the snapshot came from; an identical one is not saved again.
     const ggml_tensor * gdn_rows_src       = nullptr;
 
+    // Deferred rs_replay pending-input GET_ROWS (spk, spv, spgb) piggybacked onto ssm_conv_state (W4-K2)
+    ggml_tensor *       gdn_rep_gather[3] = { nullptr, nullptr, nullptr };
+    int                 gdn_rep_gather_n  = 0;
+    void gdn_rep_gather_clear() {
+        gdn_rep_gather[0] = gdn_rep_gather[1] = gdn_rep_gather[2] = nullptr;
+        gdn_rep_gather_n  = 0;
+    }
+
+    // Pending W5-K2 split DFlash2 conv (side = 1: Part A skipped before Attn/FFN, executed at Part B MUL)
+    const ggml_tensor * fn_dflash2_conv_w0          = nullptr;
+    const ggml_tensor * fn_dflash2_conv_weight_all  = nullptr;
+    const ggml_tensor * fn_dflash2_conv_coeffs_side = nullptr;
+    const ggml_tensor * fn_dflash2_conv_base_view   = nullptr;
+    int                 fn_dflash2_conv_j_mul       = -1;
+    int                 fn_dflash2_conv_n_b         = 0;
+    void fn_dflash2_conv_clear() {
+        fn_dflash2_conv_w0          = nullptr;
+        fn_dflash2_conv_weight_all  = nullptr;
+        fn_dflash2_conv_coeffs_side = nullptr;
+        fn_dflash2_conv_base_view   = nullptr;
+        fn_dflash2_conv_j_mul       = -1;
+        fn_dflash2_conv_n_b         = 0;
+    }
+
     // Called on every consumption; does not forget gdn_rows_src
     void gdn_gather_clear() {
         gdn_gather_node  = nullptr;
@@ -1836,6 +1876,7 @@ struct ggml_backend_cuda_context {
     }
     void gdn_gather_reset_graph() {
         gdn_gather_clear();
+        gdn_rep_gather_clear();
         gdn_rows_src = nullptr;
     }
     void gdn_gather_free() {

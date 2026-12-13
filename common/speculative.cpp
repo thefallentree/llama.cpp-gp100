@@ -248,6 +248,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // positive when an all-SWA drafter only needs the trailing window of target features
+    virtual int32_t get_swa_bound() const { return 0; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1152,9 +1155,13 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            // Enable SWA tail bound for all all-SWA DFlash models (e.g. Qwen4 DFlash2 with 2048-token SWA ring),
+            // skipping redundant prefill injection outside the SWA window and allowing 3-node RoCE prefill to run
+            // only the trailing <= swa_bound tokens locally. Kill-switch: LLAMA_DFLASH_SWA_BOUND=0.
+            static const bool swa_bound_env = getenv("LLAMA_DFLASH_SWA_BOUND") == nullptr || atoi(getenv("LLAMA_DFLASH_SWA_BOUND")) != 0;
+            const bool is_all_swa = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+            const bool is_swa_bounded = swa_bound_env && is_all_swa;
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
@@ -1199,6 +1206,23 @@ protected:
         // turn on extraction of the target layers' input embeddings
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+        }
+        {
+            // Optional GGUF metadata override for hyper-connection target feature source (e.g. "mean" vs "attn_mix")
+            int32_t feat_src = 0; // auto (defaults to attn_mix on qwen4exp)
+            char src_buf[64] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target.feature_source", src_buf, sizeof(src_buf)) >= 0) {
+                if (std::strcmp(src_buf, "mean") == 0) {
+                    feat_src = 2;
+                } else if (std::strcmp(src_buf, "attn_mix") == 0 || std::strcmp(src_buf, "attn_in_next") == 0) {
+                    feat_src = 1;
+                } else if (std::strcmp(src_buf, "ple_mean") == 0) {
+                    feat_src = 3;
+                } else if (std::strcmp(src_buf, "stream0") == 0) {
+                    feat_src = 4;
+                }
+            }
+            llama_set_embeddings_layer_inp_source(ctx_tgt, feat_src);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1534,6 +1558,10 @@ public:
 
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
+    }
+
+    int32_t get_swa_bound() const override {
+        return swa_bound;
     }
 };
 
@@ -1907,6 +1935,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        // Launch-ahead (LLAMA_SPEC_AHEAD=1, kill-switch LLAMA_SPEC_AHEAD_DFLASH=0):
+        // ctx_dft's single-pass block decode is already in flight on the GPU and makes no further
+        // graph allocations in this draft() call, so firing launch_hook() here overlaps ctx_tgt's
+        // decode_prepare (CPU batch/mctx/cudaGraphLaunch behind k_in_gate) with DFlash2's GPU pass
+        // with zero deadlock risk. When adaptive p_cum truncation is active (params.p_cum > 0), skip
+        // fixed-width launch-ahead by default (unless LLAMA_SPEC_AHEAD_DFLASH=2) so truncated buckets
+        // verify at their smaller T rather than padding up to n_max+1.
+        static const int dflash_ahead = getenv("LLAMA_SPEC_AHEAD_DFLASH") == nullptr ? 1 : atoi(getenv("LLAMA_SPEC_AHEAD_DFLASH"));
+        if (launch_hook && (dflash_ahead >= 2 || (dflash_ahead == 1 && params.p_cum <= 0.0f))) {
+            launch_hook();
+        }
+
+        static const bool len_buckets_env = getenv("LLAMA_DFLASH2_LEN_BUCKETS") == nullptr || atoi(getenv("LLAMA_DFLASH2_LEN_BUCKETS")) != 0;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1915,6 +1957,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t beg            = i_block_beg[seq_id];
             const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t n_draft        = n_block_tokens - 1;
 
             auto & result = *dp.result;
 
@@ -1922,7 +1965,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
+            const bool sample = params.probabilistic && dp.result_q && dp.temp > 0.0f;
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -1937,6 +1980,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<int32_t> sorted_idx;
 
             int32_t predecessor = 0;
+            double  cum_p       = 1.0;
+            const bool    use_buckets = params.p_cum > 0.0f && len_buckets_env;
+            const int32_t min_floor   = std::min(n_draft, std::max(params.n_min, use_buckets ? 2 : 1));
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
@@ -1944,7 +1990,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || params.p_cum > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1952,7 +1998,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1976,7 +2022,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             break;
                         }
                     }
-
+                }
+                if (params.p_cum > 0.0f) {
+                    cum_p *= (double) probs[predecessor];
+                    if ((int32_t) result.size() >= min_floor && cum_p < (double) params.p_cum) {
+                        break;
+                    }
+                }
+                if (sample) {
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1984,6 +2037,35 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            if (use_buckets && !result.empty()) {
+                const int32_t sz = (int32_t) result.size();
+                const int32_t lo = std::min(n_draft, std::max(0, params.n_min));
+                int32_t bucket = lo;
+                if (n_draft >= 6) {
+                    const int32_t bs[3] = { 2, 4, n_draft };
+                    for (int32_t b : bs) {
+                        if (b <= sz && b >= lo) {
+                            bucket = b;
+                        }
+                    }
+                } else if (n_draft >= 3) {
+                    const int32_t bs[2] = { 2, n_draft };
+                    for (int32_t b : bs) {
+                        if (b <= sz && b >= lo) {
+                            bucket = b;
+                        }
+                    }
+                } else {
+                    bucket = sz >= n_draft ? n_draft : lo;
+                }
+                if (bucket < sz) {
+                    result.resize((size_t) bucket);
+                    if (sample && dp.result_q->size() > (size_t) bucket) {
+                        dp.result_q->resize((size_t) bucket);
+                    }
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -4370,15 +4452,30 @@ int32_t common_speculative_n_max_ahead(const common_speculative * spec) {
         return n_max;
     }
 
-    // only the MTP drafter calls the launch hook (draft_impl, after its first decode): the window launched there
-    // verifies its draft, so it needs its rows, not those of a longer n-gram draft (which never reaches the hook)
+    // MTP and DFlash2 call the launch hook (after their decode is in flight): the window launched there
+    // verifies their draft, so it needs their rows, not those of a longer n-gram draft (which never reaches the hook)
+    static const bool dflash_ahead = getenv("LLAMA_SPEC_AHEAD_DFLASH") == nullptr || atoi(getenv("LLAMA_SPEC_AHEAD_DFLASH")) != 0;
     for (const auto & impl : spec->impls) {
-        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                (dflash_ahead && impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)) {
             n_max = std::max(n_max, std::max(0, impl->n_max));
         }
     }
 
     return n_max > 0 ? n_max : common_speculative_n_max(spec);
+}
+
+int32_t common_speculative_swa_bound(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return 0;
+    }
+
+    int32_t bound = 0;
+    for (const auto & impl : spec->impls) {
+        bound = std::max(bound, impl->get_swa_bound());
+    }
+
+    return bound;
 }
 
 void common_speculative_set_launch_hook(common_speculative * spec, std::function<void()> hook) {

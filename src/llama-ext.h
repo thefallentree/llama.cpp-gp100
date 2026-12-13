@@ -224,6 +224,11 @@ LLAMA_API void llama_set_disallow_graph_alloc(struct llama_context * ctx, bool v
 // does not sit on a geometric KV / k-pool bucket boundary.
 LLAMA_API bool llama_has_warm_draft_slot(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next);
 
+// Selects the target layer_inp tap source for architectures with multi-stream hyper-connections (e.g. qwen4exp):
+// 0 = auto (attn_mix for qwen4exp), 1 = attn_mix (attn_in_next), 2 = mean (pre-PLE hc_stream_mean),
+// 3 = ple_mean (post-PLE hc_stream_mean), 4 = stream0. Overridden by LLAMA_QWEN4_DFLASH_TAP env var.
+LLAMA_API void llama_set_embeddings_layer_inp_source(struct llama_context * ctx, int32_t source);
+
 // DeepSeek-V4.1 exact long-prompt layer skip. Tells the context that the prompt of seq_id ends at pos_end (the position
 // after its last token): a ubatch of that sequence that has no output and lies wholly before pos_end minus the returned
 // number of rows only runs the layers up to the last compressed-stream source (and of that one only what it publishes

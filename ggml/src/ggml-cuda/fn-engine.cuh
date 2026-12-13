@@ -148,3 +148,11 @@ void ggml_cuda_fn_ar_epilogue(ggml_backend_cuda_context & ctx, const ggml_tensor
 
 // Materialize any deferred moe_weighted_reduction (+ trailing ADD) if fn_ar_hc did not consume it (W3-K2B).
 void ggml_cuda_flush_ar_wred(ggml_backend_cuda_context & ctx);
+
+// W4-K3 + W5-K2 (GGML_CUDA_FN_DFLASH2=1): fused DFlash2 dynamic depthwise conv (1-part side=0 & 2-part split side=1),
+// selector lattice score_run (11-16 ops -> 1), and standalone hc_stream_mean (when not fused inside fn_ar_hc).
+int  ggml_cuda_fn_dflash2_conv(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+bool ggml_cuda_fn_dflash2_conv_split_deps(const ggml_cgraph * cgraph, int i, ggml_tensor ** dyn_root, ggml_tensor ** base_root, ggml_tensor ** result);
+int  ggml_cuda_fn_dflash2_conv_finish(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int  ggml_cuda_fn_dflash2_selector_score(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+int  ggml_cuda_fn_hc_stream_mean(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

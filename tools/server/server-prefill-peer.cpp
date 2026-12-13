@@ -669,10 +669,14 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         return false;
     };
 
+    // All-SWA drafters (e.g. DFlash2) populate their SWA ring during the initiator's local tail
+    // (the target layers it taps span multiple pipeline stages, so peers skip drafter catch-up).
+    const bool skip_dft = common_speculative_swa_bound(spec) > 0;
+
     // the drafter's pending row and deferred rows as they are here, so the last stage's catch-up starts from them.
     // When clear_existing is true (partial-cache bypass), start from an empty speculative state at pos 0.
     std::vector<uint8_t> spec_in;
-    if (spec && !clear_existing) {
+    if (spec && !skip_dft && !clear_existing) {
         common_speculative_catchup_join(spec);
         common_speculative_get_state(spec, seq_id, spec_in);
     }
@@ -729,6 +733,8 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
             common_speculative_catchup_join(spec);
             common_speculative_set_state(spec, seq_id, {});
         }
+    } else if (skip_dft && ctx_dft) {
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
     }
     if (progress) {
         progress->n_total.store(n_split, std::memory_order_relaxed);
@@ -1063,6 +1069,10 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
     const int32_t il_hi = n_st > 1 ? stages[1].layer_begin : -1;
     const bool    last  = n_st == 1;
 
+    // All-SWA drafters (e.g. DFlash2) skip peer drafter catch-up; initiator populates its SWA ring on the local tail.
+    const bool skip_dft = common_speculative_swa_bound(spec) > 0;
+    const bool run_dft  = last && !skip_dft;
+
     // an empty memory, as on the head (wait for any background drafter catch-up before clearing/loading state)
     if (spec) {
         common_speculative_catchup_join(spec);
@@ -1071,7 +1081,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
     if (ctx_dft) {
         llama_memory_clear(llama_get_memory(ctx_dft), true);
     }
-    if (spec && last) {
+    if (spec && run_dft) {
         common_speculative_set_state(spec, seq_id, spec_in);
     }
 
@@ -1106,7 +1116,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
         progress->n_done.store(0, std::memory_order_relaxed);
     }
 
-    LOG_WRN("prefill-peer: %d tokens, layers [%d, %d) here%s, checkpoint at %d (t=%" PRId64 ")\n", n_split, il_lo, il_hi, last ? " + the drafter" : "", n_ckpt, wall_ms());
+    LOG_WRN("prefill-peer: %d tokens, layers [%d, %d) here%s, checkpoint at %d (t=%" PRId64 ")\n", n_split, il_lo, il_hi, run_dft ? " + the drafter" : "", n_ckpt, wall_ms());
 
     llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
     llama_set_layer_range(ctx_tgt, il_lo, il_hi);
@@ -1132,7 +1142,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
     }
     const int n_slots = nextn_slots();
     // WP10: the last stage's drafter catch-up overlaps the next ubatch when the rows are double-buffered
-    const bool catchup_async = last && spec != nullptr && common_speculative_catchup_async(spec) &&
+    const bool catchup_async = run_dft && spec != nullptr && common_speculative_catchup_async(spec) &&
                                llama_get_embeddings_nextn_slots(ctx_tgt) >= 2 && n_slots >= 2;
 
     const double t0 = now_ms();
@@ -1241,7 +1251,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             // the state before this ubatch: what the local path's checkpoint here holds of these layers
             const double tk = now_ms();
             snapshot_partial(ctx_tgt, seq_id, il_lo, il_hi, own.ck_data);
-            if (last) {
+            if (run_dft) {
                 if (ctx_dft) {
                     own.ck_dft.resize(llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                     own.ck_dft.resize(llama_state_seq_get_data_ext(ctx_dft, own.ck_dft.data(), own.ck_dft.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -1297,21 +1307,23 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
             continue;
         }
         const double td = now_ms();
-        if (spec && catchup_async && !u.embd) {
-            const float * h = llama_get_embeddings_nextn(ctx_tgt); // waits for the ubatch: its rows are on the host
-            if (common_speculative_process_async(spec, batch, h) < 0) {
+        if (run_dft) {
+            if (spec && catchup_async && !u.embd) {
+                const float * h = llama_get_embeddings_nextn(ctx_tgt); // waits for the ubatch: its rows are on the host
+                if (common_speculative_process_async(spec, batch, h) < 0) {
+                    ok = false;
+                    err = "drafter catch-up failed";
+                    break;
+                }
+            } else if (spec && !common_speculative_process(spec, batch)) {
                 ok = false;
                 err = "drafter catch-up failed";
                 break;
             }
-        } else if (spec && !common_speculative_process(spec, batch)) {
-            ok = false;
-            err = "drafter catch-up failed";
-            break;
-        }
-        if (u.embd && ctx_dft) {
-            // the next message may write the nextn slot the drafter reads here (no catch-up job counts this one)
-            llama_synchronize(ctx_dft);
+            if (u.embd && ctx_dft) {
+                // the next message may write the nextn slot the drafter reads here (no catch-up job counts this one)
+                llama_synchronize(ctx_dft);
+            }
         }
         if (progress) {
             progress->n_done.store(pos0 + n, std::memory_order_relaxed);
@@ -1370,7 +1382,7 @@ void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_
         own.data.resize(llama_state_seq_get_data_layers(ctx_tgt, own.data.data(), own.data.size(), seq_id, il_lo, il_hi));
         own.st_dft.clear();
         own.st_spec.clear();
-        if (last) {
+        if (run_dft) {
             if (ctx_dft) {
                 own.st_dft.resize(llama_state_seq_get_size_ext(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));
                 own.st_dft.resize(llama_state_seq_get_data_ext(ctx_dft, own.st_dft.data(), own.st_dft.size(), seq_id, LLAMA_STATE_SEQ_FLAGS_NONE));

@@ -535,6 +535,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_draft_head_weight("blk\\.\\d*\\.nextn\\.shared_head_head\\.weight");
     // the draft chain's constants (llama_context::draft_chain_init): a row of each per device
     static const std::regex pattern_draft_chain_dev("draft_chain_(eye|off)");
+    // DFlash2 distributed top-k gather constants (llama_context::dflash2_gather_init): top_k rows per device
+    static const std::regex pattern_dflash2_gather_dev("dflash2_gather_(eye|off)");
 
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
@@ -767,6 +769,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(by_vocab ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
         if (std::regex_match(tensor_name, pattern_draft_chain_dev)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+        }
+        if (std::regex_match(tensor_name, pattern_dflash2_gather_dev)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {

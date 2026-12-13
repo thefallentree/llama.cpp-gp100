@@ -117,7 +117,13 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+static void build_dflash2_selector(
+        llm_graph_context & g,
+        const llama_model & model,
+        ggml_tensor * tokens,
+        ggml_tensor * embd_pred,
+        const llm_graph_params & params,
+        bool skip_pos0) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -129,36 +135,74 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
+    GGML_ASSERT(!skip_pos0 || (n_blocks == 1 && n_tokens > 1));
+    const int64_t n_pred_tokens = skip_pos0 ? (n_tokens - 1) : n_tokens;
+    const int64_t pos_off       = skip_pos0 ? 1 : 0;
+    GGML_ASSERT(res->t_logits->ne[1] == n_pred_tokens);
     if (!tokens) {
         return;
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
+    const int64_t pred_per_block   = n_pred_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    ggml_tensor * candidates = nullptr;
+    ggml_tensor * unary      = nullptr;
+    if (params.dflash2_gather.eye != nullptr && params.dflash2_gather.off != nullptr) {
+        // Vocab-sharded Meta output.weight (SPLIT_AXIS_1 -> logits SPLIT_AXIS_0):
+        // each shard takes its local top_k, adds its shard vocab offset, AllReduces the
+        // [k_tot, 2*n_pred_tokens] (vals, ids) pairs via eye, and selects global top_k on MIRRORED.
+        ggml_tensor * eye = params.dflash2_gather.eye;
+        ggml_tensor * off = params.dflash2_gather.off;
+        const int64_t k_tot = eye->ne[0];
 
-    // Everything below indexes [.., tokens_per_block, n_blocks]: the block
+        ggml_tensor * top = ggml_top_k(ctx0, res->t_logits, (int) k_tot);
+        ggml_set_name(top, "preselect_ids_dflash2");
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_pred_tokens);
+        ggml_tensor * vals_3d     = ggml_get_rows(ctx0, logits_rows, top);
+        ggml_tensor * vals_2d     = ggml_reshape_2d(ctx0, vals_3d, k_tot, n_pred_tokens);
+        ggml_tensor * idx_2d      = ggml_add(ctx0, ggml_cast(ctx0, top, GGML_TYPE_F32), off);
+        ggml_tensor * pair        = ggml_concat(ctx0, vals_2d, idx_2d, 1);
+        ggml_tensor * all         = ggml_mul_mat(ctx0, eye, pair);
+        g.cb(all, "dflash2_gather_pairs", -1);
+
+        ggml_tensor * all_vals = ggml_view_2d(ctx0, all, k_tot, n_pred_tokens, all->nb[1], 0);
+        ggml_tensor * all_ids  = ggml_view_2d(ctx0, all, k_tot, n_pred_tokens, all->nb[1], (size_t) n_pred_tokens * all->nb[1]);
+
+        ggml_tensor * pick   = ggml_top_k(ctx0, all_vals, (int) top_k);
+        unary = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, all_vals, 1, k_tot, n_pred_tokens), pick),
+                top_k, n_pred_tokens);
+        ggml_tensor * cand_f = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, all_ids, 1, k_tot, n_pred_tokens), pick),
+                top_k, n_pred_tokens);
+        candidates = ggml_cast(ctx0, cand_f, GGML_TYPE_I32);
+    } else {
+        candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_pred_tokens);
+        unary       = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_pred_tokens);
+    }
+    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, embd_pred);
+
+    // Everything below indexes [.., pred_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, tokens_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, tokens_per_block, n_blocks);
-    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  tokens_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, pred_per_block, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, pred_per_block, n_blocks);
+    ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  pred_per_block, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run
     // of positions has no internal dependency and scores in one batched matmul
     auto score_run = [&](int64_t beg_pos, int64_t n_pos, ggml_tensor * pred_ids) {
+        const int64_t idx = beg_pos - pos_off;
         ggml_tensor * cand_run = ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_pos, n_blocks,
-                    cand_blk->nb[1], cand_blk->nb[2], beg_pos * cand_blk->nb[1]));
+                    cand_blk->nb[1], cand_blk->nb[2], idx * cand_blk->nb[1]));
         ggml_tensor * unary_run = ggml_cont(ctx0, ggml_view_3d(ctx0, unary_blk, top_k, n_pos, n_blocks,
-                    unary_blk->nb[1], unary_blk->nb[2], beg_pos * unary_blk->nb[1]));
+                    unary_blk->nb[1], unary_blk->nb[2], idx * unary_blk->nb[1]));
         ggml_tensor * gate_run = ggml_cont(ctx0, ggml_view_3d(ctx0, gate_blk, rank, n_pos, n_blocks,
-                    gate_blk->nb[1], gate_blk->nb[2], beg_pos * gate_blk->nb[1]));
+                    gate_blk->nb[1], gate_blk->nb[2], idx * gate_blk->nb[1]));
 
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
@@ -204,7 +248,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     if (block_size > 2) {
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
                 ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
-                        cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
+                        cand_blk->nb[1], cand_blk->nb[2], (1 - pos_off) * cand_blk->nb[1])),
                 top_k * (block_size - 2) * n_blocks);
         packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
     }
@@ -225,7 +269,16 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
-    build_logits(cur);
+    // W5-S1 (LLAMA_DFLASH2_SKIP_POS0=1, kill-switch =0): pos 0 is the anchor token whose logits
+    // and selector row are never read (packed row 0 is always zero). Crop pos 0 before lm_head,
+    // top_k, dflash2_gather, and selector_hidden whenever n_blocks == 1 && n_tokens > 1 && n_outputs == 0.
+    static const bool skip_pos0_env = getenv("LLAMA_DFLASH2_SKIP_POS0") == nullptr || atoi(getenv("LLAMA_DFLASH2_SKIP_POS0")) != 0;
+    const bool skip_pos0 = skip_pos0_env && ubatch.n_seqs_unq == 1 && n_tokens > 1 && n_outputs == 0 && cur != nullptr;
+    ggml_tensor * cur_pred = skip_pos0
+            ? ggml_view_2d(ctx0, cur, n_embd, n_tokens - 1, cur->nb[1], cur->nb[1])
+            : cur;
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    build_logits(cur_pred);
+
+    build_dflash2_selector(*this, model, inp_tokens, cur_pred, params, skip_pos0);
 }

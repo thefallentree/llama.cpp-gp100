@@ -17,3 +17,6 @@ int ggml_cuda_fn_moe_hot(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgr
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
+// flush any deferred W4-K2 rs_replay GET_ROWS (spk, spv, spgb) that were not piggybacked onto ssm_conv_state
+void ggml_cuda_flush_gdn_rep_gather(ggml_backend_cuda_context & ctx);

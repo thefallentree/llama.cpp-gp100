@@ -126,6 +126,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_source(int32_t source);
     void set_embeddings_layer_inp_dev(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
@@ -606,7 +607,16 @@ private:
     // the residual rows of the ubatches that start past layer 0 (llama_set_hc_input)
     llama_hc_input hc_in;
 
+    // DFlash2 distributed top-k gather constants on vocab-sharded Meta output.weight
+    struct dflash2_gather_t {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * eye = nullptr; // F32 [top_k*n_shards, top_k*n_shards], SPLIT_AXIS_0
+        ggml_tensor * off = nullptr; // F32 [top_k*n_shards], SPLIT_AXIS_0
+    } dflash2_gather;
+
     void draft_chain_init();
+    void dflash2_gather_init();
 
 public:
     bool draft_chain_available() const { return draft_chain.tok[0] != nullptr; }

@@ -11,7 +11,17 @@
 //                                and FP32 per-block (amax, sum) activation records.
 // Gated by GGML_CUDA_FN_MOE_KQ (default ON). Zero extra VRAM (reuses ctx.a16_cache_mem).
 
+// W4-K4: Deduplicated unique-expert group for n = 2..8 MoE decode/verify windows (up to 8 pairs packed in 16 B).
+struct alignas(16) fn_moe_kq_group {
+    int32_t  e;        // expert id (-2 for empty, <0 for skip)
+    uint32_t n_m;      // 1..8 active (token, slot) pairs sharing expert e
+    uint32_t pairs_lo; // pairs 0..3 packed as 4 x uint8_t
+    uint32_t pairs_hi; // pairs 4..7 packed as 4 x uint8_t
+};
+
 bool ggml_cuda_fn_moe_kq_enabled();
+bool ggml_cuda_fn_moe_kq_dedup_enabled();
+bool ggml_cuda_fn_moe_kq_batch_up_enabled();
 
 bool ggml_cuda_fn_moe_kq_up_matches(
         const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu,

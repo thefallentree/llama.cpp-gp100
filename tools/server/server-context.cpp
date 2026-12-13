@@ -5414,10 +5414,20 @@ private:
                         // the peers learn the real prompt end from the negative n_ckpt (their layer-skip tail).
                         // LLAMA_PREFILL_PEER_CUT=0: the whole prompt but 4 tokens through the pipeline, no checkpoint
                         static const bool peer_cut = getenv("LLAMA_PREFILL_PEER_CUT") == nullptr || atoi(getenv("LLAMA_PREFILL_PEER_CUT")) != 0;
-                        const bool    cut    = !want_ckpt && peer_cut && params_base.n_ctx_checkpoints > 0;
-                        const int32_t n_send = cut ? n_ckpt : n_split;
-                        const int32_t ck_arg = cut ? -(n_prompt - n_ckpt) : (want_ckpt ? n_ckpt : -1);
-                        if (peer_ub > 0 && n_ckpt >= 2*peer_ub) {
+                        // All-SWA drafters (e.g. DFlash2) need hidden states from target layers split across
+                        // different pipeline stages: stop peer prefill >= swa_bound + 4 tokens before prompt end,
+                        // skip peer checkpointing (would hold empty ctx_dft), and decode the final <= swa_bound + 4
+                        // tokens locally through all layers so DFlash2's SWA ring & local checkpoints are populated.
+                        const int32_t swa_bound = common_speculative_swa_bound(spec.get());
+                        const bool    swa_tail  = swa_bound > 0;
+                        const bool    cut       = !swa_tail && !want_ckpt && peer_cut && params_base.n_ctx_checkpoints > 0;
+                        const int32_t n_send    = swa_tail
+                                ? img_floor(std::max<int32_t>(0, n_prompt - (swa_bound + 4)))
+                                : (cut ? n_ckpt : n_split);
+                        const int32_t ck_arg    = swa_tail
+                                ? -(n_prompt - n_send)
+                                : (cut ? -(n_prompt - n_ckpt) : (want_ckpt ? n_ckpt : -1));
+                        if (peer_ub > 0 && n_ckpt >= 2*peer_ub && n_send >= 2*peer_ub) {
                             std::vector<llama_token> toks(n_send);
                             for (int32_t i = 0; i < n_send; ++i) {
                                 toks[i] = input_tokens[i];

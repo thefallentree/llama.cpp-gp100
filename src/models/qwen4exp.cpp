@@ -734,15 +734,83 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // Resolve Qwen4Exp DFlash layer_inp tap source:
+    // RadixArk/Qwen4-35B-A3B-Dflash2 was trained on attn_mix.cur (the mixed single-stream input entering layer il,
+    // after PLE + build_hc_mix, matching vLLM VLLM_QWEN4_AUX_TAP=attn_in_next / llama.cpp PRs #33695/#33879).
+    // Override with LLAMA_QWEN4_DFLASH_TAP=auto|attn_mix|mean|ple_mean|stream0 (default auto -> attn_mix, unless
+    // the draft GGUF sets dflash.target.feature_source = "mean").
+    enum qwen4_layer_inp_tap {
+        TAP_ATTN_MIX = 1,
+        TAP_MEAN     = 2,
+        TAP_PLE_MEAN = 3,
+        TAP_STREAM0  = 4,
+    };
+    const auto resolve_tap = [&]() -> qwen4_layer_inp_tap {
+        if (const char * env = getenv("LLAMA_QWEN4_DFLASH_TAP")) {
+            const std::string s(env);
+            if (s == "mean") {
+                return TAP_MEAN;
+            }
+            if (s == "attn_mix" || s == "attn_in_next") {
+                return TAP_ATTN_MIX;
+            }
+            if (s == "ple_mean") {
+                return TAP_PLE_MEAN;
+            }
+            if (s == "stream0") {
+                return TAP_STREAM0;
+            }
+        }
+        switch (cparams.embeddings_layer_inp_source) {
+            case TAP_MEAN:     return TAP_MEAN;
+            case TAP_PLE_MEAN: return TAP_PLE_MEAN;
+            case TAP_STREAM0:  return TAP_STREAM0;
+            case TAP_ATTN_MIX:
+            default:           return TAP_ATTN_MIX;
+        }
+    };
+    const qwen4_layer_inp_tap layer_inp_tap = resolve_tap();
+    {
+        bool any_layer_inp = false;
+        for (int il = il_begin; il < il_end; ++il) {
+            if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+                any_layer_inp = true;
+                break;
+            }
+        }
+        static int logged_tap = 0;
+        if (any_layer_inp && logged_tap != (int) layer_inp_tap) {
+            logged_tap = (int) layer_inp_tap;
+            const char * tap_name =
+                layer_inp_tap == TAP_ATTN_MIX ? "attn_mix" :
+                layer_inp_tap == TAP_MEAN     ? "mean"     :
+                layer_inp_tap == TAP_PLE_MEAN ? "ple_mean" : "stream0";
+            LLAMA_LOG_INFO("%s: qwen4exp DFlash layer_inp tap = %s (cparams=%d, env=%s)\n",
+                    __func__, tap_name, (int) cparams.embeddings_layer_inp_source,
+                    getenv("LLAMA_QWEN4_DFLASH_TAP") ? getenv("LLAMA_QWEN4_DFLASH_TAP") : "<unset>");
+        }
+    }
+
     for (int il = il_begin; il < il_end; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (want_layer_inp && layer_inp_tap == TAP_MEAN) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        } else if (want_layer_inp && layer_inp_tap == TAP_STREAM0) {
+            res->t_layer_inp[il] = ggml_cont(ctx0, ggml_view_2d(ctx0, res_hc, n_embd, res_hc->ne[2], res_hc->nb[2], 0));
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+        }
+
+        if (want_layer_inp && layer_inp_tap == TAP_PLE_MEAN) {
+            res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
         hc_mix attn_mix = build_hc_mix(res_hc,
@@ -753,6 +821,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+
+        if (want_layer_inp && layer_inp_tap == TAP_ATTN_MIX) {
+            // Tap the mixed single-stream attention input directly (keeps "hc_mixed-il" name intact
+            // for backend fusion and avoids breaking fn_ar_hc with an extra hc_stream_mean).
+            res->t_layer_inp[il] = cur;
+        }
 
         ggml_build_forward_expand(gf, cur);
 

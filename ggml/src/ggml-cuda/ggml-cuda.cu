@@ -1336,8 +1336,8 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
     ggml_cuda_set_device(device);
-    CUDA_CHECK(cudaMalloc((void **) &w3_sync_mem, 256));
-    CUDA_CHECK(cudaMemset(w3_sync_mem, 0, 256));
+    CUDA_CHECK(cudaMalloc((void **) &w3_sync_mem, 2048));
+    CUDA_CHECK(cudaMemset(w3_sync_mem, 0, 2048));
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -4643,9 +4643,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
         case GGML_OP_TOP_K:
+            ctx.w4_moe_grp_clear();
             ggml_cuda_op_top_k(ctx, dst);
             break;
         case GGML_OP_ARGSORT:
+            ctx.w4_moe_grp_clear();
             ggml_cuda_op_argsort(ctx, dst);
             break;
         case GGML_OP_FLASH_ATTN_EXT:
@@ -5183,6 +5185,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     FN_PROF_T(t_sy0);
     GGML_ASSERT(!cuda_ctx->in_gate_pending && "synchronize while a window waits for its inputs (fire first)");
+    ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
     ggml_cuda_flush_ar_wred(*cuda_ctx);
     ggml_cuda_in_flush(*cuda_ctx);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
@@ -5716,6 +5719,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // cold experts of a hot/cold MoE layer on the host: rings the doorbell before the triple's first node
                 const bool moe_host = ggml_cuda_moe_host_begin(*cuda_ctx, cgraph, i);
 
+                if (cuda_ctx->gdn_rep_gather_n > 0 && node->op == GGML_OP_GATED_DELTA_NET) {
+                    ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
+                }
+
                 int nodes_to_skip = moe_host ? ggml_cuda_fn_moe(cuda_ctx, cgraph, i) : ggml_cuda_fn_moe_hot(cuda_ctx, cgraph, i);
                 if (nodes_to_skip == 0 && !moe_host && !ggml_cuda_fusion_disabled()) {
                     nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i, allow_defer);
@@ -5818,6 +5825,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
 
+            ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
@@ -6020,6 +6028,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         cuda_ctx->gdn_gather_clear();
     }
     cuda_ctx->mmid16_cache_clear();
+    cuda_ctx->w4_moe_grp_clear();
+    cuda_ctx->gdn_rep_gather_clear();
+    cuda_ctx->fn_dflash2_conv_clear();
     if (!cuda_ctx->window_active) {
         // within a window the graphs are the parts of one graph, and an AllReduce epilogue leaves activations for
         // the part that follows it
@@ -7646,6 +7657,8 @@ static void ggml_backend_cuda_comm_window_begin(void * comm_ctx_v, bool capture)
         cuda_ctx->window_needs_ec = false;
         cuda_ctx->fn_act_clear();
         cuda_ctx->gdn_gather_reset_graph();
+        cuda_ctx->w4_moe_grp_clear();
+        cuda_ctx->fn_dflash2_conv_clear();
         cuda_ctx->fn_ar_wred_clear();
         if (!(capture && gate)) {
             ggml_cuda_in_flush(*cuda_ctx);
@@ -7685,7 +7698,8 @@ static void * ggml_backend_cuda_comm_window_end(void * comm_ctx_v) {
         for (ggml_backend_t backend : comm_ctx->backends) {
             ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
             ggml_cuda_set_device(cuda_ctx->device);
-            ggml_cuda_flush_ar_wred(*cuda_ctx);
+            ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
+    ggml_cuda_flush_ar_wred(*cuda_ctx);
             cudaGraph_t     graph = nullptr;
             cudaGraphExec_t exec  = nullptr;
             if (cuda_ctx->fn_dbg != nullptr) {
@@ -7714,8 +7728,9 @@ static void * ggml_backend_cuda_comm_window_end(void * comm_ctx_v) {
     ggml_cuda_capturing = false;
     for (ggml_backend_t backend : comm_ctx->backends) {
         ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-        if (cuda_ctx->fn_ar_wred_dst != nullptr) {
+        if (cuda_ctx->fn_ar_wred_dst != nullptr || cuda_ctx->gdn_rep_gather_n > 0) {
             ggml_cuda_set_device(cuda_ctx->device);
+            ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
             ggml_cuda_flush_ar_wred(*cuda_ctx);
         }
         cuda_ctx->window_active = false;

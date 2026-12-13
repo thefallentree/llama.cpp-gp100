@@ -247,6 +247,7 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+    cparams.embeddings_layer_inp_source = 0;
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
@@ -693,6 +694,9 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // Must run before sched_reserve() so DFlash2's worst-case reserve graph uses the sharded top-k path on Meta
+        dflash2_gather_init();
+
         sched_reserve();
 
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
@@ -887,6 +891,116 @@ extern "C" {
     // ggml-backend-impl.h: the layout of a tensor in a meta buffer
     GGML_API enum ggml_backend_meta_split_axis ggml_backend_meta_tensor_split_axis(const struct ggml_tensor * tensor);
     GGML_API size_t ggml_backend_meta_tensor_shards(const struct ggml_tensor * tensor, int64_t * ne, size_t n_max);
+}
+
+void llama_context::dflash2_gather_init() {
+    const auto & hparams = model.hparams;
+    if (model.arch != LLM_ARCH_DFLASH || hparams.dflash_selector_top_k == 0) {
+        return;
+    }
+    static const bool enabled = getenv("LLAMA_DFLASH2_SHARD_TOPK") == nullptr || atoi(getenv("LLAMA_DFLASH2_SHARD_TOPK")) != 0;
+    if (!enabled) {
+        return;
+    }
+
+    const ggml_tensor * lm_head = model.output ? model.output : (cparams.ctx_other ? cparams.ctx_other->get_model().output : nullptr);
+    if (lm_head == nullptr || ggml_backend_meta_tensor_split_axis(lm_head) != GGML_BACKEND_SPLIT_AXIS_1) {
+        return;
+    }
+
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        if (cparams.ctx_other) {
+            dev = cparams.ctx_other->get_model().dev_output();
+        }
+    }
+    ggml_backend_buffer_type_t buft = (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META)
+            ? ggml_backend_dev_buffer_type(dev) : nullptr;
+    if (buft == nullptr) {
+        return;
+    }
+
+    int64_t shard_ne[16] = {};
+    const size_t n_shards_all = ggml_backend_meta_tensor_shards(lm_head, shard_ne, 16);
+    size_t n_shards = 0;
+    int64_t shard_size = 0;
+    bool equal_shards = true;
+    for (size_t j = 0; j < n_shards_all; ++j) {
+        if (shard_ne[j] > 0) {
+            if (n_shards == 0) {
+                shard_size = shard_ne[j];
+            } else if (shard_ne[j] != shard_size) {
+                equal_shards = false;
+            }
+            n_shards++;
+        }
+    }
+    if (n_shards <= 1 || !equal_shards) {
+        return;
+    }
+
+    const int64_t top_k = (int64_t) hparams.dflash_selector_top_k;
+    const int64_t k_tot = top_k * (int64_t) n_shards;
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    dflash2_gather.ctx.reset(ggml_init(ip));
+    dflash2_gather.eye = ggml_new_tensor_2d(dflash2_gather.ctx.get(), GGML_TYPE_F32, k_tot, k_tot);
+    ggml_set_name(dflash2_gather.eye, "dflash2_gather_eye");
+    dflash2_gather.off = ggml_new_tensor_1d(dflash2_gather.ctx.get(), GGML_TYPE_F32, k_tot);
+    ggml_set_name(dflash2_gather.off, "dflash2_gather_off");
+
+    dflash2_gather.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dflash2_gather.ctx.get(), buft));
+    if (dflash2_gather.buf == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate DFlash2 distributed top-k gather buffer\n", __func__);
+        dflash2_gather.eye = nullptr;
+        dflash2_gather.off = nullptr;
+        dflash2_gather.ctx.reset();
+        return;
+    }
+
+    // Verify the allocated gather tensors split cleanly into top_k rows per active shard
+    int64_t off_ne[16] = {};
+    const size_t n_off_shards = ggml_backend_meta_tensor_shards(dflash2_gather.off, off_ne, 16);
+    bool off_ok = (n_off_shards == n_shards_all);
+    for (size_t j = 0; j < n_shards_all && off_ok; ++j) {
+        const int64_t expect = shard_ne[j] > 0 ? top_k : 0;
+        if (off_ne[j] != expect) {
+            off_ok = false;
+        }
+    }
+    if (!off_ok) {
+        LLAMA_LOG_WARN("%s: DFlash2 gather shard layout mismatch, disabling sharded top-k\n", __func__);
+        dflash2_gather.buf.reset();
+        dflash2_gather.eye = nullptr;
+        dflash2_gather.off = nullptr;
+        dflash2_gather.ctx.reset();
+        return;
+    }
+
+    std::vector<float> eye((size_t) k_tot * k_tot, 0.0f);
+    std::vector<float> off((size_t) k_tot, 0.0f);
+    for (int64_t i = 0; i < k_tot; ++i) {
+        eye[(size_t) i * k_tot + i] = 1.0f;
+    }
+    int64_t row = 0;
+    int64_t dst = 0;
+    for (size_t j = 0; j < n_shards_all; ++j) {
+        if (shard_ne[j] > 0) {
+            for (int64_t k = 0; k < top_k; ++k) {
+                off[(size_t) (dst + k)] = (float) row;
+            }
+            dst += top_k;
+            row += shard_ne[j];
+        }
+    }
+    ggml_backend_tensor_set(dflash2_gather.eye, eye.data(), 0, eye.size()*sizeof(float));
+    ggml_backend_tensor_set(dflash2_gather.off, off.data(), 0, off.size()*sizeof(float));
+    LLAMA_LOG_INFO("%s: DFlash2 distributed top-k gather enabled (top_k=%lld, n_shards=%zu, shard_vocab=%lld)\n",
+            __func__, (long long) top_k, n_shards, (long long) shard_size);
 }
 
 void llama_context::draft_chain_init() {
@@ -1751,6 +1865,16 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     }
 }
 
+void llama_context::set_embeddings_layer_inp_source(int32_t source) {
+    LLAMA_LOG_DEBUG("%s: source = %d\n", __func__, source);
+
+    if (cparams.embeddings_layer_inp_source != source) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_source = source;
+}
+
 void llama_context::set_embeddings_layer_inp_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -2429,17 +2553,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (slot < 0) {
-            // take a free slot, otherwise the least recently used one
-            slot = 0;
+            // take a free slot, otherwise evict the least recently used slot.
+            // LLAMA_GRAPH_SLOT_PROTECT=1 (default): prefer evicting cold/one-shot slots (n_compute < 2,
+            // e.g. unique short prompt prefills) before evicting any warm decode slot (n_compute >= 2).
+            static const bool protect_warm = getenv("LLAMA_GRAPH_SLOT_PROTECT") == nullptr || atoi(getenv("LLAMA_GRAPH_SLOT_PROTECT")) != 0;
+            int free_slot = -1;
+            int cold_lru  = -1;
+            int any_lru   = 0;
             for (int i = 0; i < (int) gf_slots.size(); ++i) {
                 if (!gf_slots[i].valid) {
-                    slot = i;
+                    free_slot = i;
                     break;
                 }
-                if (gf_slots[i].last_use < gf_slots[slot].last_use) {
-                    slot = i;
+                if (gf_slots[i].last_use < gf_slots[any_lru].last_use) {
+                    any_lru = i;
+                }
+                if (protect_warm && gf_slots[i].n_compute < 2) {
+                    if (cold_lru < 0 || gf_slots[i].last_use < gf_slots[cold_lru].last_use) {
+                        cold_lru = i;
+                    }
                 }
             }
+            slot = free_slot >= 0 ? free_slot : (cold_lru >= 0 ? cold_lru : any_lru);
         }
 
         gf_slots[slot].last_use = ++gf_slot_clock;
@@ -4327,6 +4462,8 @@ llm_graph_params llama_context::graph_params(
     params.chain.tok_embd = draft_chain.tok_embd;
     params.chain.eye      = draft_chain.eye;
     params.chain.off      = draft_chain.off;
+    params.dflash2_gather.eye = dflash2_gather.eye;
+    params.dflash2_gather.off = dflash2_gather.off;
     return params;
 }
 
@@ -6686,6 +6823,12 @@ void llama_set_disallow_graph_alloc(struct llama_context * ctx, bool value) {
 
 bool llama_has_warm_draft_slot(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next) {
     return ctx != nullptr && ctx->has_warm_draft_slot(seq_id, pos_next);
+}
+
+void llama_set_embeddings_layer_inp_source(struct llama_context * ctx, int32_t source) {
+    if (ctx) {
+        ctx->set_embeddings_layer_inp_source(source);
+    }
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

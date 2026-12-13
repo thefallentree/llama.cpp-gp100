@@ -2,6 +2,18 @@
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
 
+// Piggybacked rs_replay pending-input GET_ROWS (spk, spv, spgb) executed as extra CTAs of ssm_conv_state (W4-K2).
+struct ggml_cuda_ssm_conv_rep_gather {
+    const float *   src;
+    const int32_t * rows;
+    float *         dst;
+    int64_t         ne00;
+    int64_t         src_s1;    // elements
+    int64_t         dst_s1;    // elements
+    int             cta_begin;
+    int             cta_count;
+};
+
 // ssm_conv + silu on [window | x] without the concat: the d_conv - 1 window columns are read from the recurrent
 // state, x in place, and the last n_dst columns of [window | x] are stored back. strides in elements
 struct ggml_cuda_ssm_conv_state {
@@ -19,6 +31,10 @@ struct ggml_cuda_ssm_conv_state {
     int64_t         store_sj;
     int64_t         store_ss;
     int64_t         n_dst;
+    int             n_rep;
+    int             rep_ctas;
+    int             conv_blocks_y;
+    ggml_cuda_ssm_conv_rep_gather rep[3];
 };
 
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);

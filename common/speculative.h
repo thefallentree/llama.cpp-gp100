@@ -125,8 +125,11 @@ void common_speculative_draft(common_speculative * spec);
 // so that its host side runs while the draft computes. Drafters that do not decode never call it.
 void common_speculative_set_launch_hook(common_speculative * spec, std::function<void()> hook);
 
-// the longest draft of the drafters that call the launch hook (MTP): the rows of the window launched there
+// the longest draft of the drafters that call the launch hook (MTP / DFlash2): the rows of the window launched there
 int32_t common_speculative_n_max_ahead(const common_speculative * spec);
+
+// positive when an all-SWA drafter (e.g. DFlash2) only needs the trailing window of target features
+int32_t common_speculative_swa_bound(const common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

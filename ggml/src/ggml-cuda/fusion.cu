@@ -8,6 +8,7 @@
 #include "fn-moe-kq.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "getrows.cuh"
 #include "hc-mix.cuh"
 #include "inkling2.cuh"
 #include "mmid-f16-sm60.cuh"
@@ -2196,6 +2197,65 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
     return 2;
 }
 
+void ggml_cuda_flush_gdn_rep_gather(ggml_backend_cuda_context & ctx) {
+    if (ctx.gdn_rep_gather_n == 0) {
+        return;
+    }
+    const int n = ctx.gdn_rep_gather_n;
+    ggml_tensor * nodes[3] = { ctx.gdn_rep_gather[0], ctx.gdn_rep_gather[1], ctx.gdn_rep_gather[2] };
+    ctx.gdn_rep_gather_clear();
+    for (int k = 0; k < n; ++k) {
+        if (nodes[k] != nullptr) {
+            ggml_cuda_op_get_rows(ctx, nodes[k]);
+        }
+    }
+}
+
+// Attach deferred W4-K2 rs_replay GET_ROWS (spk, spv, spgb) to ssm_conv_state args when safe; otherwise flush them.
+static void ggml_cuda_attach_gdn_rep_gather(
+        ggml_backend_cuda_context & ctx, ggml_cuda_ssm_conv_state & args, const int64_t S,
+        std::initializer_list<const ggml_tensor *> conv_tensors) {
+    if (ctx.gdn_rep_gather_n == 0) {
+        return;
+    }
+    bool ok = true;
+    for (int k = 0; k < ctx.gdn_rep_gather_n && ok; ++k) {
+        const ggml_tensor * g = ctx.gdn_rep_gather[k];
+        if (!g || g->ne[1] != S) {
+            ok = false;
+            break;
+        }
+        for (const ggml_tensor * t : conv_tensors) {
+            if (t != nullptr && (ggml_cuda_tensors_overlap(g, t) || ggml_cuda_tensors_overlap(g->src[0], t) ||
+                    ggml_cuda_tensors_overlap(g->src[1], t))) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        ggml_cuda_flush_gdn_rep_gather(ctx);
+        return;
+    }
+    int cta_cur = 0;
+    args.n_rep = ctx.gdn_rep_gather_n;
+    for (int k = 0; k < ctx.gdn_rep_gather_n; ++k) {
+        const ggml_tensor * g = ctx.gdn_rep_gather[k];
+        ggml_cuda_ssm_conv_rep_gather & rg = args.rep[k];
+        rg.src       = (const float *) g->src[0]->data;
+        rg.rows      = (const int32_t *) g->src[1]->data;
+        rg.dst       = (float *) g->data;
+        rg.ne00      = g->ne[0];
+        rg.src_s1    = g->src[0]->nb[1] / sizeof(float);
+        rg.dst_s1    = g->nb[1] / sizeof(float);
+        rg.cta_begin = cta_cur;
+        rg.cta_count = g->ne[0] > 2048 ? 2 : 1;
+        cta_cur     += rg.cta_count;
+    }
+    args.rep_ctas = cta_cur;
+    ctx.gdn_rep_gather_clear();
+}
+
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2292,6 +2352,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     args.store_ss = store->nb[2]/sizeof(float);
     args.n_dst    = n_dst;
 
+    ggml_cuda_attach_gdn_rep_gather(*cuda_ctx, args, S, { hist, cols, x, w, store, silu });
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
 }
@@ -2391,6 +2452,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.store_ss = store->nb[1]/sizeof(float);
     args.n_dst    = n_conv;
 
+    ggml_cuda_attach_gdn_rep_gather(*cuda_ctx, args, S, { state, x, w, store, silu });
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
 }
@@ -2655,6 +2717,7 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     pro.dt       = (const float *) dt->data;
     pro.a        = (const float *) a->data;
 
+    ggml_cuda_flush_gdn_rep_gather(*cuda_ctx);
     ggml_cuda_gated_delta_net_fused_gather gather;
     const bool has_gather = ggml_cuda_take_deferred_gather(cuda_ctx, gdn, gather);
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro, has_gather ? &gather : nullptr);
@@ -3069,6 +3132,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (n_gate > 0) {
             return n_gate;
         }
+        const int n_df_conv = ggml_cuda_fn_dflash2_conv(*cuda_ctx, cgraph, i);
+        if (n_df_conv > 0) {
+            return n_df_conv;
+        }
+    }
+    if (node->op == GGML_OP_MUL && cuda_ctx->fn_dflash2_conv_w0 != nullptr) {
+        const int n_df_fin = ggml_cuda_fn_dflash2_conv_finish(*cuda_ctx, cgraph, i);
+        if (n_df_fin > 0) {
+            return n_df_fin;
+        }
+    }
+    if (node->op == GGML_OP_REPEAT) {
+        const int n_df_sel = ggml_cuda_fn_dflash2_selector_score(*cuda_ctx, cgraph, i);
+        if (n_df_sel > 0) {
+            return n_df_sel;
+        }
+    }
+    if (node->op == GGML_OP_ADD) {
+        const int n_hm = ggml_cuda_fn_hc_stream_mean(*cuda_ctx, cgraph, i);
+        if (n_hm > 0) {
+            return n_hm;
+        }
     }
     // the selection of a QSA attention layer and the attention over it
     if (node->op == GGML_OP_SCALE) {
@@ -3324,6 +3409,63 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
         if (cc != nullptr && ggml_cuda_defer_gather(cuda_ctx, node, cc)) {
             return GGML_CUDA_FUSE_DEFERRED;
+        }
+    }
+
+    // W4-K2 (GGML_CUDA_GDN_REPLAY_GATHER=1): defer the 3 tiny rs_replay GET_ROWS (spk, spv, spgb)
+    // and execute them as extra CTAs piggybacked onto the immediately following ssm_conv_state kernel.
+    static const bool gdn_rep_gather_on = getenv("GGML_CUDA_GDN_REPLAY_GATHER") == nullptr ||
+                                          atoi(getenv("GGML_CUDA_GDN_REPLAY_GATHER")) != 0;
+    if (allow_defer && gdn_rep_gather_on && node->op == GGML_OP_GET_ROWS && cuda_ctx->gdn_rep_gather_n < 3 &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
+            node->type == GGML_TYPE_F32 && node->src[0] != nullptr && node->src[1] != nullptr &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_I32 &&
+            !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_is_contiguous(node) &&
+            ggml_is_contiguous_rows(node->src[0]) && node->src[0]->nb[0] == sizeof(float) &&
+            ggml_is_contiguous(node->src[1]) && node->src[1]->nb[0] == sizeof(int32_t) &&
+            node->src[1]->ne[0] == node->ne[1] && node->src[1]->ne[1] == 1 && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+            node->ne[1] >= 1 && node->ne[1] <= 8 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[0] >= 1 && node->ne[0] <= 131072 && !ggml_cuda_tensors_overlap(node, node->src[0])) {
+        bool batch_ok = true;
+        for (int k = 0; k < cuda_ctx->gdn_rep_gather_n; ++k) {
+            const ggml_tensor * prev = cuda_ctx->gdn_rep_gather[k];
+            if (prev->ne[1] != node->ne[1] || ggml_cuda_tensors_overlap(prev, node) ||
+                    ggml_cuda_tensors_overlap(prev, node->src[0]) || ggml_cuda_tensors_overlap(node, prev->src[0])) {
+                batch_ok = false;
+                break;
+            }
+        }
+        if (batch_ok) {
+            bool saw_conv = false;
+            bool ok_gdn   = false;
+            const int win = std::min(cgraph->n_nodes, i + 64);
+            for (int j = i + 1; j < win; ++j) {
+                const ggml_tensor * n = cgraph->nodes[j];
+                if (ggml_cuda_is_view_or_noop(n)) {
+                    continue;
+                }
+                if (n->op == GGML_OP_SSM_CONV && n->ne[2] == node->ne[1]) {
+                    saw_conv = true;
+                }
+                if (n->op == GGML_OP_GATED_DELTA_NET && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
+                    const bool reads_as_rep =
+                        (n->src[7] != nullptr && ggml_cuda_view_root_contig(n->src[7]) == node) ||
+                        (n->src[8] != nullptr && ggml_cuda_view_root_contig(n->src[8]) == node) ||
+                        (n->src[9] != nullptr && ggml_cuda_view_root_contig(n->src[9]) == node);
+                    if (saw_conv && reads_as_rep) {
+                        ok_gdn = true;
+                    }
+                    break;
+                }
+                if (ggml_cuda_node_reads(n, node) || ggml_cuda_node_writes_into(n, node) ||
+                        ggml_cuda_node_writes_into(n, node->src[0]) || ggml_cuda_node_writes_into(n, node->src[1])) {
+                    break;
+                }
+            }
+            if (ok_gdn) {
+                cuda_ctx->gdn_rep_gather[cuda_ctx->gdn_rep_gather_n++] = node;
+                return GGML_CUDA_FUSE_DEFERRED;
+            }
         }
     }
 
@@ -4038,6 +4180,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep W5-K2 split DFlash2 conv (side=1) dynamic & base tensors alive across Attn/FFN until result.
+        if (cgraph->nodes[i]->op == GGML_OP_CONT) {
+            ggml_tensor * dyn_root  = nullptr;
+            ggml_tensor * base_root = nullptr;
+            ggml_tensor * conv_res  = nullptr;
+            if (ggml_cuda_fn_dflash2_conv_split_deps(cgraph, i, &dyn_root, &base_root, &conv_res)) {
+                params->add_alloc_dep(params->user_data, dyn_root,  conv_res);
+                params->add_alloc_dep(params->user_data, base_root, conv_res);
+            }
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

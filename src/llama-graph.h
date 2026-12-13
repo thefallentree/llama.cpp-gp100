@@ -1030,6 +1030,13 @@ struct llm_graph_params {
         ggml_tensor * off      = nullptr; // F32 [n_dev]: the first row of every shard
     } chain;
 
+    // DFlash2 distributed top-k gather on vocab-sharded Meta output.weight:
+    // eye [top_k*n_shards, top_k*n_shards] (identity, SPLIT_AXIS_0) and off [top_k*n_shards] (per-shard vocab offset, SPLIT_AXIS_0)
+    struct {
+        ggml_tensor * eye = nullptr;
+        ggml_tensor * off = nullptr;
+    } dflash2_gather;
+
     // DeepSeek-V4.1 exact long-prompt layer skip (llama_set_prompt_end): this ubatch only feeds the shared streams of
     // the layers up to the last stream source, the layers after it are not built
     bool prompt_skip = false;
@@ -1119,11 +1126,14 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.embeddings_layer_inp_source == other.cparams.embeddings_layer_inp_source &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            dflash2_gather.eye == other.dflash2_gather.eye &&
+            dflash2_gather.off == other.dflash2_gather.off &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&

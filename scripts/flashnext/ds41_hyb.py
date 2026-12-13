@@ -57,7 +57,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'gguf-py'))  # this repo's gguf-py (Q2_0, Q4_16)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'gguf-py'))  # this repo's gguf-py (DEEPSEEK41/ENGRAM)
 import gguf  # noqa: E402
 from gguf import GGMLQuantizationType as T  # noqa: E402
 from gguf import GGUFValueType as VT  # noqa: E402

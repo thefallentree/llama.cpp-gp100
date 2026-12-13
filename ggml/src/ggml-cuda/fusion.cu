@@ -56,11 +56,6 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
-    // Q4_1_G64 is served only by the sm_60 HFMA2 path, which does not implement the
-    // fused gate/up contract; fusing would route it into the generic MMVQ type switch.
-    if (ffn_up->src[0]->type == GGML_TYPE_Q4_1_G64) {
-        return false;
-    }
     // the generic fused kernels cannot address cold experts
     if (ggml_cuda_mmid_cold(ffn_up) || ggml_cuda_mmid_cold(ffn_gate)) {
         return false;
@@ -178,12 +173,6 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
-
-    // Q4_1_G64 is served only by the sm_60 HFMA2 path, which ignores fusion args;
-    // a fused call would fall into the generic MMVQ type switch and abort.
-    if (src0->type == GGML_TYPE_Q4_1_G64) {
-        return false;
-    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&

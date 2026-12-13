@@ -2,154 +2,90 @@
 
 A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) for NVIDIA Pascal **sm_60**:
 the Tesla P100 (GP100, 16 GB HBM2). The P100 has no tensor cores and no `dp4a`, but runs half-precision FMA
-on `half2` pairs (HFMA2) at twice its fp32 rate. This fork serves large mixture-of-experts models on a few of
-these cards: kernels built on HFMA2, experts split between VRAM and host memory, and a fused decode engine
-that cuts the launch overhead that dominates decode on this hardware.
+on `half2` pairs (HFMA2) at twice its fp32 rate. This fork serves large mixture-of-experts and hybrid models on a
+cluster of these cards: HFMA2-backed dense/MoE/i-quant kernels, planar weight layouts, fused decode/GDN/DFlash2
+graphs, a host expert tier, and 3-node pipelined prefill + RoCE cache pull.
 
-The fork tracks upstream llama.cpp. The branch `sm60` is upstream
-[`785322d17`](https://github.com/ggml-org/llama.cpp/commit/785322d17f2d51e5185cf996a1f4e46d87640841)
-plus two reverts and the fork's own commits, grouped by area (`git log 785322d17..sm60`). Everything upstream
-does still works; the additions are selected on sm_60 or by their switches.
+The branch `sm60` tracks upstream `ggml-org/llama.cpp` ([`e68935ee8`](https://github.com/ggml-org/llama.cpp/commit/e68935ee8bf472222daf5508688dc2f6d059138f)),
+with identical `GGML_TYPE_COUNT` (`44`) to upstream.
 
 ## Supported models and measured speeds
 
-Measured on 2x Tesla P100 16 GB per node (CUDA 12.9, driver 580), with the production builds this branch was
-cut from:
+Measured on 2x Tesla P100 16 GB per node (CUDA 12.9, driver 580, locked clocks `1328/715 MHz`):
 
 | model | setup | decode | prefill |
 |---|---|---|---|
-| **Qwen3.8-Flash-Next** (`qwen4exp`, 2-bit experts) | one node, 2x P100 tensor split, 262,144-token context, q8_0 K / q4_0 V, MTP drafting | ~10 ms/token at 1K context (~100 tok/s), ~12 ms/token at 200-255K (~85 tok/s) | ~550 tok/s (255K cold prompt in ~465 s) |
-| **GLM-5.3-Flash** (`glm5-next`, Q2_K_S) | one node, 2x P100, 64K context, MTP drafting | 126 ms per draft round at 1K | 58.5 tok/s at 16K |
-| **DeepSeek-V4.1-Flash** (`deepseek41`, UD-Q2_K_XL) | 2 nodes (4x P100) layer split over RPC, 32K context, DSpark draft | 157 ms per draft round, 72 ms/token | 56.7 tok/s at 16K |
-
-Qwen3.8-Flash-Next: perplexity of the served file at c16384 is 2.8170; needle retrieval 5/5 at 16K and 256K;
-median time to first token 0.97 s on `/completion` and 1.15 s on chat for 15-600-word requests.
+| **Qwen4-35B-A3B** (`qwen4exp`, `UD-Q4_K_XL` + `DFlash2 Q8_0`) | 1 node 2x P100 `-sm tensor -ts 1,1`, `262K` context (`q4_0`/`q4_0` KV), `per_layer_token_embd=CPU` | `85.7 tok/s` `tg128` (`no spec`); `88–154 tok/s` cluster / `166 tok/s` peak math (`DFlash2 Q8_0`, `n_max=7`, `p_cum=0.05`) | `1,437–1,493 tok/s` (1 node); `~3,000 tok/s` HTTP / `3,301 tok/s` peer (3-node 64K RoCE `:9555`) |
+| **DeepSeek-V4.1-Flash** (`deepseek41`, `IQ2_XXS` + Engram `IQ4_NL`) | 1 node 2x P100 `-sm layer -ts 1,1`, `262K` context (`q8_0`/`q8_0` KV), hot/cold host tier | `62 ms/step` median | `113.7 tok/s` (21K cold) |
+| **GLM-5.3-Flash** (`glm5-next`, `Q2_K_S`) | 1 node 2x P100 `-sm layer`, `64K` context, MTP drafting | `126 ms` / draft round (1K) | `58.5 tok/s` (16K) |
+| **Inkling-2-Mini** (`dspark`, `NVFP4`) | `sm_60` NVFP4 + `DSpark` drafter | `NVFP4` / folded `DSpark` head | `sm_60` MMVQ/MMID |
 
 ## Key features
 
-- **sm_60 kernels.** HFMA2 mat-vec and `MUL_MAT_ID` kernels for dense and expert weights (Q4_1_G64, Q4_1,
-  Q4_K, Q8_0, Q2_0, Q4_0, Q2_K, Q3_K, Q6_K and the IQ1/IQ2/IQ3 i-quants), an HFMA2 tile GEMM for prompt
-  batches, half2 KQ accumulation in flash attention.
-- **Fused decode engine** (`ggml/src/ggml-cuda/fn-engine.cu`). Projections, MoE up/down, gated-delta-net and
-  sparse-attention steps fused into few launches. A decode window is captured once and replayed as a CUDA
-  graph. With `-sm tensor` both cards run every layer on half the weights, with a peer-to-peer all-reduce.
-- **Hot/cold experts with a host tier.** The frequently routed experts of each layer stay in VRAM
-  (`LLAMA_EXPERT_HOT`, per layer `LLAMA_EXPERT_HOT_LAYERS`), the rest in pinned host memory
-  (`-ot "..._exps_cold=CUDA_Host"`). A decode step's cold pairs are computed by host threads pinned next to the
-  GPUs (AVX-512/AVX2 kernels), with per-socket pools and an optional NUMA mirror. An **expert cache** swaps
-  hot and cold experts by routing statistics while the server runs.
-- **G64 / Q4_16 weight types.** `Q4_1_G64` (Q4_1 with one scale/min per 64 weights, 4.5 bpw) and `Q4_16`
-  (an exact 5-bpw re-encoding of Q3_K / Q2_0 tensors for the engine). Convert any GGUF with
-  `scripts/g64/convert_to_g64.py` (see `docs/backend/gp100-g64.md`).
-- **Drafters.** The model's own MTP head (`--spec-type draft-mtp`), with draft steps chained on the device and a
-  reduced draft vocabulary; DSpark (`--spec-type draft-dspark`, confidence cut `--spec-draft-p-cum`) and
-  DFlash drafts. **Launch-ahead**: the next decode window starts on the device before the host has sampled
-  its tokens.
-- **Server prompt cache with drafter state.** `--cache-ram` saves and restores the drafter's per-sequence state
-  with each prompt, so a long agent conversation is restored in seconds instead of re-prefilled;
-  `--checkpoint-spread` keeps context checkpoints spread over the prompt.
-- **Sparse attention.** `GGML_OP_FLASH_ATTN_SEL` attends over each token's selected cache rows (QSA / DSA
-  indexers) on f16, q8_0 or q4_0 K/V; one-launch radix top-k.
-- **RPC fixes** for layer splits over nodes: client and server graph caches stay coherent when buffers are
-  freed, a remote device's pinned host buffer type is an `-ot` target.
-
-## Type ids: a compatibility note
-
-The fork's types use ids far above upstream's range: `GGML_TYPE_Q4_1_G64 = 99`, `GGML_TYPE_Q4_16 = 100`,
-`LLAMA_FTYPE_MOSTLY_Q4_1_G64 = 99`. Older builds of this fork used 43/44, which upstream has since given to
-`GGML_TYPE_F8_E4M3` (43). This branch reads upstream F8_E4M3 files as upstream does; **do not load upstream
-F8_E4M3 GGUFs with older builds of this fork** (they would be read as G64), and retype files written by those
-builds before loading them here.
+- **sm_60 HFMA2 kernels.** Dedicated mat-vec and `MUL_MAT_ID` kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` (`mmvq-f16-sm60.cu`, `mmid-f16-sm60.cu`), K-quant (`Q2_K`/`Q3_K` in `mmid-kq-sm60.cu`), i-quants (`IQ1`/`IQ2`/`IQ3` in `mmid-iq-sm60.cu`), and `NVFP4`, all verified spill-free (`STACK:0`).
+- **Planar fused decode engine** (`fn-engine.cu`, `fn-moe-kq.cu`). In-place planar repacks (`P8` `Q8_0`, `P4` `Q4_0`, `P6` `Q6_K`), fused GDN input/output (`fn_gdn_out`, `GDN_REPLAY_GATHER`), fused hyper-connection mix & `fn_ar_hc` P2P all-reduce epilogue, fused F32 router TopK (`topk-moe.cu`), fused `n=1` K-quant gate+up+SwiGLU & `nsuper == 1` down kernels, and CUDA graph capture/replay (`GGML_CUDA_GRAPHS_PRE_VOLTA=1`).
+- **Drafters & speculation.** `DFlash2` block diffusion drafting (`attn_mix` tap, tensor-parallel `preselect_ids_dflash2` gather, `pos=0` skip, `p_cum` verify-length buckets, SWA-bounded peer tail replay, `fn_dflash2_*` kernels), `MTP` with reduced draft vocab (`tools/mtp_vocab_build.py`), `DSpark`, and async lookahead (`LLAMA_SPEC_AHEAD=1`).
+- **3-node RoCE prefill & L2/L3 prompt caching.** Pipelined multi-node prefill (`LLAMA_PREFILL_PEER_SERVE=9555`, `LLAMA_PREFILL_PEER_SPLIT`), S4 RoCE cache pull (`LLAMA_PEER_CACHE_PULL=1`), SATA SSD L3 `.lpc` persistence (`LLAMA_CACHE_DISK_DIR`), checkpoint spread (`--checkpoint-spread`), and on-demand vision projector (`LLAMA_MMPROJ_ON_DEMAND=1`).
+- **Hot/cold experts with a host tier.** Frequently routed experts live in VRAM (`LLAMA_EXPERT_HOT`, `LLAMA_EXPERT_HOT_LAYERS`, `LLAMA_EXPERT_ORDER`), cold experts in pinned host memory (`-ot "..._exps_cold=CUDA_Host"`) computed by NUMA-aware AVX-512/AVX2 host workers (`moe-host-cpu.cpp`) with live expert caching (`expert-cache.cu`).
+- **Sparse attention & RPC.** `GGML_OP_FLASH_ATTN_SEL` over `f16`/`q8_0`/`q4_0` KV caches, radix top-k (`top-k.cu`), and RPC host-pinned buffer types (`RPC<i>[host:port]_Host`).
 
 ## Build
 
-CUDA 12.x and a driver that supports the P100 (580 is used). `GGML_NATIVE=ON` (the default) builds the host
-tier's AVX-512 kernels for the build machine.
+CUDA 12.x and a driver supporting Tesla P100 (`580` tested). `GGML_NATIVE=ON` builds AVX-512 host-tier kernels for the build machine.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
     -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DGGML_CUDA_NO_VMM=ON \
     -DGGML_RPC=ON -DLLAMA_CURL=OFF
-cmake --build build -j --target llama-server ggml-rpc-server llama-perplexity test-backend-ops
+cmake --build build -j --target llama-server ggml-rpc-server llama-bench llama-perplexity test-backend-ops llama-quantize
 ```
 
-A CPU-only build (`-DGGML_CUDA=OFF`) builds and runs the CPU references of the added ggml ops and types.
+A CPU-only build (`-DGGML_CUDA=OFF`) builds and runs the CPU references of the added ggml ops.
 
 ## Serving examples
 
-Environment and arguments are those of the production services, shortened where marked.
-
-**Qwen3.8-Flash-Next, one node, 2x P100, 262K context:**
+**Qwen4-35B-A3B, 2x P100 tensor split, `262K` context, `DFlash2 Q8_0`, 3-node RoCE `:9555` prefill & L3 disk cache:**
 
 ```sh
-GGML_CUDA_GRAPHS_PRE_VOLTA=1 GGML_CUDA_ALLREDUCE=internal LLAMA_KV_PAD_GEOM=1 GGML_CUDA_HOST_NUMA=1 \
-LLAMA_EXPERT_HOT=228 LLAMA_EXPERT_HOT_LAYERS=304,269,263,...   `# hot experts per layer (one value per layer)` \
-GGML_CUDA_MOE_HOST_CPUS=1,3,5,7,9,13,17,19,21,23,25,27 GGML_CUDA_MOE_HOST_THREADS=24 \
-GGML_CUDA_MOE_HOST_NUMA_POOLS=1 GGML_CUDA_MOE_HOST_MIRROR=1 \
-GGML_CUDA_MOE_HOST_POOL_CPUS=0,2,4,6,8,10,12,14,16,18,20,22:1,3,5,7,9,13,17,19,21,23,25,27 \
-GGML_NUMA_SCAN_OFF=1 GGML_CUDA_EC_SWAP_GRID=4 GGML_CUDA_EXPERT_CACHE_NOWAIT=1 \
-GGML_CUDA_AR_COPY_CHUNK_BYTES=524288 LLAMA_IDX_CACHE_TYPE=q8_0 LLAMA_UBATCH_SMALL_MAX=96 \
-GGML_CUDA_MMID16_NARROW128=1 GGML_CUDA_MOE_HOST_PROMPT=1 GGML_CUDA_MOE_HOST_PROMPT_MAX_TOK=256 \
-taskset -c 11,15,39,43 ./llama-server -m Qwen3.8-Flash-Next-Q2_0-hyb3-00001-of-00002.gguf \
-    -ngl 999 -fa on --fit off -sm tensor \
-    -ot "per_layer_token_embd=CPU,ffn_(up|gate|down)_exps_cold=CUDA_Host" -lm none -lzm off \
-    -t 8 -c 262144 -ub 1536 -ubd 512 -b 3072 --parallel 1 --cache-ram 24576 \
-    -ctk q8_0 -ctv q4_0 --ctx-checkpoints 8 --checkpoint-min-step 0 --slot-prompt-similarity 0.05 \
-    --spec-type draft-mtp --spec-draft-n-max 2 -bs --checkpoint-spread --jinja --host 0.0.0.0 --port 8080
+CUDA_DEVICE_MAX_CONNECTIONS=32 GGML_CUDA_ALLREDUCE=internal GGML_CUDA_AR_COPY_P2P=1 \
+GGML_CUDA_AR_COPY_CHUNK_BYTES=524288 GGML_CUDA_GRAPHS_PRE_VOLTA=1 GGML_CUDA_HOST_NUMA=1 \
+LLAMA_SPEC_AHEAD=1 LLAMA_IDX_CACHE_TYPE=q8_0 LLAMA_KV_PAD_GEOM=8 LLAMA_MTP_KV_ONLY=1 \
+LLAMA_DFLASH2_SKIP_POS0=1 LLAMA_DFLASH2_LEN_BUCKETS=1 LLAMA_PREFILL_PEER_SERVE=9555 \
+LLAMA_PREFILL_PEER_SPLIT=14,28 LLAMA_PEER_CACHE_PULL=1 LLAMA_MMPROJ_ON_DEMAND=1 \
+./llama-server -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    -md dflash2-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 \
+    --spec-draft-p-min 0.0 --spec-draft-p-cum 0.05 --spec-draft-sampling probabilistic \
+    --mmproj mmproj-Qwen4-35B-A3B-Q8_0.gguf --image-min-tokens 512 --image-max-tokens 1536 \
+    -ngl 999 -fa on --fit off -sm tensor -ts 1,1 -ot "per_layer_token_embd=CPU" -lm none \
+    -c 262144 -b 2048 -ub 1024 -ubd 256 -t 8 --parallel 1 --cache-ram 49152 \
+    -ctk q4_0 -ctv q4_0 --spec-draft-type-k f16 --spec-draft-type-v f16 \
+    --ctx-checkpoints 8 --checkpoint-min-step 1024 --slot-prompt-similarity 0.05 \
+    --checkpoint-spread --graph-slots 12 --jinja --host 0.0.0.0 --port 8080
 ```
 
-- `-sm tensor` with `-ot ..._exps_cold=CUDA_Host` is the topology: dense weights and hot experts split over
-  the two cards, cold experts in pinned host memory, the per-layer embedding table on the CPU.
-- `GGML_CUDA_GRAPHS_PRE_VOLTA=1` enables CUDA graphs on Pascal (upstream enables them from Volta);
-  `GGML_CUDA_ALLREDUCE=internal` selects the engine's all-reduce.
-- The host-tier CPU lists name the cores of the NUMA nodes next to the GPUs; adjust them to the machine.
-- `--parallel 1`: the engine decodes one sequence.
-
-**GLM-5.3-Flash, one node, 2x P100 (layer split):**
+**DeepSeek-V4.1-Flash, 1 node 2x P100 (`-sm layer`), `262K` context, hot/cold host tier:**
 
 ```sh
-GGML_CUDA_MOE_HOST_CPUS=<40 host cores> GGML_CUDA_MOE_HOST_THREADS=40 GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE=1 \
-GGML_CUDA_MOE_HOST_POOLS=1 LLAMA_EXPERT_HOT=48 LLAMA_EXPERT_HOT_MTP=1 LLAMA_UBATCH_SMALL_MAX=96 \
-GGML_CUDA_MOE_HOST_PROMPT=1 LLAMA_SPEC_AHEAD=0 LLAMA_DRAFT_CHAIN=0 \
-./llama-server -m GLM-5.3-Flash-Q2_K_S-00001-of-00002.gguf -ngl 999 -fa on --fit off -sm layer \
-    -ot "_exps_cold=CUDA_Host" -lm none -lzm off -c 65536 -b 2048 -ub 512 -t 8 --parallel 1 --jinja \
-    --spec-type draft-mtp --spec-draft-n-max 2 -bs --checkpoint-spread --cache-ram 2048 --host 0.0.0.0 --port 8080
+GGML_CUDA_MOE_HOST_THREADS=40 GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE=1 GGML_CUDA_MOE_HOST_POOLS=1 \
+GGML_CUDA_MOE_HOST_PROMPT=1 GGML_CUDA_COLD_PREFETCH_SLOTS=2 GGML_CUDA_COLD_PREFETCH_MIN_TOK=33 \
+LLAMA_EXPERT_ORDER=ds41_expert_order.json LLAMA_EXPERT_HOT=18 LLAMA_EXPERT_HOT_LAYERS=... \
+LLAMA_UBATCH_SMALL_MAX=96 LLAMA_SPEC_AHEAD=0 LLAMA_DSV41_LAYER_SKIP=2 LLAMA_LAZY_WARM=1000 \
+./llama-server -m DeepSeek-V4.1-Flash-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf \
+    -ngl 999 -fa on --fit off -sm layer -ts 1,1 -lm none -lzm on -c 262144 -b 3072 -ub 1536 -t 2 \
+    --parallel 1 --cache-ram 16384 -ctk q8_0 -ctv q8_0 --ctx-checkpoints 8 \
+    --checkpoint-min-step 6144 --slot-prompt-similarity 0.05 --checkpoint-spread \
+    --jinja --host 0.0.0.0 --port 8080
 ```
-
-**DeepSeek-V4.1-Flash, 2 nodes over RPC (layer split, DSpark draft on the head's second card):**
-
-```sh
-# node B: the rpc-server with its two cards (same host-tier environment as the head)
-./ggml-rpc-server -H <node-B-address> -p 50052 -d CUDA0,CUDA1 -t 8
-
-# node A: the head
-GGML_CUDA_MOE_HOST_CPUS=<host cores> GGML_CUDA_MOE_HOST_THREADS=24 GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE=1 \
-GGML_CUDA_MOE_HOST_POOLS=1 GGML_CUDA_MOE_HOST_PROMPT=1 GGML_CUDA_MOE_HOST_HOT_MS=2000 \
-LLAMA_EXPERT_HOT=52 LLAMA_EXPERT_HOT_LAYERS=0:47,1:47,...   `# layer:hot pairs` \
-LLAMA_EXPERT_ORDER=ds41_expert_order.json LLAMA_UBATCH_SMALL_MAX=96 LLAMA_SPEC_AHEAD=0 LLAMA_DRAFT_CHAIN=0 \
-LLAMA_DSV41_LAYER_SKIP=2 LLAMA_LAZY_WARM=1000 \
-./llama-server -m DeepSeek-V4.1-Flash-UD-Q2_K_XL-00001-of-00007.gguf --rpc <node-B-address>:50052 \
-    -ngl 999 -fa on --fit off -sm layer -ts 1,1,2,2 -lm none -lzm on -c 32768 -b 2048 -ub 128 -t 2 --parallel 1 \
-    -ctk q8_0 -ctv q8_0 --jinja --chat-template-file models/templates/deepseek-ai-DeepSeek-V4.1-Flash.jinja \
-    --spec-type draft-dspark -md DeepSeek-V4.1-Flash-DSpark-draft.gguf -ngld 99 -devd CUDA1 \
-    --spec-draft-n-max 5 --spec-draft-p-min 0 --spec-draft-sampling probabilistic --spec-draft-p-cum 0.5 \
-    --host 0.0.0.0 --port 8080
-```
-
-`-lm none` keeps a model larger than the host's memory limit from being mapped whole; `LLAMA_EXPERT_ORDER`
-loads a stock file's experts hot-first without rewriting it.
 
 ## Repository notes
 
-- `README-FLASHNEXT-P100.md`: the earlier notes for Qwen3.8-Flash-Next, with the recipe that turns the 2-bit
-  release into the served file (`scripts/flashnext/`). Its speed table is from an older build at 204,800 tokens.
-- `scripts/g64/`, `docs/backend/gp100-g64.md`: G64 conversion for any model.
-- `tests/test-backend-ops` covers the added ops and types; `tests/test-backend-copy-order`,
-  `tests/test-rpc-graph-cache.sh` and `tests/llama-context` cover the scheduler, RPC and context changes.
-- Linux only; the kernels assume sm_60 (no `dp4a`, HFMA2). The decode engine and the all-reduce are written for
-  one sequence on two cards per node.
+- `tests/test-backend-ops` covers the added ops and `sm_60` kernels; `tests/test-backend-copy-order`,
+  `tests/test-rpc-graph-cache.sh`, `tests/test-ckpt-spread`, `tests/test-loop-guard`, `tests/test-server-prompt-cache`,
+  and `tests/llama-context` cover the scheduler, RPC, server prompt cache, and context changes.
+- Linux only; the kernels assume `sm_60` (no `dp4a`, HFMA2). The planar decode engine and P2P all-reduce are built
+  for one sequence (`--parallel 1`) across two GPUs per node.
 
-For everything else (other backends, model support, the server API, bindings) see upstream's
+For everything else (other backends, model support, server API, bindings) see upstream's
 [README](https://github.com/ggml-org/llama.cpp#readme) and [docs](https://github.com/ggml-org/llama.cpp/tree/master/docs).
 
 ## License

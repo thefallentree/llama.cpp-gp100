@@ -260,12 +260,7 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        // 44..98: unused (upstream grows from 44; this fork's own types sit far above, ids 99+, so they never collide;
-        // files written with the old ids 43/44 are migrated by runs/fn-m2/rel3_retype.py)
-        GGML_TYPE_Q4_1_G64 = 99,  // Q4_1 nibbles with one (d,m) per 64 weights (4.5 bpw)
-        GGML_TYPE_Q4_16   = 100, // 4-bit codes (value = d*(code - 8)) with one fp16 d per 16 weights (5 bpw): a
-                                 // Q3_K or Q2_0 tensor re-encoded exactly; the nibbles in the planar engine's order
-        GGML_TYPE_COUNT   = 101,
+        GGML_TYPE_COUNT   = 44,
     };
 
     // [TAG_GGML_PREC]

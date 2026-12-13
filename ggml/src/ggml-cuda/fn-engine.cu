@@ -56,11 +56,6 @@ struct fn_dense_geom {
     int bps;
 };
 
-static bool fn_dense_t78_smem_enabled() {
-    static const bool on = getenv("GGML_CUDA_FN_DENSE_T78_SMEM") != nullptr && atoi(getenv("GGML_CUDA_FN_DENSE_T78_SMEM")) != 0;
-    return on;
-}
-
 // the row widths the mat-vec is instantiated for; r and bps by the token count and the code width
 static bool fn_dense_geometry(const int64_t cols, fn_dense_geom * gm = nullptr, const int nt = 1, const bool q4 = false) {
     const int s   = (cols/16 == 640 || cols/16 == 512) ? 4 : (cols/16 == 320 || cols/16 == 256) ? 2 : 1; // rows of 10240/8192 or 5120/4096 columns: parts of 2560/2048
@@ -91,10 +86,6 @@ static bool fn_dense_geometry(const int64_t cols, fn_dense_geom * gm = nullptr, 
                 FN_DENSE_TABLE(FN_ROW)
                 default:
                     return false;
-            }
-            if (tpr == 128 && (nt == 7 || nt == 8) && fn_dense_t78_smem_enabled()) {
-                gm->r   = 8;
-                gm->bps = 4;
             }
         }
 #undef FN_ROW
@@ -182,7 +173,7 @@ bool ggml_cuda_fn_enabled() {
 
 bool ggml_cuda_fn_planar(const ggml_tensor * t, ggml_cuda_fn_plane * plane) {
     if (g_fn_n_planes.load(std::memory_order_relaxed) == 0 ||
-        (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q4_16 && t->type != GGML_TYPE_Q6_K) ||
+        (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0 && t->type != GGML_TYPE_Q6_K) ||
         t->data == nullptr) {
         return false;
     }
@@ -345,18 +336,6 @@ static __global__ void fn_p4_repack(const char * __restrict__ src, const int64_t
         out[w] = (uint32_t) (c[0] | (c[4] << 4)) | ((uint32_t) (c[1] | (c[5] << 4)) << 8) |
                  ((uint32_t) (c[2] | (c[6] << 4)) << 16) | ((uint32_t) (c[3] | (c[7] << 4)) << 24);
     }
-}
-
-// one thread per Q4_16 block of `src` (a copy of n blocks): its 8 code bytes are in the planar order already
-static __global__ void fn_p4s16_repack(const char * __restrict__ src, const int64_t n, char * __restrict__ dst) {
-    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= n) {
-        return;
-    }
-    const uint16_t * s = (const uint16_t *) (src + i*(QK4_16/2 + 2) + 2); // the blocks are 2-byte aligned
-    uint32_t *       o = (uint32_t *) (dst + i*(QK4_16/2));
-    o[0] = (uint32_t) s[0] | ((uint32_t) s[1] << 16);
-    o[1] = (uint32_t) s[2] | ((uint32_t) s[3] << 16);
 }
 
 // one thread per Q6_K super-block (210 B, 256 weights) of `src`: scatters low nibbles (128 B) into dst_ql,
@@ -570,11 +549,11 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
     const ggml_tensor * w = node->src[0];
-    // Q4_0 and Q4_16 weights as P4 (GGML_CUDA_FN_P4=0: they stay with the generic mat-vec, Q4_16 with cuBLAS)
+    // Q4_0 weights as P4 (GGML_CUDA_FN_P4=0: they stay with the generic mat-vec)
     static const bool p4 = getenv("GGML_CUDA_FN_P4") == nullptr || atoi(getenv("GGML_CUDA_FN_P4")) != 0;
     const bool        p6 = fn_p6_enabled() && w->type == GGML_TYPE_Q6_K;
     // only weights in this device's own memory (not host memory, not the tensors of a tensor-split meta device)
-    if ((w->type != GGML_TYPE_Q8_0 && !p6 && !(p4 && (w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16))) ||
+    if ((w->type != GGML_TYPE_Q8_0 && !p6 && !(p4 && w->type == GGML_TYPE_Q4_0)) ||
         w->data == nullptr || w->buffer == nullptr || w->view_src != nullptr ||
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
         ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(ctx.device) ||
@@ -683,9 +662,8 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
             g_fn_n_planes.store((int) g_fn_planes.size(), std::memory_order_relaxed);
             continue;
         }
-        const bool    q4     = w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16;
-        const bool    s16    = w->type == GGML_TYPE_Q4_16;
-        const int     qk     = s16 ? QK4_16 : FN_QK;  // weights per block
+        const bool    q4     = w->type == GGML_TYPE_Q4_0;
+        const int     qk     = FN_QK;                 // weights per block
         const int     nb     = (int) (w->ne[0]/qk);
         const size_t  nbytes = ggml_nbytes(w);
         const int     cb     = q4 ? qk/2 : qk;        // code bytes per block
@@ -695,7 +673,6 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
         fn_plane_entry e;
         e.device          = ctx.device;
         e.plane.q4        = q4;
-        e.plane.s16       = s16;
         const int trow    = fn_dense_tile_rows(w->ne[0]);
         e.plane.tail_rows = (rows % trow != 0) ? (int) (rows % trow) : 0;
         const int64_t nblk  = rows*nb;
@@ -711,9 +688,7 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
         for (int64_t b0 = 0; b0 < nblk; b0 += chunk) {
             const int64_t n = std::min(chunk, nblk - b0);
             CUDA_CHECK(cudaMemcpyAsync(tmp, (const char *) w->data + b0*bs, n*bs, cudaMemcpyDeviceToDevice, stream));
-            if (s16) {
-                fn_p4s16_repack<<<(unsigned) ((n + 255)/256), 256, 0, stream>>>(tmp, n, (char *) w->data + b0*cb);
-            } else if (q4) {
+            if (q4) {
                 fn_p4_repack<<<(unsigned) ((n + 255)/256), 256, 0, stream>>>(tmp, n, (char *) w->data + b0*cb);
             } else {
                 fn_p8_repack<<<(unsigned) ((n + 255)/256), 256, 0, stream>>>(tmp, n, (char *) w->data + b0*cb);
@@ -727,8 +702,8 @@ void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph *
         CUDA_CHECK(cudaFree(dtmp));
 
         if (fn_debug()) {
-            fprintf(stderr, "fn-debug: planar %s %s [%lld x %lld] on device %d%s\n", ggml_type_name(w->type), w->name,
-                    (long long) w->ne[0], (long long) w->ne[1], ctx.device, s16 ? " (scale per 16)" : "");
+            fprintf(stderr, "fn-debug: planar %s %s [%lld x %lld] on device %d\n", ggml_type_name(w->type), w->name,
+                    (long long) w->ne[0], (long long) w->ne[1], ctx.device);
         }
         std::lock_guard<std::mutex> lock(g_fn_mutex);
         g_fn_planes[w->data] = e;
@@ -902,13 +877,13 @@ void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_ty
 #define FN_P4_DEQ(T, SB) fn_p4_dequantize<T, SB><<<grid, 256, 0, stream>>>(W, D, plane.rowscale, tpr, tpr_fdv, n16, (T *) dst)
         switch (dst_type) {
             case GGML_TYPE_F16:
-                if (plane.s16) { FN_P4_DEQ(half, 16); } else { FN_P4_DEQ(half, 32); }
+                FN_P4_DEQ(half, 32);
                 break;
             case GGML_TYPE_BF16:
-                if (plane.s16) { FN_P4_DEQ(nv_bfloat16, 16); } else { FN_P4_DEQ(nv_bfloat16, 32); }
+                FN_P4_DEQ(nv_bfloat16, 32);
                 break;
             case GGML_TYPE_F32:
-                if (plane.s16) { FN_P4_DEQ(float, 16); } else { FN_P4_DEQ(float, 32); }
+                FN_P4_DEQ(float, 32);
                 break;
             default:
                 GGML_ABORT("fatal error");
@@ -1129,8 +1104,7 @@ static __device__ __forceinline__ void fn_p6_decode(const uint2 v_ql, const uint
     w[7] = __hsub2(fn_h2(u7), magic);
 }
 
-// a thread's 16 columns of a row by the code width Q: 16 bytes of P8, 8 of P4; sblk: the columns a block scale
-// covers (Q = 5: P4 with a scale per 16 columns, a Q4_16 tensor)
+// a thread's 16 columns of a row by the code width Q: 16 bytes of P8, 8 of P4; sblk: the columns a block scale covers
 template <int Q> struct fn_wq;
 template <> struct fn_wq<8> {
     typedef uint4 vec;
@@ -1144,13 +1118,6 @@ template <> struct fn_wq<4> {
     static constexpr int   bytes = 8;
     static constexpr int   sblk  = 32;
     static constexpr float magic = 1032.0f; // 1024 + 8
-    static __device__ __forceinline__ void decode(const vec v, const half2 m, half2 * w) { fn_p4_decode(v, m, w); }
-};
-template <> struct fn_wq<5> {
-    typedef uint2 vec;
-    static constexpr int   bytes = 8;
-    static constexpr int   sblk  = 16;
-    static constexpr float magic = 1032.0f;
     static __device__ __forceinline__ void decode(const vec v, const half2 m, half2 * w) { fn_p4_decode(v, m, w); }
 };
 template <> struct fn_wq<9> { // mixed: never decoded as such (the kernel takes the segment's width)
@@ -1342,9 +1309,9 @@ static __device__ __forceinline__ void fn_dense_tiles(const fn_dense_job & job, 
 // A thread's R*T partial sums go to shared memory two per word; thread (g, p) then sums pair p over row g's threads.
 // The geometry is compile-time: with it as kernel arguments the index arithmetic (XMAD chains for every load and
 // store) doubled the instruction count and the kernel ran at half the speed.
-// Q: the code width of the launch's segments, 8 (P8), 4 (P4), 5 (P4 with a scale per 16) - or 9: mixed, the width
-// read from the segment (a launch of mat-vecs that read one vector but differ in width, e.g. a Q4_16 attn_qkv with
-// the Q8_0 alpha/beta; one more launch per layer otherwise). The mixed kernel holds all three tile loops and costs
+// Q: the code width of the launch's segments, 8 (P8) or 4 (P4) - or 9: mixed, the width
+// read from the segment (a launch of mat-vecs that read one vector but differ in width, e.g. a P4 attn_qkv with
+// the Q8_0 alpha/beta; one more launch per layer otherwise). The mixed kernel holds the tile loops and costs
 // registers (a spill of 8 bytes in some instantiations), so launches of one width take the specialized kernels.
 // P4 (measured on a P100 with runs/fn-m2/k/eng3.cu, the P8 table): qkv/2 [5120 x 2560] T1 27.2 -> 16.8 us, T3 29.6 ->
 // 21.7, T5 31.7 -> 27.8; attn_q/2 [6144 x 2560] T1 32.0 -> 19.3, T3 34.4 -> 24.6; ssm_out/2 T3 18.6 -> 14.7. P8 streams
@@ -1405,10 +1372,8 @@ fn_dense_p8(const fn_dense_job job) {
         const int q = job.seg[si].q;
         if (q == 8) {
             fn_dense_tiles<T, R, TPR, G, S, 8, NPG, NSP, WRED>(job, si_mem, b0, nb, ntiles, g, k, a, gather, p, gg, vr0, vr1, vt0, vt1, xs0, xs1, s_part);
-        } else if (q == 4) {
-            fn_dense_tiles<T, R, TPR, G, S, 4, NPG, NSP, WRED>(job, si_mem, b0, nb, ntiles, g, k, a, gather, p, gg, vr0, vr1, vt0, vt1, xs0, xs1, s_part);
         } else {
-            fn_dense_tiles<T, R, TPR, G, S, 5, NPG, NSP, WRED>(job, si_mem, b0, nb, ntiles, g, k, a, gather, p, gg, vr0, vr1, vt0, vt1, xs0, xs1, s_part);
+            fn_dense_tiles<T, R, TPR, G, S, 4, NPG, NSP, WRED>(job, si_mem, b0, nb, ntiles, g, k, a, gather, p, gg, vr0, vr1, vt0, vt1, xs0, xs1, s_part);
         }
     } else {
         fn_dense_tiles<T, R, TPR, G, S, Q, NPG, NSP, WRED>(job, si_mem, b0, nb, ntiles, g, k, a, gather, p, gg, vr0, vr1, vt0, vt1, xs0, xs1, s_part);
@@ -1419,170 +1384,8 @@ fn_dense_p8(const fn_dense_job job) {
 #endif // FP16_AVAILABLE
 }
 
-// W4-K5 (GGML_CUDA_FN_DENSE_T78_SMEM=1): restores R = 8, BPS = 4 at T = 7..8 for P8 TPR = 128 by holding tokens 0..3
-// in registers (32 regs) and tokens 4..6 in bank-conflict-free SoA shared memory (12 KB <= 16 KB/CTA -> 4 CTAs/SM),
-// reading token 7 (at T = 8) via L1/Tex __ldg. Eliminates half the tile iterations and barriers with STACK = 0.
-template <int T, int R, int TPR, int BPS, int S>
-static __global__ void __launch_bounds__(TPR, BPS)
-fn_dense_p8_smem(const fn_dense_job job) {
-#if defined(FP16_AVAILABLE)
-    static_assert((T == 7 || T == 8) && R == 8 && TPR == 128, "fn_dense_p8_smem expects T=7..8, R=8, TPR=128");
-    constexpr int NT     = TPR;
-    constexpr int NPG    = R * T / 2;
-    constexpr int NSP    = TPR / WARP_SIZE;
-    constexpr int T_REG  = 4;
-    constexpr int T_SMEM = 3; // tokens 4..6 -> 3 * 8 * 128 * 4 = 12,288 B (+ 640 B s_part = 12,928 B <= 16 KB -> BPS=4)
-
-    __shared__ uint32_t s_a[T_SMEM][8][TPR];
-    __shared__ int      s_part[NPG][NSP | 1];
-
-    const int tid = threadIdx.x;
-    const int k   = tid;
-
-    int si = 0, b0 = 0;
-#pragma unroll
-    for (int j = 0; j + 1 < FN_MAX_SEG; ++j) {
-        if ((int) blockIdx.x >= job.seg[j].block_end) {
-            si = j + 1;
-            b0 = job.seg[j].block_end;
-        }
-    }
-    const int nb     = job.seg[si].block_end - b0;
-    const int ntiles = job.seg[si].ntiles;
-    volatile int si_mem = si;
-
-    half2 a_lo[T_REG][8];
-    fn_load_act<T_REG>(job.seg[si].X, job.seg[si].xstride, k, a_lo);
-#pragma unroll
-    for (int m = 0; m < T_SMEM; ++m) {
-        const int4 * ap = (const int4 *) (job.seg[si].X + (int64_t) (T_REG + m) * job.seg[si].xstride + k * 8);
-        const int4 a0 = ap[0];
-        const int4 a1 = ap[1];
-        s_a[m][0][k] = (uint32_t) a0.x; s_a[m][1][k] = (uint32_t) a0.y;
-        s_a[m][2][k] = (uint32_t) a0.z; s_a[m][3][k] = (uint32_t) a0.w;
-        s_a[m][4][k] = (uint32_t) a1.x; s_a[m][5][k] = (uint32_t) a1.y;
-        s_a[m][6][k] = (uint32_t) a1.z; s_a[m][7][k] = (uint32_t) a1.w;
-    }
-
-    const bool gather = tid < NPG;
-    const int  p      = tid;
-    const int  vr0    = (2 * p) / T;
-    const int  vr1    = (2 * p + 1) / T;
-    const int  vt0    = (2 * p) % T;
-    const int  vt1    = (2 * p + 1) % T;
-    float xs0 = 0.0f, xs1 = 0.0f;
-    if (gather) {
-        xs0 = job.seg[si].xscale[vt0];
-        xs1 = job.seg[si].xscale[vt1];
-    }
-
-    const half2 magic = __float2half2_rn(fn_wq<8>::magic);
-    for (int tile = blockIdx.x - b0; tile < ntiles; tile += nb) {
-        const fn_dense_seg & sg = job.seg[si_mem];
-        constexpr int SBK = fn_wq<8>::sblk / 16;
-        const uint4 * wr = (const uint4 *) sg.W + (size_t) tile * (R * NT * S) + k;
-        const half *  dr = sg.D + (size_t) tile * (R * NT * S / SBK) + k / SBK;
-        uint4 v[R];
-        half  d[R];
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            v[r] = __ldg(wr + r * (NT * S));
-            d[r] = dr[r * (NT * S / SBK)];
-        }
-        float rs0 = 0.0f, rs1 = 0.0f;
-        if (gather) {
-            rs0 = sg.rowscale[tile * R + vr0];
-            rs1 = sg.rowscale[tile * R + vr1];
-        }
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            half s[(R / 2) * T];
-#pragma unroll
-            for (int r = 0; r < R / 2; ++r) {
-                half2 w[8];
-                fn_wq<8>::decode(v[h * (R / 2) + r], magic, w);
-                const half drh = d[h * (R / 2) + r];
-#pragma unroll
-                for (int t = 0; t < T_REG; ++t) {
-                    half2 acc = __hmul2(w[0], a_lo[t][0]);
-#pragma unroll
-                    for (int c = 1; c < 8; ++c) {
-                        acc = __hfma2(w[c], a_lo[t][c], acc);
-                    }
-                    s[r * T + t] = __hmul(__hadd(__low2half(acc), __high2half(acc)), drh);
-                }
-#pragma unroll
-                for (int m = 0; m < T_SMEM; ++m) {
-                    half2 acc = __hmul2(w[0], fn_h2((int) s_a[m][0][k]));
-#pragma unroll
-                    for (int c = 1; c < 8; ++c) {
-                        acc = __hfma2(w[c], fn_h2((int) s_a[m][c][k]), acc);
-                    }
-                    s[r * T + T_REG + m] = __hmul(__hadd(__low2half(acc), __high2half(acc)), drh);
-                }
-                if constexpr (T == 8) {
-                    const int4 * ap7 = (const int4 *) (sg.X + (int64_t) 7 * sg.xstride + k * 8);
-                    const int4 a0 = __ldg(ap7 + 0);
-                    const int4 a1 = __ldg(ap7 + 1);
-                    half2 acc = __hmul2(w[0], fn_h2(a0.x));
-                    acc = __hfma2(w[1], fn_h2(a0.y), acc);
-                    acc = __hfma2(w[2], fn_h2(a0.z), acc);
-                    acc = __hfma2(w[3], fn_h2(a0.w), acc);
-                    acc = __hfma2(w[4], fn_h2(a1.x), acc);
-                    acc = __hfma2(w[5], fn_h2(a1.y), acc);
-                    acc = __hfma2(w[6], fn_h2(a1.z), acc);
-                    acc = __hfma2(w[7], fn_h2(a1.w), acc);
-                    s[r * T + 7] = __hmul(__hadd(__low2half(acc), __high2half(acc)), drh);
-                }
-            }
-            int pr[NPG / 2];
-#pragma unroll
-            for (int q = 0; q < NPG / 2; ++q) {
-                pr[q] = fn_i2(__halves2half2(s[2 * q], s[2 * q + 1]));
-            }
-#pragma unroll
-            for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-#pragma unroll
-                for (int q = 0; q < NPG / 2; ++q) {
-                    pr[q] = fn_i2(__hadd2(fn_h2(pr[q]), fn_h2(__shfl_xor_sync(0xffffffff, pr[q], off))));
-                }
-            }
-            if (tid % WARP_SIZE == 0) {
-#pragma unroll
-                for (int q = 0; q < NPG / 2; ++q) {
-                    s_part[h * (NPG / 2) + q][tid / WARP_SIZE] = pr[q];
-                }
-            }
-        }
-        __syncthreads();
-        if (gather) {
-            const fn_dense_seg & so = job.seg[si_mem];
-            const float2 f = fn_gather_few(&s_part[p][0], NSP);
-            so.dst[vt0 * so.dst_stride + tile * R + vr0] = f.x * rs0 * xs0;
-            so.dst[vt1 * so.dst_stride + tile * R + vr1] = f.y * rs1 * xs1;
-        }
-        __syncthreads();
-    }
-#else
-    GGML_UNUSED_VARS(job);
-    NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-}
-
 template <int N, int R, int TPR, int BPS, int Q>
 static void fn_dense_launch_seg(const int s, const int grid, cudaStream_t stream, const fn_dense_job & job) {
-    if constexpr (Q == 8 && TPR == 128 && (N == 7 || N == 8)) {
-        if (fn_dense_t78_smem_enabled()) {
-            if (s == 1) {
-                fn_dense_p8_smem<N, 8, 128, 4, 1><<<grid, 128, 0, stream>>>(job);
-            } else if (s == 2) {
-                fn_dense_p8_smem<N, 8, 128, 4, 2><<<grid, 128, 0, stream>>>(job);
-            } else {
-                fn_dense_p8_smem<N, 8, 128, 4, 4><<<grid, 128, 0, stream>>>(job);
-            }
-            return;
-        }
-    }
     if (s == 1) {
         fn_dense_p8<N, R, TPR, 1, BPS, 1, Q><<<grid, TPR, 0, stream>>>(job);
     } else if (s == 2) {
@@ -1621,18 +1424,14 @@ static void name(const int nt, const fn_dense_geom & gm, const fn_dense_job & jo
     FN_DENSE_ROW_DISPATCH(N, 8, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
 #define FN_DENSE_ROW_CASE_4(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
     FN_DENSE_ROW_DISPATCH(N, 4, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
-#define FN_DENSE_ROW_CASE_5(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
-    FN_DENSE_ROW_DISPATCH(N, 5, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
 #define FN_DENSE_ROW_CASE_9(N, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128) \
     FN_DENSE_ROW_DISPATCH(N, 9, R20, B20, R40, B40, R160, B160, R192, B192, R384, B384, R16, B16, R32, B32, R128, B128)
 
 FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p8,    FN_DENSE_TABLE,    8)
 FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p4,    FN_DENSE_TABLE_P4, 4)
-FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_p4s16, FN_DENSE_TABLE_P4, 5)
 FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_mixed, FN_DENSE_TABLE_P4, 9)
 
 #undef FN_DENSE_ROW_CASE_9
-#undef FN_DENSE_ROW_CASE_5
 #undef FN_DENSE_ROW_CASE_4
 #undef FN_DENSE_ROW_CASE_8
 #undef FN_DENSE_ROW_DISPATCH
@@ -1641,8 +1440,6 @@ FN_DENSE_DEFINE_LAUNCH(fn_dense_launch_mixed, FN_DENSE_TABLE_P4, 9)
 static void fn_dense_launch(const int nt, const fn_dense_geom & gm, const fn_dense_job & job, const int grid, const int q, cudaStream_t stream) {
     if (q == 9) {
         fn_dense_launch_mixed(nt, gm, job, grid, stream);
-    } else if (q == 5) {
-        fn_dense_launch_p4s16(nt, gm, job, grid, stream);
     } else if (q == 4) {
         fn_dense_launch_p4(nt, gm, job, grid, stream);
     } else {
@@ -1656,7 +1453,7 @@ struct fn_dense_part {
     int64_t       rows, cols;
     int64_t       w_rows;     // total repacked rows in w (rows + tail_rows)
     const float * rowscale;
-    int           q = 8;      // the code width: 8 (P8), 4 (P4), 5 (P4 with a scale per 16 columns)
+    int           q = 8;      // the code width: 8 (P8), 4 (P4)
     int           part;       // which of the row's parts (S > 1)
     const half *  X;          // activations: [T][xstride halves]
     int           xstride;
@@ -1725,10 +1522,9 @@ static void fn_dense_q(const int nt, const fn_dense_part * parts, const int n, c
         }
         const fn_dense_part & pt  = parts[i];
         const int             wb  = pt.q == 8 ? fn_wq<8>::bytes : fn_wq<4>::bytes; // per 16 columns
-        const int             sbk = pt.q == 5 ? 1 : 2;                              // threads per block scale
         end += nb[i];
         sg.W          = pt.w + (size_t) pt.part*gm.tpr*wb;
-        sg.D          = (const half *) (pt.w + pt.w_rows*pt.cols*wb/16) + (size_t) pt.part*(gm.tpr/sbk);
+        sg.D          = (const half *) (pt.w + pt.w_rows*pt.cols*wb/16) + (size_t) pt.part*(gm.tpr/2);
         sg.q          = pt.q;
         sg.rowscale   = pt.rowscale;
         sg.X          = (const half2 *) pt.X;
@@ -1752,8 +1548,8 @@ static void fn_dense(const int nt, const fn_dense_part * parts, const int n, con
         return;
     }
     fn_dense_part group[FN_MAX_SEG];
-    static const int widths[3] = { 8, 4, 5 };
-    for (int pass = 0; pass < 3; ++pass) {
+    static const int widths[2] = { 8, 4 };
+    for (int pass = 0; pass < 2; ++pass) {
         int m = 0;
         for (int i = 0; i < n; ++i) {
             if (parts[i].q == widths[pass]) {
@@ -2144,7 +1940,7 @@ static fn_dense_part fn_dense_part_of(const ggml_tensor * w, const ggml_cuda_fn_
     pt.rows       = w->ne[1] - plane.tail_rows;
     pt.cols       = w->ne[0];
     pt.rowscale   = plane.rowscale;
-    pt.q          = plane.q4 ? (plane.s16 ? 5 : 4) : 8;
+    pt.q          = plane.q4 ? 4 : 8;
     pt.part       = part;
     pt.X          = fn_act_X(x);
     pt.xstride    = x.n;
@@ -2348,7 +2144,7 @@ void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
     auto candidate = [](const ggml_tensor * node) {
         const ggml_tensor * w = node->src[0];
         const ggml_tensor * x = node->src[1];
-        return node->op == GGML_OP_MUL_MAT && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q4_16) && w->ne[2] == 1 && w->ne[3] == 1 &&
+        return node->op == GGML_OP_MUL_MAT && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) && w->ne[2] == 1 && w->ne[3] == 1 &&
                x->type == GGML_TYPE_F32 && x->ne[1] <= FN_MAX_T && x->ne[2] == 1 && x->ne[3] == 1 &&
                fn_dense_geometry(w->ne[0]) && w->ne[0]/16 != 640 && w->ne[0]/16 != 512;
     };

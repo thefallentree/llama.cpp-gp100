@@ -482,10 +482,6 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
-        // Q4_1_G64 is 64-wide. Tensors whose K is only 32-aligned (common
-        // on non-Qwen heads, some MoE experts, odd vocab) must not abort
-        // the whole file — demote to Q4_1 (same affine nibbles, 32-block).
-        case GGML_TYPE_Q4_1_G64: return GGML_TYPE_Q4_1;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
@@ -3166,7 +3162,6 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: return GGML_TYPE_Q4_0;
         case LLAMA_FTYPE_MOSTLY_Q4_1: return GGML_TYPE_Q4_1;
-        case LLAMA_FTYPE_MOSTLY_Q4_1_G64: return GGML_TYPE_Q4_1_G64;
         case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;

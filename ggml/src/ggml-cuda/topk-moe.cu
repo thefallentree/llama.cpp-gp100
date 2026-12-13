@@ -1,7 +1,6 @@
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
 #include "topk-moe.cuh"
-#include "fn-moe-kq.cuh"
 
 #include <cmath>
 #include <initializer_list>
@@ -153,8 +152,7 @@ static __device__ __forceinline__ void topk_moe_row_device(
         const int             n_expert_used,
         const float           clamp_val,
         const float           scale_val,
-        const topk_moe_config config,
-        int32_t *             s_ids_row = nullptr) {
+        const topk_moe_config config) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     if (!config.delayed_softmax) {
@@ -286,9 +284,6 @@ static __device__ __forceinline__ void topk_moe_row_device(
                     output_weights[i] = max_val;
                 }
             }
-            if (s_ids_row != nullptr && k < 8) {
-                s_ids_row[k] = max_expert;
-            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -383,13 +378,12 @@ __global__ void topk_moe_cuda(const float *         logits,
         wt, weights, ids, bias, n_expert_used, clamp_val, scale_val, config);
 }
 
-// Single-launch fused F32 router GEMV + softmax/sigmoid + TopK + weight norm + W4-K4 dedup group emit
+// Single-launch fused F32 router GEMV + softmax/sigmoid + TopK + weight norm
 // (n_experts in {128, 256} for NT = 1..8, n_experts = 512 for NT = 1..4):
 //   - gridDim.x = n_experts / 4 CTAs of dim3(32, 4) = 128 threads compute 4 expert rows/CTA across all NT tokens,
 //     write logits_buf [NT, n_experts], fence to L2, and retire via atomicAdd(retire_cnt, 1u);
 //   - the single winning last CTA resets *retire_cnt = 0u (CUDA-Graph-safe), reads logits_buf coherently from L2
-//     (volatile load on sm_60), runs topk_moe_row_device, and (for NT >= 2) emits deduplicated expert groups into
-//     w4_moe_groups() with zero extra kernel launches.
+//     (volatile load on sm_60), and runs topk_moe_row_device.
 template <int n_experts, int NT, bool has_bias>
 __launch_bounds__(4 * ggml_cuda_get_physical_warp_size(), 2)
 __global__ void topk_moe_f32_gemv_cuda(
@@ -400,8 +394,6 @@ __global__ void topk_moe_f32_gemv_cuda(
         int32_t *                  ids,
         const float *              bias,
         unsigned int *             retire_cnt,
-        fn_moe_kq_group *          groups_out,
-        int32_t *                  n_groups_out,
         const int                  ne00,
         const int64_t              s01,
         const int64_t              s11,
@@ -480,7 +472,6 @@ __global__ void topk_moe_f32_gemv_cuda(
     }
 
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
-    __shared__ int32_t s_ids[NT >= 2 ? 64 : 1];
 
     if constexpr (NT <= 4) {
         float wt[experts_per_thread];
@@ -499,12 +490,10 @@ __global__ void topk_moe_f32_gemv_cuda(
         __syncthreads();
 
         if (wy < NT) {
-            int32_t * row_ids   = ids + wy * n_experts;
-            int32_t * s_ids_row = (NT >= 2 && groups_out != nullptr && n_expert_used <= 8)
-                ? (s_ids + wy * n_expert_used) : nullptr;
+            int32_t * row_ids = ids + wy * n_experts;
             topk_moe_row_device<n_experts, experts_per_thread, has_bias>(
                 wt, weights + wy * n_expert_used, row_ids, bias,
-                n_expert_used, clamp_val, scale_val, config, s_ids_row);
+                n_expert_used, clamp_val, scale_val, config);
         }
     } else {
         // NT in 5..8 (n_experts <= 256): stage all NT rows into shared memory so weights/ids may safely alias logits_buf.
@@ -528,79 +517,10 @@ __global__ void topk_moe_f32_gemv_cuda(
                 const int expert  = i + lane;
                 wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? row_logits[expert] : -INFINITY;
             }
-            int32_t * row_ids   = ids + r * n_experts;
-            int32_t * s_ids_row = (groups_out != nullptr && n_expert_used <= 8)
-                ? (s_ids + r * n_expert_used) : nullptr;
+            int32_t * row_ids = ids + r * n_experts;
             topk_moe_row_device<n_experts, experts_per_thread, has_bias>(
                 wt, weights + r * n_expert_used, row_ids, bias,
-                n_expert_used, clamp_val, scale_val, config, s_ids_row);
-        }
-    }
-
-    if constexpr (NT >= 2) {
-        if (groups_out != nullptr && n_expert_used >= 1 && n_expert_used <= 8) {
-            __syncthreads();
-            if (wy == 0) {
-                const int npairs = n_expert_used * NT;
-                const int e0     = lane < npairs ? s_ids[lane] : -2;
-                const int e1     = (lane + 32) < npairs ? s_ids[lane + 32] : -2;
-                uint32_t  rem0   = npairs >= 32 ? 0xffffffffu : ((1u << npairs) - 1u);
-                uint32_t  rem1   = npairs >  32 ? (npairs == 64 ? 0xffffffffu : ((1u << (npairs - 32)) - 1u)) : 0u;
-                int       ng     = 0;
-                while (rem0 | rem1) {
-                    const int first    = rem0 ? (__ffs((int) rem0) - 1) : (32 + __ffs((int) rem1) - 1);
-                    const int target_e = first < 32 ? __shfl_sync(0xffffffffu, e0, first)
-                                                    : __shfl_sync(0xffffffffu, e1, first - 32);
-                    uint32_t m0, m1;
-                    if (target_e < 0 || target_e >= n_experts) {
-                        m0 = first < 32 ? (1u << first) : 0u;
-                        m1 = first >= 32 ? (1u << (first - 32)) : 0u;
-                    } else {
-                        m0 = __ballot_sync(0xffffffffu, e0 == target_e) & rem0;
-                        m1 = __ballot_sync(0xffffffffu, e1 == target_e) & rem1;
-                    }
-                    uint32_t take0    = 0u;
-                    uint32_t take1    = 0u;
-                    uint32_t pairs_lo = 0u;
-                    uint32_t pairs_hi = 0u;
-                    int      cnt      = 0;
-                    uint32_t t0       = m0;
-                    uint32_t t1       = m1;
-                    while (t0 && cnt < 8) {
-                        const int      b   = __ffs((int) t0) - 1;
-                        const uint32_t lsb = 1u << b;
-                        take0 |= lsb;
-                        if (cnt < 4) { pairs_lo |= ((uint32_t) b) << (8 * cnt); }
-                        else         { pairs_hi |= ((uint32_t) b) << (8 * (cnt - 4)); }
-                        t0 ^= lsb;
-                        ++cnt;
-                    }
-                    while (t1 && cnt < 8) {
-                        const int      b   = __ffs((int) t1) - 1;
-                        const uint32_t lsb = 1u << b;
-                        take1 |= lsb;
-                        const uint32_t pid = (uint32_t) (32 + b);
-                        if (cnt < 4) { pairs_lo |= pid << (8 * cnt); }
-                        else         { pairs_hi |= pid << (8 * (cnt - 4)); }
-                        t1 ^= lsb;
-                        ++cnt;
-                    }
-                    rem0 &= ~take0;
-                    rem1 &= ~take1;
-                    if (lane == 0) {
-                        fn_moe_kq_group grp;
-                        grp.e          = target_e;
-                        grp.n_m        = (uint32_t) cnt;
-                        grp.pairs_lo   = pairs_lo;
-                        grp.pairs_hi   = pairs_hi;
-                        groups_out[ng] = grp;
-                    }
-                    ++ng;
-                }
-                if (lane == 0 && n_groups_out != nullptr) {
-                    *n_groups_out = ng;
-                }
-            }
+                n_expert_used, clamp_val, scale_val, config);
         }
     }
 }
@@ -730,8 +650,6 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
 
-    ctx.w4_moe_grp_clear();
-
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
@@ -847,7 +765,6 @@ static void launch_topk_moe_gemv_nt(
         ggml_backend_cuda_context & ctx,
         const float * w_d, const float * x_d, float * logits_d,
         float * weights_d, int32_t * ids_d, const float * bias_d,
-        fn_moe_kq_group * groups_d, int32_t * n_groups_d,
         const int n_rows, const int ne00, const int64_t s01, const int64_t s11, const bool vec4,
         const int n_expert_used, const float clamp_val, const float scale_val, const topk_moe_config & config) {
     const dim3 grid(n_experts / 4, 1, 1);
@@ -857,7 +774,7 @@ static void launch_topk_moe_gemv_nt(
 #define TOPK_GEMV_CASE(NT_VAL) \
         case NT_VAL: \
             topk_moe_f32_gemv_cuda<n_experts, NT_VAL, has_bias><<<grid, block, 0, stream>>>( \
-                w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, groups_d, n_groups_d, \
+                w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, \
                 ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config); \
             break;
     switch (n_rows) {
@@ -868,7 +785,7 @@ static void launch_topk_moe_gemv_nt(
         case 5:
             if constexpr (n_experts <= 256) {
                 topk_moe_f32_gemv_cuda<n_experts, 5, has_bias><<<grid, block, 0, stream>>>(
-                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, groups_d, n_groups_d,
+                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt,
                     ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config);
                 break;
             }
@@ -876,7 +793,7 @@ static void launch_topk_moe_gemv_nt(
         case 6:
             if constexpr (n_experts <= 256) {
                 topk_moe_f32_gemv_cuda<n_experts, 6, has_bias><<<grid, block, 0, stream>>>(
-                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, groups_d, n_groups_d,
+                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt,
                     ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config);
                 break;
             }
@@ -884,7 +801,7 @@ static void launch_topk_moe_gemv_nt(
         case 7:
             if constexpr (n_experts <= 256) {
                 topk_moe_f32_gemv_cuda<n_experts, 7, has_bias><<<grid, block, 0, stream>>>(
-                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, groups_d, n_groups_d,
+                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt,
                     ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config);
                 break;
             }
@@ -892,7 +809,7 @@ static void launch_topk_moe_gemv_nt(
         case 8:
             if constexpr (n_experts <= 256) {
                 topk_moe_f32_gemv_cuda<n_experts, 8, has_bias><<<grid, block, 0, stream>>>(
-                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt, groups_d, n_groups_d,
+                    w_d, x_d, logits_d, weights_d, ids_d, bias_d, retire_cnt,
                     ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config);
                 break;
             }
@@ -951,15 +868,9 @@ void ggml_cuda_op_topk_moe_gemv(ggml_backend_cuda_context &     ctx,
     const bool vec4 = (ne00 % 4) == 0 && (s01 % 4) == 0 && (s11 % 4) == 0 &&
                       (((uintptr_t) w_d) & 0xF) == 0 && (((uintptr_t) x_d) & 0xF) == 0;
 
-    const bool emit_groups = ggml_cuda_fn_moe_kq_dedup_enabled() && n_rows >= 2 && n_rows <= 8 &&
-                             n_expert_used >= 1 && n_expert_used <= 8 && ctx.w3_sync_mem != nullptr;
-    fn_moe_kq_group * groups_d   = emit_groups ? (fn_moe_kq_group *) ctx.w4_moe_groups() : nullptr;
-    int32_t *         n_groups_d = emit_groups ? ctx.w4_moe_n_groups() : nullptr;
-
 #define TOPK_GEMV_LAUNCH(NE, HB) \
-    launch_topk_moe_gemv_nt<NE, HB>(ctx, w_d, x_d, logits_d, weights_d, ids_d, bias_d, groups_d, n_groups_d, \
+    launch_topk_moe_gemv_nt<NE, HB>(ctx, w_d, x_d, logits_d, weights_d, ids_d, bias_d, \
         n_rows, ne00, s01, s11, vec4, n_expert_used, clamp_val, scale_val, config)
-    ctx.w4_moe_grp_clear();
 
     if (bias) {
         switch (n_experts) {
@@ -977,13 +888,4 @@ void ggml_cuda_op_topk_moe_gemv(ggml_backend_cuda_context &     ctx,
         }
     }
 #undef TOPK_GEMV_LAUNCH
-    if (emit_groups) {
-        ctx.w4_moe_grp_ids_data = ids->data;
-        ctx.w4_moe_grp_n_used   = n_expert_used;
-        ctx.w4_moe_grp_nt       = n_rows;
-        ctx.w4_moe_grp_ne02     = n_experts;
-        ctx.w4_moe_grp_si1      = (int) (ids->nb[1] / sizeof(int32_t));
-    } else {
-        ctx.w4_moe_grp_clear();
-    }
 }

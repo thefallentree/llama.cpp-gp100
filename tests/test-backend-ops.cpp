@@ -8665,109 +8665,6 @@ struct test_fn_dflash2_selector_score : public test_case {
     }
 };
 
-// W4-K4 end-to-end: fused F32 router GEMV + TopK directly emitting w4_moe_groups() into dedup K-quant MoE FFN.
-struct test_router_moe_kq_dedup : public test_case {
-    const int     n_expert;
-    const int     n_used;
-    const int64_t nt;
-    const int64_t k;
-    const int64_t m;
-
-    ggml_tensor * w_router {};
-    ggml_tensor * x_in     {};
-
-    test_router_moe_kq_dedup(int n_expert, int n_used, int64_t nt, int64_t k, int64_t m)
-        : n_expert(n_expert), n_used(n_used), nt(nt), k(k), m(m) {}
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "ROUTER_MOE_KQ_DEDUP";
-    }
-
-    std::string vars() override {
-        return VARS_TO_STR5(n_expert, n_used, nt, k, m);
-    }
-
-    double max_nmse_err() override {
-        return 1e-3;
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        w_router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_expert);
-        x_in     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, nt);
-        ggml_set_name(w_router, "w_router");
-        ggml_set_name(x_in,     "x_in");
-
-        ggml_tensor * logits  = ggml_mul_mat(ctx, w_router, x_in);
-        ggml_tensor * probs   = ggml_soft_max(ctx, logits);
-        ggml_tensor * experts = ggml_argsort(ctx, probs, GGML_SORT_ORDER_DESC);
-        ggml_tensor * ids     = ggml_view_2d(ctx, experts, n_used, nt, experts->nb[1], 0);
-        ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, nt), ids);
-        weights = ggml_reshape_2d(ctx, weights, n_used, nt);
-        ggml_tensor * wsum = ggml_sum_rows(ctx, weights);
-        wsum    = ggml_clamp(ctx, wsum, 1e-12f, INFINITY);
-        weights = ggml_div(ctx, weights, wsum);
-        weights = ggml_reshape_3d(ctx, weights, 1, n_used, nt);
-
-        ggml_tensor * gate_exps = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, k, m, n_expert);
-        ggml_tensor * up_exps   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, k, m, n_expert);
-        ggml_tensor * down_exps = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, m, k, n_expert);
-
-        ggml_tensor * cur  = ggml_reshape_3d(ctx, x_in, k, 1, nt);
-        ggml_tensor * up   = ggml_mul_mat_id(ctx, up_exps,   cur, ids);
-        ggml_tensor * gate = ggml_mul_mat_id(ctx, gate_exps, cur, ids);
-        ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
-        ggml_tensor * down = ggml_mul_mat_id(ctx, down_exps, act, ids);
-        ggml_tensor * wtd  = ggml_mul(ctx, down, weights);
-
-        std::vector<ggml_tensor *> views(n_used);
-        for (int s = 0; s < n_used; ++s) {
-            views[s] = ggml_view_2d(ctx, wtd, k, nt, wtd->nb[2], (size_t) s * wtd->nb[1]);
-            if (mode == MODE_TEST && gf != nullptr) {
-                ggml_build_forward_expand(gf, views[s]);
-            }
-        }
-        ggml_tensor * out = views[0];
-        for (int s = 1; s < n_used; ++s) {
-            out = ggml_add(ctx, out, views[s]);
-            if (mode == MODE_TEST && gf != nullptr) {
-                ggml_build_forward_expand(gf, out);
-            }
-        }
-        ggml_set_name(out, "router_moe_kq_out");
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
-                continue;
-            }
-            init_tensor_uniform(t, -0.15f, 0.15f);
-        }
-        // Make router logits well-separated with intentional cross-token expert reuse (dedup groups n_m = 1, 2, 3, >=4).
-        std::vector<float> hx((size_t) k * nt, 0.0f);
-        std::vector<float> hw((size_t) k * n_expert, 0.0f);
-        for (int64_t r = 0; r < nt; ++r) {
-            hx[(size_t) r * k + r] = 1.0f;
-            for (int64_t c = 8; c < k; ++c) {
-                hx[(size_t) r * k + c] = 0.05f * (float) ((r + c) % 7 - 3);
-            }
-        }
-        for (int e = 0; e < n_expert; ++e) {
-            for (int64_t r = 0; r < nt; ++r) {
-                // Shared popular experts (0..3) across all tokens + token-specific experts to exercise all n_m branches.
-                const int rank_score = (e < 4) ? (n_expert - e) : ((e + (int) r * 5) % (n_expert - 4));
-                hw[(size_t) e * k + r] = 0.05f * (float) rank_score;
-            }
-        }
-        ggml_backend_tensor_set(x_in,     hx.data(), 0, ggml_nbytes(x_in));
-        ggml_backend_tensor_set(w_router, hw.data(), 0, ggml_nbytes(w_router));
-    }
-};
-
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -14099,7 +13996,7 @@ struct test_falcon : public test_llm {
 // ###########################################
 static const ggml_type all_types[] = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
-    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1_G64,
+    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q1_0,
@@ -14123,7 +14020,6 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q2_0,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1, // for I8MM tests
-    GGML_TYPE_Q4_1_G64,
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
     GGML_TYPE_F8_E4M3,
@@ -16002,12 +15898,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // batches wider than MMVQ_MAX_BATCH_SIZE that the sm_60 mat-vec paths run as several passes
     for (int n : { 9, 12, 16, 17, 31, 32 }) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_1, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, 1024, {1, 1}, {1, 1}));
-    }
-    // tall Q4_1 matrices at even widths >= 6: the sm_60 mat-vec's 8-row tile and its paired epilogue
-    for (int n : { 6, 8 }) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_1, GGML_TYPE_F32, 2048, n, 5120, {1, 1}, {1, 1}));
     }
     // Q8_0 on the sm_60 FP16 path (output heads): every verify width, both block parities per row
     for (int n = 2; n <= 8; ++n) {
@@ -16738,17 +16629,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_fn_dflash2_selector_score(256, 16, 16, 6, 1, 2048, 1.0f,  0.0f, true));
         test_cases.emplace_back(new test_fn_dflash2_selector_score(256, 16, 16, 6, 2, 2048, 0.5f, 30.0f, true));
         test_cases.emplace_back(new test_fn_dflash2_selector_score(256, 16,  1, 1, 2, 2048, 0.7f, 20.0f, true));
-        //   - W4-K4: end-to-end router GEMV -> w4_moe_groups() -> dedup K-quant MoE FFN (n = 2..8) + exact-width n = 5..8
-        for (int n : {2, 3, 5, 8}) {
-            test_cases.emplace_back(new test_router_moe_kq_dedup(128, 8, n, 2048, 256));
-        }
+        //   - K-quant MoE down_exps at exact widths n = 5..8
         for (int n : {5, 6, 7, 8}) {
             test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256, /*dup =*/ false, /*skip =*/ false));
             test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256, /*dup =*/ false, /*skip =*/ false));
             test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 16, 8, n, 2048, 256, /*dup =*/ true,  /*skip =*/ false));
             test_cases.emplace_back(new test_moe_kq_ffn(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, 12, 8, n, 2048, 256, /*dup =*/ true,  /*skip =*/ true));
         }
-        //   - W4-K5: planar Q8_0 ("P8", weights = true) T = 7..8 SMEM-tiled R=8 BPS=4 across S = 1, 2, 4 (k = 2048, 4096, 8192)
+        //   - W4-K5: planar Q8_0 ("P8", weights = true) T = 7..8 at R=8 across S = 1, 2, 4 (k = 2048, 4096, 8192)
         for (int n : {7, 8}) {
             for (int64_t k : {2048, 4096, 8192}) {
                 test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
@@ -18572,10 +18460,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     // Sharded output head of a 248k-vocabulary model on two GPUs (124160 rows x 5120) at the
-    // speculative verify widths; Q8_0 is the usual head type, Q4_1 the sm_60 FP16 path's type.
+    // speculative verify widths (Q8_0 on the sm_60 FP16 path).
     for (int n : {4, 8}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 124160, n, 5120, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_1, GGML_TYPE_F32, 124160, n, 5120, {1, 1}, {1, 1}));
     }
 
     // DeepSeek-V4.1-Flash routed experts at the decode widths (6 of 16 experts here): Q2_K gate/up (k = 5120, one activation

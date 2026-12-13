@@ -8,11 +8,10 @@ extern "C" {
 
 #define RPC_PROTO_MAJOR_VERSION    11
 #define RPC_PROTO_MINOR_VERSION    0
-#define RPC_PROTO_PATCH_VERSION    6   // the fork's ops (fn-engine, flash_attn_sel, dsv4 hc, delta net) + ALLOC_HOST_BUFFER; type ids G64 99 / Q4_16 100, F8_E4M3 43, GGML_OP_SLEEP: client and server are the same build
+#define RPC_PROTO_PATCH_VERSION    7   // the fork's ops (fn-engine, flash_attn_sel, dsv4 hc, delta net) + ALLOC_HOST_BUFFER + GGML_OP_SLEEP: client and server are the same build
 
 #ifdef  __cplusplus
 static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
-static_assert(GGML_TYPE_COUNT == 101, "GGML_TYPE_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

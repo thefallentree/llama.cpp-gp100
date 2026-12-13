@@ -7667,9 +7667,6 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
-    # 44..98 unused: this fork's own types sit at 99+ so upstream's new ids never collide (old files: rel3_retype.py)
-    Q4_1_G64 = 99
-    Q4_16   = 100
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7727,7 +7724,6 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
-    MOSTLY_Q4_1_G64      = 99  # except 1d tensors (this fork; was 42 before rel3)
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7923,8 +7919,6 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
-    GGMLQuantizationType.Q4_1_G64: (64, 36),
-    GGMLQuantizationType.Q4_16:   (16, 2 + 8),
     GGMLQuantizationType.F8_E4M3: (1, 1),
 }
 

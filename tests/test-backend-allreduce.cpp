@@ -479,6 +479,7 @@ static void usage(char ** argv) {
     printf("  perf     performance evaluation\n\n");
     printf("Options:\n");
     printf("  -d <dev,...>       devices to build the groups from, a device can be given more than once\n");
+    printf("  --rpc <srv,...>    comma-separated RPC servers (host:port) to register\n");
     printf("                     (default: all GPU devices)\n");
     printf("  -n <n,...>         group sizes to test (default: 2 up to the number of devices)\n");
     printf("  -m <method,...>    methods to test: native, nccl, internal, generic (default: all available)\n");
@@ -495,6 +496,7 @@ static void usage(char ** argv) {
 int main(int argc, char ** argv) {
     test_mode                mode = MODE_TEST;
     std::vector<std::string> dev_names;
+    std::vector<std::string> rpc_servers;
     std::vector<size_t>      group_sizes;
     std::vector<std::string> method_filter;
     std::vector<ggml_type>   types = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 };
@@ -511,6 +513,8 @@ int main(int argc, char ** argv) {
             mode = MODE_PERF;
         } else if (arg == "-d" && has_value) {
             dev_names = split_list(argv[++i]);
+        } else if (arg == "--rpc" && has_value) {
+            rpc_servers = split_list(argv[++i]);
         } else if (arg == "-n" && has_value) {
             for (const std::string & s : split_list(argv[++i])) {
                 group_sizes.push_back((size_t) std::stoul(s));
@@ -561,6 +565,28 @@ int main(int argc, char ** argv) {
 
     ggml_time_init();
     ggml_backend_load_all();
+
+    if (!rpc_servers.empty()) {
+        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+        if (rpc_reg == nullptr) {
+            fprintf(stderr, "error: RPC backend not available\n");
+            return 1;
+        }
+        typedef ggml_backend_reg_t (*add_fn_t)(const char *);
+        auto add_fn = (add_fn_t) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server");
+        if (add_fn == nullptr) {
+            fprintf(stderr, "error: ggml_backend_rpc_add_server not found\n");
+            return 1;
+        }
+        for (const std::string & s : rpc_servers) {
+            ggml_backend_reg_t reg = add_fn(s.c_str());
+            if (reg == nullptr) {
+                fprintf(stderr, "error: failed to add RPC server '%s'\n", s.c_str());
+                return 1;
+            }
+            ggml_backend_register(reg);
+        }
+    }
 
     std::vector<ggml_backend_dev_t> devs;
     if (dev_names.empty()) {

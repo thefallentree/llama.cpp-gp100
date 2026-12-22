@@ -1,108 +1,95 @@
-# llama.cpp
+# llama.cpp-gp100: llama.cpp for Tesla P100 (sm_60)
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) for NVIDIA Pascal **sm_60**:
+the Tesla P100 (GP100, 16 GB HBM2). The P100 has no tensor cores and no `dp4a`, but runs half-precision FMA
+on `half2` pairs (HFMA2) at twice its fp32 rate. This fork serves large mixture-of-experts and hybrid models on a
+cluster of these cards: HFMA2-backed dense/MoE/i-quant kernels, planar weight layouts, fused decode/GDN/DFlash2
+graphs, a host expert tier, and 3-node pipelined prefill + RoCE cache pull.
 
-<div align="center">
+The branch `sm60` tracks upstream `ggml-org/llama.cpp` ([`cbaade73f`](https://github.com/ggml-org/llama.cpp/commit/cbaade73f)),
+with identical `GGML_TYPE_COUNT` (`44`) to upstream.
 
-<b>LLM inference in C/C++</b>
+## Supported models and measured speeds
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+Measured on 2x Tesla P100 16 GB per node (CUDA 12.9, driver 580, locked clocks `1328/715 MHz`):
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani%20OR%20author%3Aanujj%20OR%20author%3AAaronStGeorge%20OR%20author%3Aanavp-nvidia%20OR%20author%3AGeramy%20OR%20author%3Atboinovski1%20OR%20author%3Awanghqc)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+| model | setup | decode | prefill |
+|---|---|---|---|
+| **NemoChonk-Nano-95B-A7B** (`nemochonk`, `MXFP4_MOE_NM5` + `mtp-nm7-64k`) | 3-node 6x P100 SPMD `TP=6` (K3 RoCEv2 `:9600`), `400K` context (`q8_0`/`q8_0` KV) | `126.07 tok/s` live 4-domain mean (`139.4/136.6/115.9/112.5 tok/s`) | `1,949.0 tok/s` (`pp~16K`) / `1,858.4 tok/s` (`pp~65K`) |
+| **Qwen4-35B-A3B** (`qwen4exp`, `UD-Q4_K_XL` + `DFlash2 Q8_0`) | 1 node 2x P100 `-sm tensor -ts 1,1`, `262K` context (`q4_0`/`q4_0` KV), `per_layer_token_embd=CPU` | `85.7 tok/s` `tg128` (`no spec`); `88–154 tok/s` cluster / `166 tok/s` peak math (`DFlash2 Q8_0`, `n_max=7`, `p_cum=0.05`) | `1,437–1,493 tok/s` (1 node); `~3,000 tok/s` HTTP / `3,301 tok/s` peer (3-node 64K RoCE `:9555`) |
+| **DeepSeek-V4.1-Flash** (`deepseek41`, `IQ2_XXS` + Engram `IQ4_NL`) | 1 node 2x P100 `-sm layer -ts 1,1`, `262K` context (`q8_0`/`q8_0` KV), hot/cold host tier | `62 ms/step` median | `113.7 tok/s` (21K cold) |
+| **GLM-5.3-Flash** (`glm5-next`, `Q2_K_S`) | 1 node 2x P100 `-sm layer`, `64K` context, MTP drafting | `126 ms` / draft round (1K) | `58.5 tok/s` (16K) |
+| **Inkling-2-Mini** (`dspark`, `NVFP4`) | `sm_60` NVFP4 + `DSpark` drafter | `NVFP4` / folded `DSpark` head | `sm_60` MMVQ/MMID |
 
-</div>
+## Key features
 
-## Description
+- **3-node SPMD & K3 RoCEv2 AllReduce** (`k3-ibverbs-host.cpp`, `server-spmd.cpp`). Custom RDMA/ibverbs 3-node `TP=6` AllReduce (`GGML_CUDA_K3_PEERS`), phantom remote-device Meta backend, Cork/Uncork RPC batching, `Q5_0->F16` cache with OOM auto-evict retry, and `mmid-mxfp4-sm60.cu` / `mmvq-f16-sm60.cu` (A16 `Q8_0`/`Q4_0`/`Q5_0`) kernels (`1,167` custom `sm_60` kernels, `SPILLS=0`).
+- **sm_60 HFMA2 kernels.** Dedicated mat-vec and `MUL_MAT_ID` kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` (`mmvq-kquant-sm60.cu`, `mmid-f16-sm60.cu`), `MXFP4` (`mmid-mxfp4-sm60.cu`), `Q8_0`/`Q4_0`/`Q5_0` A16 (`mmvq-f16-sm60.cu`), K-quant (`Q2_K`/`Q3_K` in `mmid-kq-sm60.cu`), i-quants (`IQ1`/`IQ2`/`IQ3` in `mmid-iq-sm60.cu`), and `NVFP4`, all verified spill-free (`STACK:0`).
+- **Planar fused decode engine** (`fn-engine.cu`, `fn-moe-kq.cu`). In-place planar repacks (`P8` `Q8_0`, `P4` `Q4_0`, `P6` `Q6_K`), fused GDN input/output (`fn_gdn_out`, `GDN_REPLAY_GATHER`), fused hyper-connection mix & `fn_ar_hc` P2P all-reduce epilogue, fused F32 router TopK (`topk-moe.cu`), fused `n=1` K-quant gate+up+SwiGLU & `nsuper == 1` down kernels, and CUDA graph capture/replay (`GGML_CUDA_GRAPHS_PRE_VOLTA=1`).
+- **Drafters & speculation.** `DFlash2` block diffusion drafting (`attn_mix` tap, tensor-parallel `preselect_ids_dflash2` gather, `pos=0` skip, `p_cum` verify-length buckets, SWA-bounded peer tail replay, `fn_dflash2_*` kernels), `MTP` with reduced draft vocab (`tools/mtp_vocab_build.py`), `DSpark`, and async lookahead (`LLAMA_SPEC_AHEAD=1`).
+- **3-node RoCE prefill & L2/L3 prompt caching.** Pipelined multi-node prefill (`LLAMA_PREFILL_PEER_SERVE=9555`, `LLAMA_PREFILL_PEER_SPLIT`), S4 RoCE cache pull (`LLAMA_PEER_CACHE_PULL=1`), SATA SSD L3 `.lpc` persistence (`LLAMA_CACHE_DISK_DIR`), checkpoint spread (`--checkpoint-spread`), and on-demand vision projector (`LLAMA_MMPROJ_ON_DEMAND=1`).
+- **Hot/cold experts with a host tier.** Frequently routed experts live in VRAM (`LLAMA_EXPERT_HOT`, `LLAMA_EXPERT_HOT_LAYERS`, `LLAMA_EXPERT_ORDER`), cold experts in pinned host memory (`-ot "..._exps_cold=CUDA_Host"`) computed by NUMA-aware AVX-512/AVX2 host workers (`moe-host-cpu.cpp`) with live expert caching (`expert-cache.cu`).
+- **Sparse attention & RPC.** `GGML_OP_FLASH_ATTN_SEL` over `f16`/`q8_0`/`q4_0` KV caches, radix top-k (`top-k.cu`), and RPC host-pinned buffer types (`RPC<i>[host:port]_Host`).
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+## Build
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
-```
-
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
+CUDA 12.x and a driver supporting Tesla P100 (`580` tested). `GGML_NATIVE=ON` builds AVX-512 host-tier kernels for the build machine.
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+    -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DGGML_CUDA_NO_VMM=ON \
+    -DGGML_RPC=ON -DLLAMA_CURL=OFF
+cmake --build build -j --target llama-server ggml-rpc-server llama-bench llama-perplexity test-backend-ops llama-quantize
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+A CPU-only build (`-DGGML_CUDA=OFF`) builds and runs the CPU references of the added ggml ops.
 
-## Documentation
+## Serving examples
 
-#### Tools
+**Qwen4-35B-A3B, 2x P100 tensor split, `262K` context, `DFlash2 Q8_0`, 3-node RoCE `:9555` prefill & L3 disk cache:**
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+```sh
+CUDA_DEVICE_MAX_CONNECTIONS=32 GGML_CUDA_ALLREDUCE=internal GGML_CUDA_AR_COPY_P2P=1 \
+GGML_CUDA_AR_COPY_CHUNK_BYTES=524288 GGML_CUDA_GRAPHS_PRE_VOLTA=1 GGML_CUDA_HOST_NUMA=1 \
+LLAMA_SPEC_AHEAD=1 LLAMA_IDX_CACHE_TYPE=q8_0 LLAMA_KV_PAD_GEOM=8 LLAMA_MTP_KV_ONLY=1 \
+LLAMA_DFLASH2_SKIP_POS0=1 LLAMA_DFLASH2_LEN_BUCKETS=1 LLAMA_PREFILL_PEER_SERVE=9555 \
+LLAMA_PREFILL_PEER_SPLIT=14,28 LLAMA_PEER_CACHE_PULL=1 LLAMA_MMPROJ_ON_DEMAND=1 \
+./llama-server -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    -md dflash2-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-dflash2 --spec-draft-n-max 7 \
+    --spec-draft-p-min 0.0 --spec-draft-p-cum 0.05 --spec-draft-sampling probabilistic \
+    --mmproj mmproj-Qwen4-35B-A3B-Q8_0.gguf --image-min-tokens 512 --image-max-tokens 1536 \
+    -ngl 999 -fa on --fit off -sm tensor -ts 1,1 -ot "per_layer_token_embd=CPU" -lm none \
+    -c 262144 -b 2048 -ub 1024 -ubd 256 -t 8 --parallel 1 --cache-ram 49152 \
+    -ctk q4_0 -ctv q4_0 --spec-draft-type-k f16 --spec-draft-type-v f16 \
+    --ctx-checkpoints 8 --checkpoint-min-step 1024 --slot-prompt-similarity 0.05 \
+    --checkpoint-spread --graph-slots 12 --jinja --host 0.0.0.0 --port 8080
+```
 
-#### Development
+**DeepSeek-V4.1-Flash, 1 node 2x P100 (`-sm layer`), `262K` context, hot/cold host tier:**
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+```sh
+GGML_CUDA_MOE_HOST_THREADS=40 GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE=1 GGML_CUDA_MOE_HOST_POOLS=1 \
+GGML_CUDA_MOE_HOST_PROMPT=1 GGML_CUDA_COLD_PREFETCH_SLOTS=2 GGML_CUDA_COLD_PREFETCH_MIN_TOK=33 \
+LLAMA_EXPERT_ORDER=ds41_expert_order.json LLAMA_EXPERT_HOT=18 LLAMA_EXPERT_HOT_LAYERS=... \
+LLAMA_UBATCH_SMALL_MAX=96 LLAMA_SPEC_AHEAD=0 LLAMA_DSV41_LAYER_SKIP=2 LLAMA_LAZY_WARM=1000 \
+./llama-server -m DeepSeek-V4.1-Flash-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf \
+    -ngl 999 -fa on --fit off -sm layer -ts 1,1 -lm none -lzm on -c 262144 -b 3072 -ub 1536 -t 2 \
+    --parallel 1 --cache-ram 16384 -ctk q8_0 -ctv q8_0 --ctx-checkpoints 8 \
+    --checkpoint-min-step 6144 --slot-prompt-similarity 0.05 --checkpoint-spread \
+    --jinja --host 0.0.0.0 --port 8080
+```
 
-## Contributing
+## Repository notes
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+- `tests/test-backend-ops` covers the added ops and `sm_60` kernels; `tests/test-backend-copy-order`,
+  `tests/test-rpc-graph-cache.sh`, `tests/test-ckpt-spread`, `tests/test-loop-guard`, `tests/test-server-prompt-cache`,
+  and `tests/llama-context` cover the scheduler, RPC, server prompt cache, and context changes.
+- Linux only; the kernels assume `sm_60` (no `dp4a`, HFMA2). The planar decode engine and P2P all-reduce are built
+  for one sequence (`--parallel 1`) across two GPUs per node.
 
-## Acknowledgements
+For everything else (other backends, model support, server API, bindings) see upstream's
+[README](https://github.com/ggml-org/llama.cpp#readme) and [docs](https://github.com/ggml-org/llama.cpp/tree/master/docs).
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server and client, used by `llama-server`, `llama-cli` and model downloading - MIT License
-- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT License
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain or MIT-0
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++, used by `llama-server`, `llama service` and the multimodal subsystem - Public domain
-- [Cyan4973/xxHash](https://github.com/Cyan4973/xxHash) - Fast non-cryptographic hash algorithm, used by `llama-gguf-hash` - BSD 2-Clause License
-- [clibs/sha1](https://github.com/clibs/sha1) - SHA-1 implementation in C, used by `llama-gguf-hash` - Public domain
-- [jb55/sha256.c](https://github.com/jb55/sha256.c) - SHA-256 implementation in C, used by `llama-server`, multimodal subsystem and `llama-gguf-hash` - Public domain
-- [jb55/rotate-bits.h](https://github.com/jb55/rotate-bits.h) - Single-header bit rotation helpers, used by `sha256.c` - MIT License
-- [google/shaderc](https://github.com/google/shaderc) - Shader compilation library, used by Vulkan backend - Apache 2.0 License
+## License
+
+MIT, as upstream (see [LICENSE](LICENSE)).

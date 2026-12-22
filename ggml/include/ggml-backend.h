@@ -405,12 +405,25 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+    // Launch-ahead: a graph computed with deferred inputs is launched on a backend that gates it (ggml_backend_i::fire)
+    // without firing the gate, so that it waits on the device for inputs the caller sets later. The caller then sets
+    // those inputs (their graph input tensors), copies them with ggml_backend_sched_copy_input and fires the gate
+    // with ggml_backend_sched_fire. The scheduler must not be synchronized in between.
+    GGML_API void                 ggml_backend_sched_set_deferred_inputs(ggml_backend_sched_t sched, bool deferred);
+    GGML_API bool                 ggml_backend_sched_copy_input(ggml_backend_sched_t sched, const struct ggml_tensor * input);
+    GGML_API void                 ggml_backend_sched_fire(ggml_backend_sched_t sched);
+    // is a launched graph waiting on its gate for the inputs (a backend of the scheduler holds one)?
+    GGML_API bool                 ggml_backend_sched_gate_pending(ggml_backend_sched_t sched);
 
     //
     // Meta backend
     //
 
-#define GGML_BACKEND_META_MAX_DEVICES 16
+// 16 upstream. ggml_backend_meta_split_state is copied several times per tensor when a graph is allocated: with 16 a
+// new decode graph took 40-60 ms longer.
+#ifndef GGML_BACKEND_META_MAX_DEVICES
+#define GGML_BACKEND_META_MAX_DEVICES 4
+#endif
 
     enum ggml_backend_meta_split_axis {
         // tensor split by tensor dimensions:
@@ -462,6 +475,46 @@ extern "C" {
     //       express this as a backend registry functionality instead
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
+
+    // A buffer type of the meta device made of the host buffer type of its simple devices: a tensor allocated in it is
+    // split like any tensor of the meta device, but every slice stays in host memory next to its device.
+    // Returns NULL if dev is not a meta device or host_buft is not the host buffer type of all its simple devices.
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_device_host_split_buffer_type(ggml_backend_dev_t dev, ggml_backend_buffer_type_t host_buft);
+
+    // is the buffer one of a meta device (its tensors have a slice per simple device)?
+    GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
+
+
+    // Zero-memory phantom device used as remote-node slot placeholders in SPMD multi-node Meta backends.
+    GGML_API ggml_backend_dev_t ggml_backend_phantom_device(int slot_id, ggml_backend_dev_t mirror_dev);
+    GGML_API bool               ggml_backend_dev_is_phantom(ggml_backend_dev_t dev);
+    GGML_API bool               ggml_backend_is_phantom(ggml_backend_t backend);
+    GGML_API bool               ggml_backend_buffer_is_phantom(ggml_backend_buffer_t buffer);
+
+    // Extract exact top-k (logit descending, lowest global id wins ties) directly on meta sub-devices
+    // without copying full FP32 logits to host. Returns false if unsupported or if any NaN is detected.
+    GGML_API bool ggml_backend_meta_get_logits_topk(
+        ggml_backend_t backend,
+        const struct ggml_tensor * tensor,
+        int n_outputs,
+        int k,
+        int32_t * out_ids,
+        float * out_vals);
+
+    // Asynchronously memset a tensor backed by a meta backend via sub-backend async memset procs.
+    // Returns false if unsupported by the backend/buffer or any non-phantom sub-backend.
+    GGML_API bool ggml_backend_meta_memset_tensor_async(
+        ggml_backend_t backend,
+        struct ggml_tensor * tensor,
+        uint8_t value,
+        size_t offset,
+        size_t size);
+
+    // Preprocess a graph across all underlying devices of a meta backend in parallel
+    // (e.g. prefetch supports_op results for remote RPC devices in one batched round-trip each).
+    GGML_API void ggml_backend_meta_graph_preprocess(
+        ggml_backend_t meta_backend,
+        const struct ggml_cgraph * graph);
 
     //
     // Utils

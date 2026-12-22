@@ -32,6 +32,7 @@ struct ggml_cuda_mm_fusion_args_device {
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+int  ggml_cuda_try_cublas_f16_group(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 
 void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);

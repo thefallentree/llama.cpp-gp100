@@ -536,6 +536,15 @@ const char * ggml_commit(void) {
 // timing
 //
 
+
+// exported: libllama and the backends read them, and ggml's symbols are hidden by default (fn-prof.h)
+GGML_API int ggml_fn_prof_tag;
+GGML_API int64_t ggml_fn_probe_ns[4];
+int ggml_fn_prof_tag = 0; // temporary profiling tag (fn-prof.h)
+// temporary probe of a decode window on the first device (GGML_CUDA_FN_PROBE=1), host times in ns:
+// [0] its first kernel was seen, [1] its last kernel was seen, [2] the launch call began, [3] the launch call returned
+int64_t ggml_fn_probe_ns[4] = { 0, 0, 0, 0 };
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 static int64_t timer_freq, timer_start;
 static BOOL CALLBACK ggml_time_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -1109,6 +1118,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "FLASH_ATTN_SEL",
 
     "UNARY",
 
@@ -1130,7 +1140,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,6 +1236,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "flash_attn_sel(q, k, v, sel)",
 
     "unary(x)",
 
@@ -1247,7 +1258,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2596,6 +2607,14 @@ struct ggml_tensor * ggml_argmax(
     result->src[0] = a;
 
     return result;
+}
+
+struct ggml_tensor * ggml_argmax_set_nonneg(
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a->op == GGML_OP_ARGMAX);
+
+    ggml_set_op_params_i32(a, 0, 1);
+    return a;
 }
 
 // ggml_count_equal
@@ -6596,22 +6615,24 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     GGML_ASSERT(beta->type == GGML_TYPE_F32);
     GGML_ASSERT(state->type == GGML_TYPE_F32);
 
+    const int64_t S_k      = q->ne[0];
     const int64_t S_v      = v->ne[0];
     const int64_t H        = v->ne[1];
     const int64_t n_tokens = v->ne[2];
     const int64_t n_seqs   = v->ne[3];
 
-    // gate: scalar [1, H, T, B] or vector [S_v, H, T, B] (KDA)
-    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
+    GGML_ASSERT(k->ne[0] == S_k);
+    // gate: scalar [1, H, T, B] or vector [S_v, H, T, B] (KDA requires square state S_k == S_v)
+    GGML_ASSERT(g->ne[0] == 1 || (g->ne[0] == S_v && S_k == S_v));
     GGML_ASSERT(beta->ne[0] == 1);
 
-    // state holds the initial state s0 only: [S_v, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
-    GGML_ASSERT(state->ne[0] == S_v);
+    // state holds the initial state s0 only: [S_k, S_v, H, n_seqs]. K (snapshot slot count) is an op param.
+    GGML_ASSERT(state->ne[0] == S_k);
     GGML_ASSERT(state->ne[1] == S_v);
     GGML_ASSERT(state->ne[2] == H);
     GGML_ASSERT(state->ne[3] == n_seqs);
     GGML_ASSERT(K >= 1);
-    const int64_t state_rows = K * S_v * n_seqs;
+    const int64_t state_rows = K * S_k * n_seqs;
     const int64_t ne[4] = { S_v * H, n_tokens * n_seqs + state_rows, 1, 1 };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
@@ -6691,9 +6712,11 @@ struct ggml_tensor * ggml_lightning_indexer(
 
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
+    // the mask: F16 [n_kv, n_tokens] added to the scores, or I32 [2, n_tokens] ranges (the keys [lo, hi) of a
+    // token are visible, the rest get -INFINITY): the second form replaces a 6 B x n_kv x n_tokens tensor
+    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(   mask->ne[0] == (mask->type == GGML_TYPE_I32 ? 2 : k->ne[2]));
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6908,6 +6931,45 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_flash_attn_sel
+
+struct ggml_tensor * ggml_flash_attn_sel(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * sel,
+        float                 scale) {
+    GGML_ASSERT(  q->type == GGML_TYPE_F32);
+    GGML_ASSERT(  k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0);
+    GGML_ASSERT(  v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0);
+    GGML_ASSERT(sel->type == GGML_TYPE_I32);
+
+    const int64_t n_embd    = q->ne[0];
+    const int64_t n_head    = q->ne[1];
+    const int64_t n_tokens  = q->ne[2];
+    const int64_t n_kv      = k->ne[1];
+    const int64_t n_head_kv = k->ne[2];
+
+    GGML_ASSERT(q->ne[3] == 1);
+    GGML_ASSERT(k->ne[0] == n_embd && k->ne[3] == 1);
+    GGML_ASSERT(v->ne[0] == n_embd && v->ne[1] == n_kv && v->ne[2] == n_head_kv && v->ne[3] == 1);
+    GGML_ASSERT(n_head_kv > 0 && n_head % n_head_kv == 0);
+    GGML_ASSERT(sel->ne[1] == n_tokens && sel->ne[2] == 1 && sel->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_head, n_tokens);
+
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_FLASH_ATTN_SEL;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = sel;
 
     return result;
 }

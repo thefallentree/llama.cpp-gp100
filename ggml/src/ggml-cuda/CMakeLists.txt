@@ -112,10 +112,10 @@ if (CUDAToolkit_FOUND)
     endif()
     message(STATUS "Using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} CMAKE_CUDA_ARCHITECTURES_NATIVE=${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
 
-    file(GLOB   GGML_HEADERS_CUDA "*.cuh")
+    file(GLOB   GGML_HEADERS_CUDA CONFIGURE_DEPENDS "*.cuh")
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
-    file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    file(GLOB   GGML_SOURCES_CUDA CONFIGURE_DEPENDS "*.cu")
     file(GLOB   SRCS "template-instances/mmq*.cu")
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
     file(GLOB   SRCS "template-instances/mmf*.cu")
@@ -124,12 +124,37 @@ if (CUDAToolkit_FOUND)
     ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR} SRCS)
     list(APPEND GGML_SOURCES_CUDA ${SRCS})
 
+    # host worker pool of the cold-expert path (plain C++: its kernels use x86 intrinsics with target attributes)
+    list(APPEND GGML_SOURCES_CUDA moe-host-cpu.cpp)
+
+
+    find_library(IBVERBS_LIB ibverbs)
+    if (IBVERBS_LIB AND NOT WIN32 AND NOT GGML_USE_HIP AND NOT GGML_USE_MUSA)
+        option(GGML_CUDA_K3_IBVERBS "Enable K3 ibverbs 3-node RDMA AllReduce" ON)
+    else()
+        option(GGML_CUDA_K3_IBVERBS "Enable K3 ibverbs 3-node RDMA AllReduce" OFF)
+    endif()
+
+    if (GGML_CUDA_K3_IBVERBS AND IBVERBS_LIB)
+        message(STATUS "K3 ibverbs enabled: ${IBVERBS_LIB}")
+        list(APPEND GGML_SOURCES_CUDA "${CMAKE_CURRENT_SOURCE_DIR}/k3-ibverbs-host.cpp")
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/k3-ibverbs-host.cpp"
+            PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx2;-mf16c"
+        )
+    endif()
+
     ggml_add_backend_library(ggml-cuda
                              ${GGML_HEADERS_CUDA}
                              ${GGML_SOURCES_CUDA}
                             )
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
+
+    if (GGML_CUDA_K3_IBVERBS AND IBVERBS_LIB)
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_USE_K3_IBVERBS)
+        target_link_libraries(ggml-cuda PRIVATE ${IBVERBS_LIB} pthread)
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)

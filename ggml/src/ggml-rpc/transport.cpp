@@ -17,10 +17,12 @@
 #  include <netdb.h>
 #  include <unistd.h>
 #endif
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <vector>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
@@ -243,6 +245,9 @@ struct socket_t::impl {
     bool     use_rdma;
     bool     listen_side;
     sockfd_t fd;
+    std::vector<uint8_t> rx_buf;
+    size_t               rx_pos = 0;
+    size_t               rx_len = 0;
 };
 
 socket_t::impl::~impl() {
@@ -839,18 +844,49 @@ bool socket_t::impl::recv_data(void * data, size_t size) {
 #endif
     size_t bytes_recv = 0;
     while (bytes_recv < size) {
-        size_t size_to_recv = std::min(size - bytes_recv, MAX_CHUNK_SIZE);
-        ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
-        if (n < 0) {
-            LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
-                           bytes_recv, size_to_recv);
-            return false;
+        if (rx_pos < rx_len) {
+            const size_t avail = rx_len - rx_pos;
+            const size_t take  = std::min(size - bytes_recv, avail);
+            memcpy((char *)data + bytes_recv, rx_buf.data() + rx_pos, take);
+            rx_pos     += take;
+            bytes_recv += take;
+            if (rx_pos == rx_len) {
+                rx_pos = 0;
+                rx_len = 0;
+            }
+            continue;
         }
-        if (n == 0) {
-            LOG_WARN("recv returned 0 (peer closed?)\n");
-            return false;
+        const size_t rem = size - bytes_recv;
+        if (rem >= 32768) {
+            size_t size_to_recv = std::min(rem, MAX_CHUNK_SIZE);
+            ssize_t n = recv(fd, (char *)data + bytes_recv, size_to_recv, 0);
+            if (n < 0) {
+                LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
+                               bytes_recv, size_to_recv);
+                return false;
+            }
+            if (n == 0) {
+                LOG_WARN("recv returned 0 (peer closed?)\n");
+                return false;
+            }
+            bytes_recv += (size_t)n;
+        } else {
+            if (rx_buf.size() < 65536) {
+                rx_buf.resize(65536);
+            }
+            ssize_t n = recv(fd, (char *)rx_buf.data(), rx_buf.size(), 0);
+            if (n < 0) {
+                LOG_ERROR("recv failed (bytes_recv=%zu, size_to_recv=%zu)\n",
+                               bytes_recv, rx_buf.size());
+                return false;
+            }
+            if (n == 0) {
+                LOG_WARN("recv returned 0 (peer closed?)\n");
+                return false;
+            }
+            rx_pos = 0;
+            rx_len = (size_t)n;
         }
-        bytes_recv += (size_t)n;
     }
     return true;
 }
@@ -935,6 +971,8 @@ void socket_t::impl::update_caps(const uint8_t * remote_caps) {
 #  endif
     if (activated) {
         use_rdma = true;
+        rx_pos   = 0;
+        rx_len   = 0;
     } else {
         LOG_WARN("RDMA activate failed, staying on TCP\n");
         rdma.reset();

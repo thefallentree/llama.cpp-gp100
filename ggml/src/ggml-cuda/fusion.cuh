@@ -23,20 +23,34 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                           const ggml_tensor * may_alias    = nullptr,
                                           const bool          check_inputs = false);
 
+static constexpr int GGML_CUDA_FUSE_DEFERRED = -1;
+
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
-// try and fuse nodes starting at node i and return the number of nodes to skip
-int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+// try and fuse nodes starting at node i and return the number of nodes to skip (or GGML_CUDA_FUSE_DEFERRED)
+int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool allow_defer = false);
+
+// fn-engine MoE fusion entry points (hot/cold host triple and all-resident VRAM MoE)
+int ggml_cuda_fn_moe(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_fn_moe_hot(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+
+// flush any deferred rs_replay GET_ROWS (spk, spv, spgb) that were not piggybacked onto ssm_conv_state
+void ggml_cuda_flush_gdn_rep_gather(ggml_backend_cuda_context & ctx);
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
+// safe local-tensor gather + alloc-dep optimization pass for ggml-backend-meta (-sm tensor)
+void ggml_cuda_meta_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
-
 // move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
+
+// flush any deferred W4-K2 rs_replay GET_ROWS (spk, spv, spgb) that were not piggybacked onto ssm_conv_state
+void ggml_cuda_flush_gdn_rep_gather(ggml_backend_cuda_context & ctx);

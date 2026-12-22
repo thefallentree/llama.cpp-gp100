@@ -6,7 +6,9 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
+#include "fattn-sparse-sm60.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-sparse-sm60.cuh"
 #include "fattn.cuh"
 
 template <int ncols1>
@@ -904,10 +906,11 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
-    BEST_FATTN_KERNEL_NONE    =   0,
-    BEST_FATTN_KERNEL_TILE    = 200,
-    BEST_FATTN_KERNEL_VEC     = 100,
-    BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_NONE        =   0,
+    BEST_FATTN_KERNEL_TILE        = 200,
+    BEST_FATTN_KERNEL_VEC         = 100,
+    BEST_FATTN_KERNEL_SPARSE_SM60 = 300,
+    BEST_FATTN_KERNEL_MMA_F16     = 400,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1086,6 +1089,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+    if (ggml_cuda_fattn_sparse_sm60_shall_use(cc, dst)) {
+        return BEST_FATTN_KERNEL_SPARSE_SM60;
+    }
+
     // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
     if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
@@ -1228,6 +1235,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = need_f16_K;
             break;
+        case BEST_FATTN_KERNEL_SPARSE_SM60:
+            need_f16_K = !ggml_cuda_fattn_sparse_sm60_kv_native(dst);
+            need_f16_V = need_f16_K;
+            break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
@@ -1254,6 +1265,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_SPARSE_SM60:
+            ggml_cuda_fattn_sparse_sm60(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);

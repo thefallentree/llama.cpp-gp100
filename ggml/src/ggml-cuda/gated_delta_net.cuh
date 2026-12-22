@@ -14,6 +14,23 @@ struct ggml_cuda_gated_delta_net_fused_cache {
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Description of a folded-in SSM state GET_ROWS: read row rows[seq] straight out of base, and write
+// the same values to gather_dst so the folded GET_ROWS node is preserved.
+struct ggml_cuda_gated_delta_net_fused_gather {
+    const float *   base       = nullptr; // the GET_ROWS input (the state cache)
+    const int32_t * rows       = nullptr; // row indices (n_seqs of them)
+    int64_t         row_stride = 0;       // floats per cache row
+    float *         gather_dst = nullptr; // dst of the folded GET_ROWS node
+};
+
+// Variant with beta = sigmoid(x) folded into the prologue.  cache behaves as before (nullptr
+// disables it).  With fuse_beta_sigmoid the kernel reads dst->src[4]->src[0], applies sigmoid,
+// and also writes the result to dst->src[4]->data, so the folded node is preserved.
+void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                        const ggml_cuda_gated_delta_net_fused_cache *  cache,
+                                        bool                                           fuse_beta_sigmoid,
+                                        const ggml_cuda_gated_delta_net_fused_gather * gather = nullptr);
+
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
@@ -35,7 +52,27 @@ struct ggml_cuda_gated_delta_net_prologue {
 // whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache);
 
+// fused-kernel NemoChonk post-norm epilogue: u = y * silu(wg), rms_norm(u, eps) * ssm_norm -> dst
+struct ggml_cuda_gdn_post_norm {
+    const float * wg       = nullptr; // [H*S_v, T]
+    int64_t       wg_s1    = 0;       // token stride in elements
+    const float * ssm_norm = nullptr; // [H*S_v] or [S_v]
+    int64_t       norm_sh  = 0;       // head stride in elements (S_v if ne0 == H*S_v else 0)
+    float *       dst      = nullptr; // [H*S_v, T] output
+    int64_t       dst_s1   = 0;       // token stride in elements
+    float         eps      = 1e-6f;
+    int           r        = 3;       // takes step t % r == r - 1
+};
+
+bool ggml_cuda_gdn_post_norm_enabled();
+
+void ggml_cuda_op_gated_delta_net_fused_cache_post(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        ggml_cuda_gated_delta_net_fused_cache cache,
+        ggml_cuda_gdn_post_norm post);
+
 // the gdn with the fused stores and the prologue (see ggml_cuda_try_fuse_gdn_prologue)
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
-                                           ggml_cuda_gated_delta_net_prologue pro);
+                                           ggml_cuda_gated_delta_net_prologue pro,
+                                           const ggml_cuda_gated_delta_net_fused_gather * gather = nullptr);

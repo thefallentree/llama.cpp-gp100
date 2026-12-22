@@ -109,7 +109,7 @@ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_te
     GGML_ASSERT(i == 0 || i == 1);
     switch (op->op) {
         case GGML_OP_MUL_MAT:    return op->src[2 + i];
-        case GGML_OP_MUL_MAT_ID: return op->src[3 + i];
+        case GGML_OP_MUL_MAT_ID: return op->op_params[12] == 0x434f4c44 ? NULL : op->src[3 + i];
         default:                 return NULL;
     }
 }

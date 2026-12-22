@@ -417,6 +417,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_FLASH_ATTN_SEL,
 
         GGML_OP_UNARY,
 
@@ -501,6 +502,7 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_EXPERT_FIXED = 32, // ...hot experts tensor of a layer that the CUDA expert cache leaves alone
     };
 
     enum ggml_tri_type {
@@ -913,6 +915,10 @@ extern "C" {
     // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // a must be GGML_OP_ARGMAX: a row without a finite maximum (all NaN) gives column 0 instead of -1 on every backend, for a consumer that indexes with the result
+    GGML_API struct ggml_tensor * ggml_argmax_set_nonneg(
             struct ggml_tensor  * a);
 
     // count number of equal elements in a and b
@@ -2618,6 +2624,24 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+    // attention of every token over its own selection of cache rows (sparse attention)
+    //
+    // q:   [n_embd, n_head, n_tokens]   f32
+    // k:   [n_embd, n_kv,   n_head_kv]  f16, q8_0 or q4_0, rows may be strided; head h reads kv head h/(n_head/n_head_kv)
+    // v:   [n_embd, n_kv,   n_head_kv]  f16, q8_0 or q4_0 (CUDA: f16/f16, q8_0/q8_0, q8_0/q4_0, q4_0/q4_0)
+    // sel: [n_sel,  n_tokens]           i32 rows of k and v per token; a row outside [0, n_kv) is skipped
+    // res: [n_embd, n_head, n_tokens]   f32
+    //
+    //   res[:, h, t] = sum_s softmax_s(scale*q[:, h, t] . k[:, sel[s, t], hk]) v[:, sel[s, t], hk]
+    //
+    // a token without a row in range gets zeros
+    GGML_API struct ggml_tensor * ggml_flash_attn_sel(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * sel,
+            float                 scale);
 
     // custom operators
 

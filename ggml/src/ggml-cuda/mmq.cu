@@ -498,7 +498,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
-        // for MoE, mmq is faster even without native dp4a
+        // for MoE, mmq is faster even without native dp4a; allow A/B routing large-batch MoE to cuBLAS FP16 on sm_60
+        static const int64_t moe_cublas_min = getenv("GGML_CUDA_SM60_MOE_CUBLAS_MIN") != nullptr ? atoll(getenv("GGML_CUDA_SM60_MOE_CUBLAS_MIN")) : 0;
+        if (moe_cublas_min > 0 && n_experts > 0 && ne11 >= moe_cublas_min) {
+            return false;
+        }
         // TODO: check if cards older than pascal might benefit from this as well
         return cc >= GGML_CUDA_CC_PASCAL && n_experts > 0;
     }

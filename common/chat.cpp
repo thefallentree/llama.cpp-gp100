@@ -1893,6 +1893,32 @@ std::string common_chat_prompt::str() const {
     return out;
 }
 
+std::string common_chat_prompt::str(std::vector<std::pair<size_t, size_t>> & input_ranges) const {
+    input_ranges.clear();
+    std::string out;
+    for (const auto & part : parts) {
+        if (part.is_input() && !part.is_media() && !part.text.empty()) {
+            if (!input_ranges.empty() && input_ranges.back().second == out.size()) {
+                input_ranges.back().second += part.text.size();
+            } else {
+                input_ranges.emplace_back(out.size(), out.size() + part.text.size());
+            }
+        }
+        out += part.text;
+    }
+    return out;
+}
+
+std::vector<llama_token> common_chat_prompt_tokenize(const llama_vocab * vocab, const common_chat_prompt & prompt,
+                                                     bool add_special, bool input_special) {
+    if (input_special) {
+        return common_tokenize(vocab, prompt.str(), add_special, true);
+    }
+    std::vector<std::pair<size_t, size_t>> input_ranges;
+    const std::string text = prompt.str(input_ranges);
+    return common_tokenize_with_literals(vocab, text, input_ranges, add_special, true);
+}
+
 void common_chat_prompt::append(const std::string & text, uint32_t mark) {
     if (text.empty()) {
         return;
@@ -1976,14 +2002,16 @@ common_chat_input common_chat_input_tokenize(const llama_vocab * vocab, const st
 
 common_chat_msg common_chat_parse(const common_chat_input &         input,
                                   bool                              is_partial,
-                                  const common_chat_parser_params & params) {
-    return common_chat_peg_parse(params.parser, input, is_partial, params);
+                                  const common_chat_parser_params & params,
+                                  bool                              is_truncated) {
+    return common_chat_peg_parse(params.parser, input, is_partial, params, is_truncated);
 }
 
 common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
                                       const common_chat_input &         input,
                                       bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+                                      const common_chat_parser_params & params,
+                                      bool                              is_truncated) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -2001,12 +2029,16 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
     if (!is_partial) {
         flags |= COMMON_PEG_PARSE_FLAG_COMPLETE;
+        if (is_truncated) {
+            flags |= COMMON_PEG_PARSE_FLAG_TRUNCATED;
+        }
     }
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }
 
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
+    ctx.set_special_tokens(params.special_tokens);
     auto result = parser.parse(ctx);
 
     if (result.fail()) {
@@ -2102,6 +2134,8 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
         grammar_triggers = std::move(resolved.grammar_triggers);
 
         delimiters.tokenize(vocab);
+
+        parser_params.special_tokens = std::make_shared<const common_peg_special_tokens>(vocab);
     } else {
         grammar_triggers = std::move(applied.grammar_triggers);
     }
@@ -2138,11 +2172,11 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     return result;
 }
 
-const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk) {
+const common_chat_msg & common_chat_session::finish(const common_chat_input & chunk, bool truncated) {
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+    auto msg = common_chat_parse(input, false, parser_params, truncated);
     if (!msg.empty()) {
         result = std::move(msg);
     }

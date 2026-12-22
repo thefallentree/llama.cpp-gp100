@@ -291,6 +291,52 @@ static common_trie build_until_matcher(const common_peg_arena &                 
     return matcher;
 }
 
+static std::vector<std::string> collect_delimiter_texts(const common_peg_arena & arena, common_peg_parser_id id) {
+    return std::visit([&](const auto & p) -> std::vector<std::string> {
+        using T = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<T, common_peg_tag_parser> || std::is_same_v<T, common_peg_atomic_parser>) {
+            return collect_delimiter_texts(arena, p.child);
+        } else if constexpr (std::is_same_v<T, common_peg_literal_parser>) {
+            return { p.literal };
+        } else if constexpr (std::is_same_v<T, common_peg_token_parser>) {
+            return { p.piece };
+        } else if constexpr (std::is_same_v<T, common_peg_choice_parser>) {
+            std::vector<std::string> out;
+            for (auto child : p.children) {
+                auto sub = collect_delimiter_texts(arena, child);
+                out.insert(out.end(), sub.begin(), sub.end());
+            }
+            return out;
+        } else if constexpr (std::is_same_v<T, common_peg_sequence_parser>) {
+            std::vector<std::string> out = { "" };
+            for (auto child : p.children) {
+                auto sub = collect_delimiter_texts(arena, child);
+                std::vector<std::string> next;
+                next.reserve(out.size() * sub.size());
+                for (const auto & a : out) {
+                    for (const auto & b : sub) {
+                        next.push_back(a + b);
+                    }
+                }
+                out = std::move(next);
+            }
+            return out;
+        } else {
+            return {};
+        }
+    }, arena.get(id));
+}
+
+static std::vector<std::string> build_until_delimiters(const common_peg_arena &                   arena,
+                                                       const std::vector<common_peg_until_branch> & branches) {
+    std::vector<std::string> out;
+    for (const auto & branch : branches) {
+        auto sub = collect_delimiter_texts(arena, branch.delimiter);
+        out.insert(out.end(), sub.begin(), sub.end());
+    }
+    return out;
+}
+
 struct parser_executor;
 
 common_peg_parser_id common_peg_arena::add_parser(common_peg_parser_variant parser) {
@@ -376,6 +422,11 @@ struct parser_executor {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
             }
             ++pos;
+        }
+
+        if (!ctx.special_text_ok(start_pos, p.literal)) {
+            // e.g. "<tool_call>" spelled with ordinary tokens is text, not the <tool_call> token
+            return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start_pos);
         }
 
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos);
@@ -814,6 +865,22 @@ struct parser_executor {
         return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start_pos, pos);
     }
 
+    // the trie match at pos, counting only the delimiters whose special token texts are the special tokens
+    common_trie::match_result delimiter_at(const std::vector<std::string> & delimiters, size_t pos) const {
+        auto best = common_trie::NO_MATCH;
+        for (const auto & d : delimiters) {
+            const size_t n = std::min(d.size(), ctx.input.size() - pos);
+            if (ctx.input.compare(pos, n, d, 0, n) != 0 || !ctx.special_text_ok(pos, d)) {
+                continue;
+            }
+            if (n == d.size()) {
+                return common_trie::COMPLETE_MATCH;
+            }
+            best = common_trie::PARTIAL_MATCH;
+        }
+        return best;
+    }
+
     common_peg_parse_result operator()(const common_peg_until_parser & p) const {
         if (p.include) {
             return parse_through(p);
@@ -846,14 +913,20 @@ struct parser_executor {
             // Check if a delimiter starts at this position
             auto match = matcher.check_at(ctx.input, ctx.tokens, pos);
 
+            if (match != common_trie::NO_MATCH && ctx.special) {
+                // a delimiter whose special token text is ordinary text here does not delimit
+                match = delimiter_at(p.delimiters, pos);
+            }
+
             if (match == common_trie::COMPLETE_MATCH) {
                 // Found a complete delimiter, return everything before it
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos, {}, std::move(invalid_utf8));
             }
 
-            if (match == common_trie::PARTIAL_MATCH && !ctx.is_complete()) {
+            if (match == common_trie::PARTIAL_MATCH && (!ctx.is_complete() || ctx.is_truncated())) {
                 // Found a partial match extending to end of input, return everything before it.
-                // On a complete input the delimiter can no longer form, so the bytes belong to the text
+                // On a complete input the delimiter can no longer form, so the bytes belong to the text,
+                // unless the input was cut: then they are the start of a delimiter the cut dropped
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start_pos, pos, {}, std::move(invalid_utf8));
             }
 
@@ -996,6 +1069,19 @@ struct parser_executor {
         return arena.parse(p.child, ctx, start_pos);
     }
 };
+
+common_peg_special_tokens::common_peg_special_tokens(const llama_vocab * vocab) {
+    const llama_token n_tokens = llama_vocab_n_tokens(vocab);
+    for (llama_token id = 0; id < n_tokens; ++id) {
+        if (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
+            std::string text = common_token_to_piece(vocab, id, true);
+            if (!text.empty()) {
+                tokens.emplace_back(std::move(text), id);
+            }
+        }
+    }
+    std::stable_sort(tokens.begin(), tokens.end(), [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
+}
 
 common_peg_parse_result common_peg_arena::parse(common_peg_parse_context & ctx, size_t start) const {
     if (root_ == COMMON_PEG_INVALID_PARSER_ID) {
@@ -1298,6 +1384,7 @@ common_peg_parser common_peg_parser_builder::until_one_of(const std::vector<std:
         p.branches.push_back({ literal(d).id() });
     }
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = delimiters;
     return add(std::move(p));
 }
 
@@ -1305,6 +1392,7 @@ common_peg_parser common_peg_parser_builder::until(const common_peg_parser & del
     common_peg_until_parser p;
     p.branches = { { delimiter.id() } };
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = build_until_delimiters(arena_, p.branches);
     return add(std::move(p));
 }
 
@@ -1318,6 +1406,7 @@ common_peg_parser common_peg_parser_builder::through(const common_peg_parser & c
     p.optional = optional;
     p.content  = content.id();
     p.matcher = build_until_matcher(arena_, p.branches, p.include);
+    p.delimiters = build_until_delimiters(arena_, p.branches);
     return add(std::move(p));
 }
 

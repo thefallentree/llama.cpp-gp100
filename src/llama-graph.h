@@ -1556,7 +1556,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * top_k_direct = nullptr) const;
 
     void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
 

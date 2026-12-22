@@ -2330,16 +2330,32 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                 }
             }
             uint32_t n_kv_used = 0;
+            llama_pos pos_base = 0;
             if (contig_ok && seq_to_stream[seq_id] < v_cells.size()) {
                 const auto & cells = v_cells[seq_to_stream[seq_id]];
                 n_kv_used = cells.used_max_p1();
-                if (n_kv_used == 0 || (int64_t) n_kv_used > n_kv || n_kv_used > (uint32_t) INT32_MAX || cells.get_used() != n_kv_used) {
+                if (n_kv_used == 0 || (int64_t) n_kv_used > n_kv || n_kv_used > (uint32_t) INT32_MAX ||
+                        cells.get_used() != n_kv_used || cells.is_empty(0)) {
                     contig_ok = false;
                 } else {
-                    for (uint32_t j = 0; j < n_kv_used; ++j) {
-                        if (cells.is_empty(j) || cells.pos_get(j) != (llama_pos) j || !cells.seq_has(j, seq_id)) {
-                            contig_ok = false;
-                            break;
+                    pos_base = cells.pos_get(0);
+                    if (pos_base < 0) {
+                        contig_ok = false;
+                    } else {
+                        uint32_t j_start = 0;
+                        if (cells.contig_seq == seq_id && cells.contig_pos0 == pos_base && cells.contig_n <= n_kv_used) {
+                            j_start = cells.contig_n;
+                        }
+                        for (uint32_t j = j_start; j < n_kv_used; ++j) {
+                            if (cells.is_empty(j) || cells.pos_get(j) != pos_base + (llama_pos) j || !cells.seq_has(j, seq_id)) {
+                                contig_ok = false;
+                                break;
+                            }
+                        }
+                        if (contig_ok) {
+                            cells.contig_seq  = seq_id;
+                            cells.contig_pos0 = pos_base;
+                            cells.contig_n    = n_kv_used;
                         }
                     }
                 }
@@ -2359,11 +2375,11 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                         (size_t) n_kv <= SIZE_MAX / sizeof(ggml_fp16_t) &&
                         (size_t) n_tps <= (SIZE_MAX / sizeof(ggml_fp16_t)) / (size_t) n_kv) {
                     const size_t nbytes = (size_t) n_kv * (size_t) n_tps * sizeof(ggml_fp16_t);
-                    bool pos_seq_ok = (nbytes == ggml_nbytes(dst) && ubatch->pos[0] >= 0);
-                    const int32_t pos0 = pos_seq_ok ? ubatch->pos[0] : 0;
+                    bool pos_seq_ok = (nbytes == ggml_nbytes(dst) && ubatch->pos[0] >= pos_base);
+                    const int32_t pos0 = pos_seq_ok ? (int32_t) (ubatch->pos[0] - pos_base) : 0;
                     if (pos_seq_ok) {
                         for (int64_t ii = 1; ii < n_tps; ++ii) {
-                            if ((int64_t) ubatch->pos[ii] != (int64_t) pos0 + ii) {
+                            if ((int64_t) ubatch->pos[ii] != (int64_t) ubatch->pos[0] + ii) {
                                 pos_seq_ok = false;
                                 break;
                             }
@@ -2414,7 +2430,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                     }
                     ggml_fp16_t * dst_data = (ggml_fp16_t *) dst->data;
                     for (int64_t ii = 0; ii < n_tps; ++ii) {
-                        const int64_t n_keep = std::min<int64_t>((int64_t) n_kv_used, std::max<int64_t>(0, (int64_t) ubatch->pos[ii] + 1));
+                        const int64_t n_keep = std::min<int64_t>((int64_t) n_kv_used, std::max<int64_t>(0, (int64_t) ubatch->pos[ii] - (int64_t) pos_base + 1));
                         ggml_fp16_t * dst_row = dst_data + ii * n_kv;
                         if (n_keep > 0) {
                             std::memset(dst_row, 0, (size_t) n_keep * sizeof(ggml_fp16_t));

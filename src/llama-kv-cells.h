@@ -88,6 +88,7 @@ public:
         has_shift = false;
 
         used.clear();
+        invalidate_contig(0);
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
@@ -236,6 +237,7 @@ public:
 
             assert(shift[idx] == 0);
         }
+        invalidate_contig(i);
     }
 
     // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
@@ -267,6 +269,7 @@ public:
 
             assert(shift[idx] == 0);
         }
+        invalidate_contig(0);
     }
 
     // clear a non-empty cell
@@ -282,6 +285,7 @@ public:
         shift[i] = 0;
 
         used.erase(i);
+        invalidate_contig(i);
     }
 
     // remove seq_id from every cell that carries it (M2: a conversation switch drops 100K+ cells; per-cell removal
@@ -304,6 +308,7 @@ public:
 
                 new_head = std::min(new_head, i);
             }
+            invalidate_contig(i);
         }
 
         seq_pos[seq_id].clear();
@@ -322,6 +327,7 @@ public:
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
+        invalidate_contig(i);
 
         if (seq[i].none()) {
             pos[i] = -1;
@@ -367,6 +373,7 @@ public:
 
             seq[i].set(seq_id);
             seq_pos_inc(seq_id, i);
+            invalidate_contig(i);
 
             return false;
         }
@@ -380,6 +387,7 @@ public:
             shift[i] = 0;
 
             used.erase(i);
+            invalidate_contig(i);
 
             return true;
         }
@@ -446,6 +454,7 @@ public:
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i);
+        invalidate_contig(i);
     }
 
     // return the sequence id of this cell
@@ -623,6 +632,7 @@ public:
         // cells are filled in index order nearly always (a restore: tens of thousands at once): the end hint makes
         // that O(1) per insert, a wrong hint costs a normal insert
         used.insert(used.end(), i);
+        invalidate_contig(i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -643,6 +653,7 @@ public:
         shift[i] += d;
 
         has_shift = true;
+        invalidate_contig(i);
 
         if (pos[i] < 0) {
             seq[i].reset();
@@ -676,6 +687,22 @@ public:
         seq_pos_add(i);
 
         has_shift = true;
+        invalidate_contig(i);
+    }
+
+    // Cached prefix contiguity for O(1) decode checks in llama_kv_cache::set_causal_mask
+    mutable uint32_t     contig_n    = 0;
+    mutable llama_seq_id contig_seq  = -1;
+    mutable llama_pos    contig_pos0 = -1;
+
+    void invalidate_contig(uint32_t from = 0) const {
+        if (from == 0) {
+            contig_n    = 0;
+            contig_seq  = -1;
+            contig_pos0 = -1;
+        } else if (from < contig_n) {
+            contig_n = from;
+        }
     }
 
 private:

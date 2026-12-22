@@ -5627,6 +5627,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     result->src[2] = v;
     result->src[3] = mask;
     result->src[5] = kv_rows;
+    ggml_set_op_params_i32(result, 5, 0);
 
     return result;
 }
@@ -5673,6 +5674,20 @@ void ggml_flash_attn_ext_set_n_kv_max(
     GGML_ASSERT(n_kv_max >= 0);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
+}
+
+void ggml_flash_attn_ext_set_topk(
+        struct ggml_tensor * a,
+        struct ggml_tensor * top_k) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    if (top_k != NULL) {
+        GGML_ASSERT(a->src[5] == NULL);
+        GGML_ASSERT(top_k->type == GGML_TYPE_I32 && ggml_is_contiguous(top_k));
+        a->src[5] = top_k;
+        ggml_set_op_params_i32(a, 5, 1);
+    } else {
+        ggml_set_op_params_i32(a, 5, 0);
+    }
 }
 
 void ggml_flash_attn_ext_set_sinks(

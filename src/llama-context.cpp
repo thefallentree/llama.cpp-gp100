@@ -3203,7 +3203,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_DEBUG("%s: graph slots = %zu (n_tokens <= %d)\n", __func__, gf_slots.size(), LLAMA_GRAPH_SLOT_N_TOKENS_MAX);
     }
 
-    const bool use_slot = !gf_slots.empty() && (int) ubatch.n_tokens <= LLAMA_GRAPH_SLOT_N_TOKENS_MAX;
+    static const int slot_max_tokens = []() {
+        const char * v = getenv("LLAMA_GRAPH_SLOT_MAX_TOKENS");
+        const int n = v != nullptr ? atoi(v) : LLAMA_GRAPH_SLOT_N_TOKENS_MAX;
+        return std::max(1, std::min(LLAMA_GRAPH_SLOT_N_TOKENS_MAX, n));
+    }();
+    const bool use_slot = !gf_slots.empty() && (int) ubatch.n_tokens <= slot_max_tokens;
 
     if (!gf_slots.empty()) {
         static const size_t keep_max = (getenv("LLAMA_GRAPH_SLOTS_KEEP_MIB") != nullptr ? (size_t) std::max(0, atoi(getenv("LLAMA_GRAPH_SLOTS_KEEP_MIB"))) : 256) * 1024ULL * 1024ULL;

@@ -2182,8 +2182,20 @@ top_k_radix_12bit_smem_sm60(
         int * __restrict__ dst,
         int ncols,
         int ncols_scan,
-        int k) {
+        int k,
+        const int32_t * __restrict__ d_kv_valid_hint) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ != 610
+    const int hint = d_kv_valid_hint ? __ldcg(d_kv_valid_hint) : 0;
+    const int n_scan = (hint > 0 && hint < ncols_scan) ? hint : ncols_scan;
+    const int row = blockIdx.x;
+    if (n_scan <= k) {
+        int * row_dst = dst + (size_t) row * k;
+        for (int i = threadIdx.x; i < k; i += blockDim.x) {
+            row_dst[i] = i;
+        }
+        return;
+    }
+
     __shared__ top_k_sm60_12b_smem smem;
     __shared__ int      hist8[TOP_K_SM60_12B_NBINS8];
     __shared__ int      warp_sums[TOP_K_SM60_12B_NWARPS];
@@ -2201,14 +2213,13 @@ top_k_radix_12bit_smem_sm60(
     __shared__ int      s_rank;
     __shared__ int      s_ties_total;
 
-    const int row = blockIdx.x;
     top_k_radix_12bit_smem_sm60_row(
-            src + (size_t) row * ncols, dst + (size_t) row * k, ncols_scan, k,
+            src + (size_t) row * ncols, dst + (size_t) row * k, n_scan, k,
             smem, hist8, warp_sums, warp_gt, warp_tie,
             s_pos_zero_count, s_total_finite, s_b_piv, s_gt_count, s_piv_count,
             s_out_gt, s_piv_write, s_prefix, s_prefix_mask, s_rank, s_ties_total);
 #else
-    GGML_UNUSED_VARS(src, dst, ncols, ncols_scan, k);
+    GGML_UNUSED_VARS(src, dst, ncols, ncols_scan, k, d_kv_valid_hint);
     NO_DEVICE_CODE;
 #endif
 }
@@ -2658,11 +2669,19 @@ top_k_radix_12b_mcta_hist_sm60(
         int ncols_scan,
         int cols_per_blk,
         int ctas_per_row,
-        int k) {
+        int k,
+        const int32_t * __restrict__ d_kv_valid_hint) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ != 610
     constexpr int BLOCK_SIZE = TOP_K_SM60_12B_BLOCK;
     constexpr int NBINS12    = TOP_K_SM60_12B_NBINS;
     constexpr int NWARPS     = TOP_K_SM60_12B_NWARPS;
+
+    const int hint   = d_kv_valid_hint ? __ldcg(d_kv_valid_hint) : 0;
+    const int n_scan = (hint > 0 && hint < ncols_scan) ? hint : ncols_scan;
+    if (n_scan <= k) {
+        return;
+    }
+    const int cpb = d_kv_valid_hint ? ((((n_scan + ctas_per_row - 1) / ctas_per_row) + 3) & ~3) : cols_per_blk;
 
     __shared__ int hist[NBINS12];
     __shared__ int warp_sums[NWARPS];
@@ -2673,8 +2692,8 @@ top_k_radix_12b_mcta_hist_sm60(
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
 
-    const int col_begin = blk * cols_per_blk;
-    const int col_end   = min(col_begin + cols_per_blk, ncols_scan);
+    const int col_begin = blk * cpb;
+    const int col_end   = min(col_begin + cpb, n_scan);
 
     const float * row_src     = src + (size_t) row * ncols;
     int32_t *     g_hist_row  = g_hist + (size_t) row * NBINS12;
@@ -2802,7 +2821,7 @@ top_k_radix_12b_mcta_hist_sm60(
             hist, warp_sums, k,
             g_state_row[6], g_state_row[3], g_state_row[4], g_state_row[5]);
 #else
-    GGML_UNUSED_VARS(src, g_hist, g_state, ncols, ncols_scan, cols_per_blk, ctas_per_row, k);
+    GGML_UNUSED_VARS(src, g_hist, g_state, ncols, ncols_scan, cols_per_blk, ctas_per_row, k, d_kv_valid_hint);
     NO_DEVICE_CODE;
 #endif
 }
@@ -2819,10 +2838,28 @@ top_k_radix_12b_mcta_emit_sm60(
         int ncols_scan,
         int cols_per_blk,
         int ctas_per_row,
-        int k) {
+        int k,
+        const int32_t * __restrict__ d_kv_valid_hint) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ != 610
     constexpr int BLOCK_SIZE = TOP_K_SM60_12B_BLOCK;
     constexpr int PIV_CAP    = TOP_K_SM60_12B_PIV_CAP;
+
+    const int blk  = blockIdx.x;
+    const int row  = blockIdx.y;
+    const int tid  = threadIdx.x;
+
+    const int hint   = d_kv_valid_hint ? __ldcg(d_kv_valid_hint) : 0;
+    const int n_scan = (hint > 0 && hint < ncols_scan) ? hint : ncols_scan;
+    if (n_scan <= k) {
+        if (blk == 0) {
+            int * row_dst = dst + (size_t) row * k;
+            for (int i = tid; i < k; i += BLOCK_SIZE) {
+                row_dst[i] = i;
+            }
+        }
+        return;
+    }
+    const int cpb = d_kv_valid_hint ? ((((n_scan + ctas_per_row - 1) / ctas_per_row) + 3) & ~3) : cols_per_blk;
 
     __shared__ top_k_sm60_12b_smem smem;
     __shared__ int      hist8[TOP_K_SM60_12B_NBINS8];
@@ -2842,9 +2879,6 @@ top_k_radix_12b_mcta_emit_sm60(
     __shared__ int      s_ties_total;
     __shared__ int      s_last;
 
-    const int blk  = blockIdx.x;
-    const int row  = blockIdx.y;
-    const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const uint32_t lane_lt_mask = (1u << lane) - 1u;
@@ -2864,7 +2898,7 @@ top_k_radix_12b_mcta_emit_sm60(
     if (has_special != 0 || total_finite <= k) {
         if (blk == 0) {
             top_k_radix_12bit_smem_sm60_row(
-                    row_src, row_dst, ncols_scan, k,
+                    row_src, row_dst, n_scan, k,
                     smem, hist8, warp_sums, warp_gt, warp_tie,
                     s_pos_zero_count, s_total_finite, s_b_piv, s_gt_count, s_piv_count,
                     s_out_gt, s_piv_write, s_prefix, s_prefix_mask, s_rank, s_ties_total);
@@ -2878,7 +2912,7 @@ top_k_radix_12b_mcta_emit_sm60(
     if (!exact_ge && (is_zero_piv || piv_count > PIV_CAP)) {
         if (blk == 0) {
             top_k_radix_12bit_smem_sm60_row(
-                    row_src, row_dst, ncols_scan, k,
+                    row_src, row_dst, n_scan, k,
                     smem, hist8, warp_sums, warp_gt, warp_tie,
                     s_pos_zero_count, s_total_finite, s_b_piv, s_gt_count, s_piv_count,
                     s_out_gt, s_piv_write, s_prefix, s_prefix_mask, s_rank, s_ties_total);
@@ -2887,8 +2921,8 @@ top_k_radix_12b_mcta_emit_sm60(
     }
 
     const bool compact_piv = !exact_ge;
-    const int col_begin = blk * cols_per_blk;
-    const int col_end   = min(col_begin + cols_per_blk, ncols_scan);
+    const int col_begin = blk * cpb;
+    const int col_end   = min(col_begin + cpb, n_scan);
 
     uint32_t * g_piv_ord_row = g_piv_ord + (size_t) row * PIV_CAP;
     int32_t *  g_piv_col_row = g_piv_col + (size_t) row * PIV_CAP;
@@ -3017,11 +3051,11 @@ top_k_radix_12b_mcta_emit_sm60(
     __syncthreads();
 
     top_k_radix_12bit_finish_piv_smem(
-            row_src, row_dst, ncols_scan, k, gt_target, need, piv_count,
+            row_src, row_dst, n_scan, k, gt_target, need, piv_count,
             smem.piv.piv_ord, smem.piv.piv_col, hist8, warp_sums, warp_tie,
             s_prefix, s_prefix_mask, s_rank, s_out_gt, s_piv_write, s_ties_total);
 #else
-    GGML_UNUSED_VARS(src, dst, g_state, g_emit, g_piv_ord, g_piv_col, ncols, ncols_scan, cols_per_blk, ctas_per_row, k);
+    GGML_UNUSED_VARS(src, dst, g_state, g_emit, g_piv_ord, g_piv_col, ncols, ncols_scan, cols_per_blk, ctas_per_row, k, d_kv_valid_hint);
     NO_DEVICE_CODE;
 #endif
 }
@@ -3035,6 +3069,7 @@ static void top_k_sm60_decode_12b_mcta_cuda(
         int nrows,
         int k,
         int nsm,
+        const int32_t * d_kv_valid_hint,
         cudaStream_t stream) {
     int ctas_per_row = std::min(14, std::max(2, nsm / nrows));
     const int max_ctas_by_cols = std::max(1, (ncols_scan + 1023) / 1024);
@@ -3061,9 +3096,9 @@ static void top_k_sm60_decode_12b_mcta_cuda(
 
     const dim3 grid_mcta((unsigned int) ctas_per_row, (unsigned int) nrows);
     top_k_radix_12b_mcta_hist_sm60<<<grid_mcta, TOP_K_SM60_12B_BLOCK, 0, stream>>>(
-            src, g_hist, g_state, ncols, ncols_scan, cols_per_blk, ctas_per_row, k);
+            src, g_hist, g_state, ncols, ncols_scan, cols_per_blk, ctas_per_row, k, d_kv_valid_hint);
     top_k_radix_12b_mcta_emit_sm60<<<grid_mcta, TOP_K_SM60_12B_BLOCK, 0, stream>>>(
-            src, dst, g_state, g_emit, g_piv_ord, g_piv_col, ncols, ncols_scan, cols_per_blk, ctas_per_row, k);
+            src, dst, g_state, g_emit, g_piv_ord, g_piv_col, ncols, ncols_scan, cols_per_blk, ctas_per_row, k, d_kv_valid_hint);
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3675,7 +3710,8 @@ static void top_k_launch(
         int * dst_d,
         int64_t ncols,
         int64_t nrows,
-        int64_t k) {
+        int64_t k,
+        bool allow_kv_clamp) {
     cudaStream_t     stream = ctx.stream();
     ggml_cuda_pool & pool   = ctx.pool();
 
@@ -3721,16 +3757,23 @@ static void top_k_launch(
                                       k >= 256 && k < ncols;
         if (match_smallk || match_12b_mcta || match_legacy_dec) {
             int ncols_scan = (int) ncols;
-            if (top_k_sm60_kv_clamp_enabled()) {
+            const bool kv_clamp = allow_kv_clamp && top_k_sm60_kv_clamp_enabled();
+            const int32_t * d_kv_hint = nullptr;
+            if (kv_clamp) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
-                    const int hint = ggml_cuda_get_kv_valid_hint();
-                    if (hint > 0 && hint <= (int) k) {
-                        top_k_iota_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(dst_d, (int) k, k);
-                        return;
-                    }
-                    if (hint > (int) k && hint < (int) ncols) {
-                        ncols_scan = hint;
+                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) {
+                    if (cap_status == cudaStreamCaptureStatusNone) {
+                        ctx.sync_kv_valid_hint_async(stream);
+                        const int hint = ggml_cuda_get_kv_valid_hint();
+                        if (hint > 0 && hint <= (int) k) {
+                            top_k_iota_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(dst_d, (int) k, k);
+                            return;
+                        }
+                        if (hint > (int) k && hint < (int) ncols) {
+                            ncols_scan = hint;
+                        }
+                    } else {
+                        d_kv_hint = ctx.get_d_kv_valid_hint();
                     }
                 } else {
                     (void) cudaGetLastError();
@@ -3750,11 +3793,11 @@ static void top_k_launch(
             if (match_12b_mcta && ncols_scan >= 4096 && k < ncols_scan) {
                 top_k_sm60_decode_12b_mcta_cuda(
                         pool, src0_d, dst_d, (int) ncols, ncols_scan, (int) nrows, (int) k,
-                        ggml_cuda_info().devices[device].nsm, stream);
+                        ggml_cuda_info().devices[device].nsm, d_kv_hint, stream);
                 return;
             }
             if (match_legacy_dec && top_k_sm60_decode_fast12_enabled() && ncols_scan <= 65536) {
-                top_k_radix_12bit_smem_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, ncols_scan, (int) k);
+                top_k_radix_12bit_smem_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, ncols_scan, (int) k, d_kv_hint);
                 return;
             }
         }
@@ -3769,23 +3812,27 @@ static void top_k_launch(
                 nrows >= 128 && ncols >= 2048 && ncols <= 65536 && k >= 256 && k < ncols &&
                 ggml_cuda_info().devices[device].warp_size == 32) {
             int ncols_scan = (int) ncols;
-            if (top_k_sm60_kv_clamp_enabled()) {
+            const int32_t * d_kv_hint = nullptr;
+            if (allow_kv_clamp && top_k_sm60_kv_clamp_enabled()) {
                 cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
-                    const int hint = ggml_cuda_get_kv_valid_hint();
-                    if (hint > 0 && hint <= (int) k) {
-                        top_k_iota_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(dst_d, (int) k, k);
-                        return;
-                    }
-                    if (hint > (int) k && hint < (int) ncols) {
-                        ncols_scan = hint;
+                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess) {
+                    if (cap_status == cudaStreamCaptureStatusNone) {
+                        ctx.sync_kv_valid_hint_async(stream);
+                        const int hint = ggml_cuda_get_kv_valid_hint();
+                        // Note: do NOT take the top_k_iota_sm60 shortcut in prefill (nrows >= 128);
+                        // it caused a 5-logit shift on greedy32k (pre-existing in 5d2d8017f).
+                        if (hint > (int) k && hint < (int) ncols) {
+                            ncols_scan = hint;
+                        }
+                    } else {
+                        d_kv_hint = ctx.get_d_kv_valid_hint();
                     }
                 } else {
                     (void) cudaGetLastError();
                 }
             }
             if (top_k_sm60_fast12_enabled()) {
-                top_k_radix_12bit_smem_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, ncols_scan, (int) k);
+                top_k_radix_12bit_smem_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, ncols_scan, (int) k, d_kv_hint);
             } else {
                 top_k_radix_11bit_smem_sm60<<<(unsigned int) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, ncols_scan, (int) k);
             }
@@ -3829,7 +3876,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t ncols = src0->ne[0];
     const int64_t nrows = ggml_nrows(src0);
     const int64_t k     = dst->ne[0];
-    top_k_launch(ctx, src0_d, dst_d, ncols, nrows, k);
+    top_k_launch(ctx, src0_d, dst_d, ncols, nrows, k, src0->op == GGML_OP_LIGHTNING_INDEXER);
 }
 
 bool ggml_cuda_op_top_k_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int64_t row_start, int64_t row_count) {
@@ -3856,6 +3903,6 @@ bool ggml_cuda_op_top_k_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
     const float * src0_d = (const float *) ((const char *) src0->data + (size_t) row_start * src0->nb[1]);
     int *         dst_d  = (int         *) ((      char *)  dst->data + (size_t) row_start *  dst->nb[1]);
-    top_k_launch(ctx, src0_d, dst_d, src0->ne[0], row_count, dst->ne[0]);
+    top_k_launch(ctx, src0_d, dst_d, src0->ne[0], row_count, dst->ne[0], src0->op == GGML_OP_LIGHTNING_INDEXER);
     return true;
 }

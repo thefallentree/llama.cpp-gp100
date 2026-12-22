@@ -540,7 +540,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
     const ggml_tensor * mask    = dst->src[3];
-    const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * kv_rows = (dst->op_params[5] == 1) ? nullptr : dst->src[5];
 
     // with kv_rows the kernel iterates over the mask columns
     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
@@ -942,7 +942,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const ggml_tensor * K     = dst->src[1];
     const ggml_tensor * V     = dst->src[2];
     const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * kv_rows = (dst->op_params[5] == 1) ? nullptr : dst->src[5];
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 

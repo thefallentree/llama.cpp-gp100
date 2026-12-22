@@ -15,7 +15,7 @@ Measured on 2x Tesla P100 16 GB per node (CUDA 12.9, driver 580, locked clocks `
 
 | model | setup | decode | prefill |
 |---|---|---|---|
-| **NemoChonk-Nano-95B-A7B** (`nemochonk`, `MXFP4_MOE_NM5` + `mtp-nm7-64k`) | 3-node 6x P100 SPMD `TP=6` (K3 RoCEv2 `:9600`), `400K` context (`q8_0`/`q8_0` KV) | `126.07 tok/s` live 4-domain mean (`139.4/136.6/115.9/112.5 tok/s`) | `1,949.0 tok/s` (`pp~16K`) / `1,858.4 tok/s` (`pp~65K`) |
+| **NemoChonk-Nano-95B-A7B** (`nemochonk`, `MXFP4_MOE_NM5` + `mtp-nm7-64k`) | 3-node 6x P100 SPMD `TP=6` (K3 RoCEv2 `:9600`), `400K` context (`q8_0`/`q8_0` KV) | `130.22 tok/s` live 4-domain mean (`147.9/136.9/122.5/113.6 tok/s`; long-ctx `98.4/96.3/96.1 tok/s` at `24K/32K/60K`) | `1,949.0 tok/s` (`pp~16K`) / `1,858.4 tok/s` (`pp~65K`) |
 | **Qwen4-35B-A3B** (`qwen4exp`, `UD-Q4_K_XL` + `DFlash2 Q8_0`) | 1 node 2x P100 `-sm tensor -ts 1,1`, `262K` context (`q4_0`/`q4_0` KV), `per_layer_token_embd=CPU` | `85.7 tok/s` `tg128` (`no spec`); `88–154 tok/s` cluster / `166 tok/s` peak math (`DFlash2 Q8_0`, `n_max=7`, `p_cum=0.05`) | `1,437–1,493 tok/s` (1 node); `~3,000 tok/s` HTTP / `3,301 tok/s` peer (3-node 64K RoCE `:9555`) |
 | **DeepSeek-V4.1-Flash** (`deepseek41`, `IQ2_XXS` + Engram `IQ4_NL`) | 1 node 2x P100 `-sm layer -ts 1,1`, `262K` context (`q8_0`/`q8_0` KV), hot/cold host tier | `62 ms/step` median | `113.7 tok/s` (21K cold) |
 | **GLM-5.3-Flash** (`glm5-next`, `Q2_K_S`) | 1 node 2x P100 `-sm layer`, `64K` context, MTP drafting | `126 ms` / draft round (1K) | `58.5 tok/s` (16K) |

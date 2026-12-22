@@ -2336,6 +2336,12 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Attach top-k index list directly to FLASH_ATTN_EXT (uses src[5], op_params[5]=1).
+    // Shape: [n_kv_max, n_batch, 1, n_stream] I32, contiguous. Mutually exclusive with kv_rows.
+    GGML_API void ggml_flash_attn_ext_set_topk(
+            struct ggml_tensor * a,
+            struct ggml_tensor * top_k);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

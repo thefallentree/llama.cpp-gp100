@@ -4763,6 +4763,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         const int val = env != nullptr ? atoi(env) : 4;
         return std::max(1, std::min(32, val));
     }();
+    static const int k3_sg_min_calls_decode = []() {
+        const char * env = getenv("GGML_META_K3_SG_MIN_CALLS_DECODE");
+        const int val = env != nullptr ? atoi(env) : 1;
+        return std::max(1, std::min(32, val));
+    }();
     if (k3_sg_enabled &&
             backend_ctx->k3_rank >= 0 &&
             backend_ctx->k3_sg_replay_fn != nullptr &&
@@ -4805,7 +4810,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 backend_ctx->comm_ctx, cgraphs0.data(), cgraphs1.data(), n_sg, ar_t0.data(), ar_t1.data()) ? 1 : -1;
         }
         if (cg.k3_sg_state == 1) {
-            if (cg.k3_sg_calls < (uint32_t) k3_sg_min_calls) {
+            const bool is_decode_sg = !ar_t0.empty() && ar_t0[0] != nullptr && ggml_nelements(ar_t0[0]) <= 32768;
+            const int min_calls = is_decode_sg ? k3_sg_min_calls_decode : k3_sg_min_calls;
+            if (cg.k3_sg_calls < (uint32_t) min_calls) {
                 if (!backend_ctx->k3_sg_eval_eager_fn(
                         backend_ctx->comm_ctx, cgraphs0.data(), cgraphs1.data(), n_sg, ar_t0.data(), ar_t1.data())) {
                     return GGML_STATUS_FAILED;

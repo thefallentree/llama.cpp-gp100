@@ -764,6 +764,16 @@ struct ggml_backend_cuda_context {
         gdn_rep_gather_n  = 0;
     }
 
+    // Per-context device hint + pinned ring buffer for live valid KV length (__ldcg in captured graphs).
+    int32_t * d_kv_valid_hint    = nullptr;
+    int32_t * h_kv_valid_hint    = nullptr;
+    uint32_t  kv_valid_hint_idx  = 0;
+    int32_t   last_kv_valid_hint = -1;
+
+    int32_t * get_d_kv_valid_hint();
+    void      sync_kv_valid_hint_async(cudaStream_t s);
+    void      kv_valid_hint_free();
+
     // Lazy prefill-only dequantized Q5_0 -> F16 weight cache for cuBLAS GEMMs (mm.cu).
     // Declared before cuda_graphs so CUDA graph instances are destroyed before cached allocations.
     using q5_0_f16_cache_entry = ggml_cuda_q5_0_f16_cache_entry;

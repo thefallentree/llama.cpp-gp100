@@ -190,7 +190,7 @@ fattn_sparse_sm60_d256(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -451,7 +451,7 @@ fattn_sparse_sm60_d256_hb8(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -706,7 +706,7 @@ fattn_sparse_sm60_d256_hb4(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -1100,7 +1100,7 @@ fattn_sparse_sm60_d256_h2(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -1393,7 +1393,7 @@ fattn_sparse_sm60_d256_hb8_h2(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -1668,7 +1668,7 @@ fattn_sparse_sm60_d256_hb4_h2(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -2015,7 +2015,7 @@ fattn_sparse_sm60_d512(const fattn_sparse_sm60_args a) {
     const char *    Vb    = a.V + seq*a.nbv3 + (int64_t) kvh*a.nbv2;
     const half *    mrow  = a.mask + seq*a.sm3 + (int64_t) q*a.sm1;
     const int32_t * idx   = a.idx + ((int64_t) seq*a.n_q + q)*a.n_kv_max;
-    const int       count = a.counts[(int64_t) seq*a.n_q + q];
+    const int       count = a.counts ? a.counts[(int64_t) seq*a.n_q + q] : a.n_kv_max;
     const int       n_ch  = (count + FSS_RC - 1)/FSS_RC;
     const int       c0    = split*a.cpb;
     const int       c1    = min(c0 + a.cpb, n_ch);
@@ -4073,7 +4073,8 @@ bool ggml_cuda_fattn_sparse_sm60_shall_use(const int cc, const ggml_tensor * dst
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    if (dst->src[5] != nullptr || mask == nullptr || mask->type != GGML_TYPE_F16) {
+    const bool direct_topk = ggml_get_op_params_i32(dst, 5) == 1 && dst->src[5] != nullptr;
+    if ((!direct_topk && dst->src[5] != nullptr) || mask == nullptr || mask->type != GGML_TYPE_F16) {
         return false;
     }
     float max_bias = 0.0f;
@@ -4100,6 +4101,13 @@ bool ggml_cuda_fattn_sparse_sm60_shall_use(const int cc, const ggml_tensor * dst
     }
     if (Q->ne[1] < min_q || Q->ne[1] > INT32_MAX || K->ne[1] < 2*(int64_t) n_kv_max || K->ne[1] > INT32_MAX) {
         return false;
+    }
+    if (direct_topk) {
+        const ggml_tensor * tk = dst->src[5];
+        if (tk->type != GGML_TYPE_I32 || !ggml_is_contiguous(tk) ||
+                tk->ne[0] != n_kv_max || tk->ne[1] != Q->ne[1] || tk->ne[2] != 1 || tk->ne[3] != Q->ne[3]) {
+            return false;
+        }
     }
     if (mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != Q->ne[3] ||
             K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3] || V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1]) {
@@ -4283,10 +4291,11 @@ void ggml_cuda_fattn_sparse_sm60(ggml_backend_cuda_context & ctx, ggml_tensor * 
     static const int mq_seq_env    = fss_env_int("GGML_CUDA_FA_SPARSE_SM60_MQ_SEQ32", 0);
     static const int mq_seq_bq_env = fss_env_int("GGML_CUDA_FA_SPARSE_SM60_MQ_SEQ_BQ", 0);
     const bool use_hfma2  = hfma2_env != 0 && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610;
-    const bool use_mq_seq = (mq_seq_env != 0) && use_hfma2 && !q8 && (Q->ne[0] == FSS256_D) &&
+    const bool direct_topk = ggml_get_op_params_i32(dst, 5) == 1 && dst->src[5] != nullptr;
+    const bool use_mq_seq = !direct_topk && (mq_seq_env != 0) && use_hfma2 && !q8 && (Q->ne[0] == FSS256_D) &&
                             (a.gqa == 2 || a.gqa == 3) && (a.n_q >= 64) && (mask->ne[0] >= 2048) &&
                             (sinks == nullptr) && (a.scale > 0.0f && std::isfinite(a.scale));
-    const bool use_mq     = (Q->ne[0] == FSS256_D) && (a.n_q >= 256) && (a.n_head == a.gqa) &&
+    const bool use_mq     = !direct_topk && (Q->ne[0] == FSS256_D) && (a.n_q >= 256) && (a.n_head == a.gqa) &&
                             (a.gqa >= 2 && a.gqa <= 4) && (sinks == nullptr) && use_hfma2 && (mq_env != 0);
 
     a.Q     = (const char *) Q->data;
@@ -4448,11 +4457,17 @@ void ggml_cuda_fattn_sparse_sm60(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return;
     }
 
-    const int64_t n_lists = (int64_t) a.n_q*mask->ne[3];
-    ggml_cuda_pool_alloc<int32_t> lists(ctx.pool(), n_lists*a.n_kv_max + n_lists);
-    a.idx    = lists.ptr;
-    a.counts = lists.ptr + n_lists*a.n_kv_max;
-    fss_compact_mask_launch(ctx, mask, lists.ptr, lists.ptr + n_lists*a.n_kv_max, a.n_q, a.n_kv_max, stream);
+    ggml_cuda_pool_alloc<int32_t> lists(ctx.pool());
+    if (direct_topk) {
+        a.idx    = (const int32_t *) dst->src[5]->data;
+        a.counts = nullptr;
+    } else {
+        const int64_t n_lists = (int64_t) a.n_q*mask->ne[3];
+        lists.alloc(n_lists*a.n_kv_max + n_lists);
+        a.idx    = lists.ptr;
+        a.counts = lists.ptr + n_lists*a.n_kv_max;
+        fss_compact_mask_launch(ctx, mask, lists.ptr, lists.ptr + n_lists*a.n_kv_max, a.n_q, a.n_kv_max, stream);
+    }
 
     if (Q->ne[0] == FSS256_D) {
         if (a.gqa % FSS256_HB == 0) {

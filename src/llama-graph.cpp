@@ -3905,7 +3905,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * top_k_direct) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3962,6 +3963,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        if (top_k_direct != nullptr) {
+            GGML_ASSERT(kv_rows == nullptr);
+            ggml_flash_attn_ext_set_topk(cur, top_k_direct);
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {
@@ -4270,6 +4275,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v;
 
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+    ggml_tensor * top_k_direct = nullptr;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -4288,6 +4294,23 @@ ggml_tensor * llm_graph_context::build_attn(
                 k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) && llama_kv_cache::tensor_in_file(v) &&
                 mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
 
+            static const bool fa_direct_topk = []() {
+                const char * v = getenv("LLAMA_FA_DIRECT_TOPK");
+                return v == nullptr || atoi(v) != 0;
+            }();
+            const bool can_direct_topk =
+                fa_direct_topk && !gather_host_kv && kv_rows == nullptr &&
+                cparams.flash_attn && !cparams.training &&
+                hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
+                !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0.0f &&
+                mask != nullptr && mask->type == GGML_TYPE_F16 &&
+                k->ne[0] == 256 && v->ne[0] == 256 &&
+                (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && k->type == v->type &&
+                k->ne[2] >= 2 * n_top && n_tokens < 256 &&
+                n_kv_max == n_top &&
+                top_k->type == GGML_TYPE_I32 && ggml_is_contiguous(top_k) &&
+                top_k->ne[1] == n_tokens && top_k->ne[2] == 1 && top_k->ne[3] == k->ne[3];
+
             if (gather_host_kv) {
                 kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
                 ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
@@ -4296,6 +4319,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 // finish selection before cpy_k so store + gather stay in one CPU split
                 ggml_build_forward_expand(gf, kv_rows);
                 ggml_build_forward_expand(gf, mask);
+            } else if (can_direct_topk) {
+                top_k_direct = top_k;
             } else {
                 mask = build_top_k_mask(mask, top_k, il);
             }
@@ -4313,7 +4338,7 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), top_k_direct);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

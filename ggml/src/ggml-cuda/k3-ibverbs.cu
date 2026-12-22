@@ -1591,3 +1591,75 @@ bool ggml_cuda_k3_gather_topk(
 } // extern "C"
 
 #endif // GGML_CUDA_USE_K3_IBVERBS
+
+namespace {
+
+static __global__ void __launch_bounds__(256)
+k3_p2p_swap_rows_i32_graph_kernel(
+        int32_t * __restrict__ dst_peer_rows,
+        const int32_t * __restrict__ src_my_rows,
+        int64_t n_elems,
+        uint32_t * __restrict__ d_my_gen,
+        volatile uint32_t * __restrict__ d_peer_flag,
+        volatile uint32_t * __restrict__ d_my_flag) {
+    const int tid = (int) threadIdx.x;
+    __shared__ uint32_t s_g;
+    if (tid == 0) {
+        const uint32_t g = *d_my_gen + 1u;
+        *d_my_gen = g;
+        s_g = g;
+    }
+    __syncthreads();
+    const uint32_t g = s_g;
+
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(dst_peer_rows) |
+                              reinterpret_cast<uintptr_t>(src_my_rows)) & 15u) == 0) &&
+                           ((n_elems & 3) == 0);
+    if (aligned16) {
+        const int64_t n_vec = n_elems >> 2;
+        int4 * __restrict__ d4       = reinterpret_cast<int4 *>(dst_peer_rows);
+        const int4 * __restrict__ s4 = reinterpret_cast<const int4 *>(src_my_rows);
+        for (int64_t i = tid; i < n_vec; i += 256) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (int64_t i = tid; i < n_elems; i += 256) {
+            dst_peer_rows[i] = src_my_rows[i];
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+
+    if (tid == 0) {
+        *d_peer_flag = g;
+        __threadfence_system();
+        uint32_t seen;
+        while (true) {
+            asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(seen) : "l"(d_my_flag));
+            if ((int32_t) (seen - g) >= 0) {
+                break;
+            }
+            const long long t0 = clock64();
+            while (clock64() - t0 < 16) {}
+        }
+    }
+    __syncthreads();
+}
+
+} // namespace
+
+extern "C" void ggml_cuda_k3_launch_p2p_swap_rows_i32(
+        int32_t * dst_peer_rows,
+        const int32_t * src_my_rows,
+        int64_t n_elems,
+        uint32_t * d_my_gen,
+        volatile uint32_t * d_peer_flag,
+        volatile uint32_t * d_my_flag,
+        cudaStream_t stream) {
+    if (n_elems <= 0) {
+        return;
+    }
+    k3_p2p_swap_rows_i32_graph_kernel<<<1, 256, 0, stream>>>(
+        dst_peer_rows, src_my_rows, n_elems, d_my_gen, d_peer_flag, d_my_flag);
+}

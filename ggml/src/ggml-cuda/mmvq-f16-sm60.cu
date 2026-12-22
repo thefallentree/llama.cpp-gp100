@@ -4157,6 +4157,85 @@ static bool a16_multi_nw1_enabled() {
     return enabled;
 }
 
+static bool a16_multi_1rpw_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_A16_MULTI_1RPW") != nullptr &&
+        atoi(getenv("GGML_CUDA_A16_MULTI_1RPW")) != 0;
+    return enabled;
+}
+
+// 1-row-per-warp Q5_0/F16 multi-MM decode kernel (zero SMEM, zero __syncthreads(), lower register pressure).
+template <int ncols_dst, int nwarps = 4>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps,
+        (ncols_dst >= 5 ? 2 : 4))
+mul_mat_vec_q5_0_a16_multi_1rpw(
+        const a16_q5_multi_args args, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
+        const int nblocks, const int stride_col_aq, const int stride_col_ads) {
+#if defined(FP16_AVAILABLE)
+    static_assert(A16_QK == QK5_0 && sizeof(block_q5_0) == 22, "unexpected block_q5_0 layout");
+    const int g_row0 = (int) blockIdx.x * nwarps;
+    const int lane   = (int) threadIdx.x;
+    const int wid    = (int) threadIdx.y;
+
+    const void * vx;
+    float *      dst;
+    int          row0;
+    int          stride_row_bytes;
+    int          stride_col_dst;
+    bool         seg_is_f16;
+    if (args.k > 3 && g_row0 >= args.row_off[3]) {
+        vx               = args.vx[3];
+        dst              = args.dst[3];
+        row0             = g_row0 - args.row_off[3];
+        stride_row_bytes = args.stride_row[3];
+        stride_col_dst   = args.stride_dst[3];
+        seg_is_f16       = args.is_f16[3] != 0;
+    } else if (args.k > 2 && g_row0 >= args.row_off[2]) {
+        vx               = args.vx[2];
+        dst              = args.dst[2];
+        row0             = g_row0 - args.row_off[2];
+        stride_row_bytes = args.stride_row[2];
+        stride_col_dst   = args.stride_dst[2];
+        seg_is_f16       = args.is_f16[2] != 0;
+    } else if (args.k > 1 && g_row0 >= args.row_off[1]) {
+        vx               = args.vx[1];
+        dst              = args.dst[1];
+        row0             = g_row0 - args.row_off[1];
+        stride_row_bytes = args.stride_row[1];
+        stride_col_dst   = args.stride_dst[1];
+        seg_is_f16       = args.is_f16[1] != 0;
+    } else {
+        vx               = args.vx[0];
+        dst              = args.dst[0];
+        row0             = g_row0;
+        stride_row_bytes = args.stride_row[0];
+        stride_col_dst   = args.stride_dst[0];
+        seg_is_f16       = args.is_f16[0] != 0;
+    }
+
+    const int row = row0 + wid;
+    const char * const xbase = (const char *) vx + (size_t) row * (size_t) stride_row_bytes;
+    float sumf[ncols_dst][1];
+    if (seg_is_f16) {
+        a16_multi_k_loop<true, ncols_dst, 1, 1>(
+            xbase, stride_row_bytes, aq, ads, nblocks, stride_col_aq, stride_col_ads, lane, WARP_SIZE, sumf);
+    } else {
+        a16_multi_k_loop<false, ncols_dst, 1, 1>(
+            xbase, stride_row_bytes, aq, ads, nblocks, stride_col_aq, stride_col_ads, lane, WARP_SIZE, sumf);
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float v = warp_reduce_sum(sumf[j][0]);
+        if (lane == 0) {
+            dst[(size_t) j * (size_t) stride_col_dst + row] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(args, aq, ads, nblocks, stride_col_aq, stride_col_ads);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
 // ============================================================================
 // Fast sm_60 all-F16 multi-MM decode GEMV (ne11 <= 8, K % 32 == 0).
 // Uses 100% coalesced 16B uint4 weight loads (512B/warp = 4x 128B cache lines),
@@ -4457,6 +4536,22 @@ void ggml_cuda_mul_mat_vec_q5_0_a16_multi(
                 default:
                     GGML_ABORT("unsupported width for the sm_60 multi Q4_0 mat-vec");
             }
+        }
+    } else if (a16_multi_1rpw_enabled()) {
+        const dim3 block(WARP_SIZE, 4, 1);
+        switch ((int) ne11) {
+#define A16_Q5_MULTI_1RPW_CASE(N)                                                            \
+            case N:                                                                          \
+                mul_mat_vec_q5_0_a16_multi_1rpw<N, 4><<<grid, block, 0, stream>>>(           \
+                    args, aq, ads, nblocks, stride_col_aq, stride_col_ads);                  \
+                break;
+            A16_Q5_MULTI_1RPW_CASE(1) A16_Q5_MULTI_1RPW_CASE(2)
+            A16_Q5_MULTI_1RPW_CASE(3) A16_Q5_MULTI_1RPW_CASE(4)
+            A16_Q5_MULTI_1RPW_CASE(5) A16_Q5_MULTI_1RPW_CASE(6)
+            A16_Q5_MULTI_1RPW_CASE(7) A16_Q5_MULTI_1RPW_CASE(8)
+#undef A16_Q5_MULTI_1RPW_CASE
+            default:
+                GGML_ABORT("unsupported width for the sm_60 multi Q5_0 1rpw mat-vec");
         }
     } else if (a16_multi_nw1_enabled() && ne11 <= 4 && (sum_M / 4) >= 112) {
         const dim3 block(WARP_SIZE, 1, 1);

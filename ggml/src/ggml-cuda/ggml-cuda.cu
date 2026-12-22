@@ -2360,6 +2360,14 @@ struct ggml_backend_cuda_comm_context {
     bool                        k3_sg_ov_inited    = false;
     bool                        k3_sg_ov_ok        = false;
 
+    // Persistent PCIe P2P swap counters/flags for graph-captured 2-GPU local indexer sharding.
+    static constexpr int        K3_P2P_IDX_SLOTS   = 16;
+    uint32_t *                  k3_p2p_idx_gen[2]  = { nullptr, nullptr };
+    uint32_t *                  k3_p2p_idx_flag[2] = { nullptr, nullptr };
+    int                         k3_p2p_idx_dev[2]  = { -1, -1 };
+    bool                        k3_p2p_idx_inited  = false;
+    bool                        k3_p2p_idx_ok      = false;
+
     // Persistent GPU1 worker thread for parallel cudaGraphLaunch, cudaGraphInstantiate & eager eval.
     enum k3_par_job : int {
         K3_PAR_NONE              = 0,
@@ -2465,6 +2473,21 @@ struct ggml_backend_cuda_comm_context {
                     k3_sg_ar_stream[s] = nullptr;
                 }
                 k3_sg_ar_dev[s] = -1;
+            }
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (k3_p2p_idx_dev[s] >= 0 &&
+                    (k3_p2p_idx_gen[s] != nullptr || k3_p2p_idx_flag[s] != nullptr)) {
+                ggml_cuda_set_device(k3_p2p_idx_dev[s]);
+                if (k3_p2p_idx_gen[s] != nullptr) {
+                    (void) cudaFree(k3_p2p_idx_gen[s]);
+                    k3_p2p_idx_gen[s] = nullptr;
+                }
+                if (k3_p2p_idx_flag[s] != nullptr) {
+                    (void) cudaFree(k3_p2p_idx_flag[s]);
+                    k3_p2p_idx_flag[s] = nullptr;
+                }
+                k3_p2p_idx_dev[s] = -1;
             }
         }
         if (prev_dev >= 0) {
@@ -4850,6 +4873,8 @@ static void k3_sg_ov_join(ggml_backend_cuda_context * cuda_ctx, k3_sg_ar_overlap
     ov->target  = nullptr;
 }
 
+static bool k3_tensor_used_after(const ggml_cgraph * cg, int start_idx, const ggml_tensor * target);
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key, k3_sg_ar_overlap_state * k3_ov = nullptr) {
     // Deferred GET_ROWS folding crosses node boundaries on one stream; disable it
     // whenever concurrent stream events are in play.
@@ -5461,7 +5486,26 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 const int64_t t_node = ggml_cuda_node_timing() && !ggml_cuda_capturing && !cuda_ctx->window_active ? ggml_time_us() : 0;
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok = false;
+                if (node->op == GGML_OP_LIGHTNING_INDEXER) {
+                    static const bool topk_kv_clamp = getenv("GGML_CUDA_TOPK_SM60_KV_CLAMP") == nullptr ||
+                                                      atoi(getenv("GGML_CUDA_TOPK_SM60_KV_CLAMP")) != 0;
+                    int32_t skip_le = 0;
+                    if (topk_kv_clamp && i + 1 < cgraph->n_nodes &&
+                            cgraph->nodes[i + 1]->op == GGML_OP_TOP_K &&
+                            cgraph->nodes[i + 1]->src[0] == node &&
+                            (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                            !k3_tensor_used_after(cgraph, i + 2, node) &&
+                            cgraph->nodes[i + 1]->ne[0] >= 1 &&
+                            cgraph->nodes[i + 1]->ne[0] <= 2048 &&
+                            node->ne[0] > cgraph->nodes[i + 1]->ne[0]) {
+                        skip_le = (int32_t) cgraph->nodes[i + 1]->ne[0];
+                    }
+                    ggml_cuda_lightning_indexer(*cuda_ctx, node, skip_le);
+                    ok = true;
+                } else {
+                    ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                }
                 ggml_cuda_mem_checkpoint(cuda_ctx->device, ggml_op_name(node->op), node->name);
                 if (t_node != 0) {
                     // a fault of this node (or of the fused ones since the last wait) is named here, not at a later sync of the caller
@@ -8064,7 +8108,8 @@ static bool k3_indexer_pair_shardable(
         const ggml_backend_cuda_context * ctx1,
         const ggml_cgraph * cg0,
         const ggml_cgraph * cg1,
-        int k) {
+        int k,
+        int64_t min_rows = 256) {
     if (k + 1 >= cg0->n_nodes || k + 1 >= cg1->n_nodes) {
         return false;
     }
@@ -8086,7 +8131,7 @@ static bool k3_indexer_pair_shardable(
     if ((sc0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || (sc1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
         return false;
     }
-    if (sc0->ne[1] < 256 || sc0->ne[2] != 1 || sc0->ne[3] != 1 ||
+    if (sc0->ne[1] < min_rows || sc0->ne[2] != 1 || sc0->ne[3] != 1 ||
             sc1->ne[2] != 1 || sc1->ne[3] != 1 ||
             sc0->ne[0] != sc1->ne[0] || sc0->ne[1] != sc1->ne[1] || sc0->ne[0] > INT_MAX) {
         return false;
@@ -8790,6 +8835,164 @@ static int k3_sg_count_indep_prefix(
 }
 #endif // USE_CUDA_GRAPH
 
+static bool k3_p2p_idx_ensure_init(
+        ggml_backend_cuda_comm_context * comm_ctx,
+        ggml_backend_cuda_context * ctx0,
+        ggml_backend_cuda_context * ctx1) {
+    if (comm_ctx->k3_p2p_idx_inited) {
+        return comm_ctx->k3_p2p_idx_ok;
+    }
+    comm_ctx->k3_p2p_idx_inited = true;
+    comm_ctx->k3_p2p_idx_ok     = false;
+    const int d0 = ctx0->device;
+    const int d1 = ctx1->device;
+    if (d0 == d1) {
+        return false;
+    }
+    int can01 = 0, can10 = 0;
+    if (cudaDeviceCanAccessPeer(&can01, d0, d1) != cudaSuccess ||
+            cudaDeviceCanAccessPeer(&can10, d1, d0) != cudaSuccess ||
+            !can01 || !can10) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    auto enable_p2p = [](int src, int dst) -> bool {
+        ggml_cuda_set_device(src);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(dst, 0);
+        if (e == cudaErrorPeerAccessAlreadyEnabled) {
+            (void) cudaGetLastError();
+            return true;
+        }
+        return e == cudaSuccess;
+    };
+    if (!enable_p2p(d0, d1) || !enable_p2p(d1, d0)) {
+        return false;
+    }
+    const size_t nbytes = (size_t) ggml_backend_cuda_comm_context::K3_P2P_IDX_SLOTS * sizeof(uint32_t);
+    int devs[2] = { d0, d1 };
+    bool ok = true;
+    for (int s = 0; s < 2; ++s) {
+        ggml_cuda_set_device(devs[s]);
+        comm_ctx->k3_p2p_idx_dev[s] = devs[s];
+        if (cudaMalloc(&comm_ctx->k3_p2p_idx_gen[s], nbytes) != cudaSuccess ||
+                cudaMalloc(&comm_ctx->k3_p2p_idx_flag[s], nbytes) != cudaSuccess ||
+                cudaMemset(comm_ctx->k3_p2p_idx_gen[s], 0, nbytes) != cudaSuccess ||
+                cudaMemset(comm_ctx->k3_p2p_idx_flag[s], 0, nbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) {
+        for (int s = 0; s < 2; ++s) {
+            if (comm_ctx->k3_p2p_idx_dev[s] >= 0) {
+                ggml_cuda_set_device(comm_ctx->k3_p2p_idx_dev[s]);
+                if (comm_ctx->k3_p2p_idx_gen[s] != nullptr)  { (void) cudaFree(comm_ctx->k3_p2p_idx_gen[s]);  comm_ctx->k3_p2p_idx_gen[s]  = nullptr; }
+                if (comm_ctx->k3_p2p_idx_flag[s] != nullptr) { (void) cudaFree(comm_ctx->k3_p2p_idx_flag[s]); comm_ctx->k3_p2p_idx_flag[s] = nullptr; }
+                comm_ctx->k3_p2p_idx_dev[s] = -1;
+            }
+        }
+        return false;
+    }
+    comm_ctx->k3_p2p_idx_ok = true;
+    return true;
+}
+
+static bool k3_sg_eval_with_p2p_shard_indexer(
+        ggml_backend_cuda_comm_context * comm_ctx,
+        ggml_backend_cuda_context * ctx0,
+        ggml_backend_cuda_context * ctx1,
+        ggml_cgraph * cg0,
+        ggml_cgraph * cg1,
+        k3_sg_ar_overlap_state * ov0,
+        k3_sg_ar_overlap_state * ov1,
+        int & p2p_slot) {
+    static const bool p2p_shard_enabled = getenv("GGML_CUDA_K3_SG_P2P_SHARD_INDEXER") == nullptr ||
+                                          atoi(getenv("GGML_CUDA_K3_SG_P2P_SHARD_INDEXER")) != 0;
+    static const bool topk_kv_clamp     = getenv("GGML_CUDA_TOPK_SM60_KV_CLAMP") == nullptr ||
+                                          atoi(getenv("GGML_CUDA_TOPK_SM60_KV_CLAMP")) != 0;
+    if (!p2p_shard_enabled || !comm_ctx->k3_p2p_idx_ok ||
+            cg0->n_nodes != cg1->n_nodes || cg0->n_nodes < 2 ||
+            p2p_slot >= ggml_backend_cuda_comm_context::K3_P2P_IDX_SLOTS) {
+        return false;
+    }
+    const int n_nodes = cg0->n_nodes;
+    int seg_start = 0;
+    bool sharded_any = false;
+    for (int k = 0; k + 1 < n_nodes; ++k) {
+        if (p2p_slot >= ggml_backend_cuda_comm_context::K3_P2P_IDX_SLOTS) {
+            break;
+        }
+        if (!k3_indexer_pair_shardable(ctx0, ctx1, cg0, cg1, k, /*min_rows=*/2)) {
+            continue;
+        }
+        ggml_tensor * sc0  = cg0->nodes[k];
+        ggml_tensor * idx0 = cg0->nodes[k + 1];
+        ggml_tensor * sc1  = cg1->nodes[k];
+        ggml_tensor * idx1 = cg1->nodes[k + 1];
+        const int64_t n_rows  = sc0->ne[1];
+        const int64_t row_len = idx0->ne[0];
+        if (n_rows < 2 || n_rows > 8 || row_len < 1 || row_len > 2048 || sc0->ne[0] <= row_len) {
+            continue;
+        }
+        sharded_any = true;
+        if (k > seg_start) {
+            ggml_cgraph pre0 = k3_graph_view(cg0, seg_start, k);
+            ggml_cgraph pre1 = k3_graph_view(cg1, seg_start, k);
+            ggml_cuda_set_device(ctx0->device);
+            ggml_cuda_graph_evaluate_and_capture(ctx0, &pre0, false, false, nullptr, (ov0 && ov0->pending) ? ov0 : nullptr);
+            ggml_cuda_set_device(ctx1->device);
+            ggml_cuda_graph_evaluate_and_capture(ctx1, &pre1, false, false, nullptr, (ov1 && ov1->pending) ? ov1 : nullptr);
+        }
+        if (ov0) { k3_sg_ov_join(ctx0, ov0); }
+        if (ov1) { k3_sg_ov_join(ctx1, ov1); }
+
+        const int64_t n0 = n_rows / 2;
+        const int64_t n1 = n_rows - n0;
+        const int32_t skip_le = topk_kv_clamp ? (int32_t) row_len : 0;
+        const int slot = p2p_slot++;
+
+        ggml_cuda_set_device(ctx0->device);
+        GGML_ASSERT(ggml_cuda_op_lightning_indexer_slice(*ctx0, sc0, 0, n0, skip_le));
+        GGML_ASSERT(ggml_cuda_op_top_k_slice(*ctx0, idx0, 0, n0));
+        ggml_cuda_k3_launch_p2p_swap_rows_i32(
+            (int32_t *) idx1->data,
+            (const int32_t *) idx0->data,
+            n0 * row_len,
+            &comm_ctx->k3_p2p_idx_gen[0][slot],
+            &comm_ctx->k3_p2p_idx_flag[1][slot],
+            &comm_ctx->k3_p2p_idx_flag[0][slot],
+            ctx0->stream());
+
+        ggml_cuda_set_device(ctx1->device);
+        GGML_ASSERT(ggml_cuda_op_lightning_indexer_slice(*ctx1, sc1, n0, n1, skip_le));
+        GGML_ASSERT(ggml_cuda_op_top_k_slice(*ctx1, idx1, n0, n1));
+        ggml_cuda_k3_launch_p2p_swap_rows_i32(
+            (int32_t *) idx0->data + n0 * row_len,
+            (const int32_t *) idx1->data + n0 * row_len,
+            n1 * row_len,
+            &comm_ctx->k3_p2p_idx_gen[1][slot],
+            &comm_ctx->k3_p2p_idx_flag[0][slot],
+            &comm_ctx->k3_p2p_idx_flag[1][slot],
+            ctx1->stream());
+
+        seg_start = k + 2;
+        ++k;
+    }
+    if (!sharded_any) {
+        return false;
+    }
+    if (seg_start < n_nodes) {
+        ggml_cgraph tail0 = k3_graph_view(cg0, seg_start, n_nodes);
+        ggml_cgraph tail1 = k3_graph_view(cg1, seg_start, n_nodes);
+        ggml_cuda_set_device(ctx0->device);
+        ggml_cuda_graph_evaluate_and_capture(ctx0, &tail0, false, false, nullptr, nullptr);
+        ggml_cuda_set_device(ctx1->device);
+        ggml_cuda_graph_evaluate_and_capture(ctx1, &tail1, false, false, nullptr, nullptr);
+    }
+    return true;
+}
+
 static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
         void * comm_ctx_v,
         ggml_cgraph ** cgraphs0,
@@ -8812,6 +9015,8 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
 
     // Lazily create high-priority AR streams and events strictly BEFORE graph capture begins.
     const bool ov_ready = k3_sg_ov_ensure_init(comm_ctx, ctx0, ctx1);
+    (void) k3_p2p_idx_ensure_init(comm_ctx, ctx0, ctx1);
+    int p2p_idx_slot = 0;
 
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -8841,8 +9046,24 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
         ctx0->f16_src1_cache_clear();
         ctx0->q8_cache_clear();
         ctx0->gdn_rep_gather_clear();
-        ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr, ov0.pending ? &ov0 : nullptr);
-        k3_sg_ov_join(ctx0, &ov0);
+        ggml_cuda_set_device(ctx1->device);
+        ctx1->a16_cache_clear();
+        ctx1->f16_src1_cache_clear();
+        ctx1->q8_cache_clear();
+        ctx1->gdn_rep_gather_clear();
+
+        if (!k3_sg_eval_with_p2p_shard_indexer(
+                comm_ctx, ctx0, ctx1, cgraphs0[i], cgraphs1[i],
+                ov0.pending ? &ov0 : nullptr, ov1.pending ? &ov1 : nullptr, p2p_idx_slot)) {
+            ggml_cuda_set_device(ctx0->device);
+            ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr, ov0.pending ? &ov0 : nullptr);
+            k3_sg_ov_join(ctx0, &ov0);
+            ggml_cuda_set_device(ctx1->device);
+            ggml_cuda_graph_evaluate_and_capture(ctx1, cgraphs1[i], false, false, nullptr, ov1.pending ? &ov1 : nullptr);
+            k3_sg_ov_join(ctx1, &ov1);
+        }
+
+        ggml_cuda_set_device(ctx0->device);
         ctx0->convert_scratch_clear();
         ctx0->a16_cache_clear();
         ctx0->f16_src1_cache_clear();
@@ -8850,12 +9071,6 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
         ctx0->gdn_rep_gather_clear();
 
         ggml_cuda_set_device(ctx1->device);
-        ctx1->a16_cache_clear();
-        ctx1->f16_src1_cache_clear();
-        ctx1->q8_cache_clear();
-        ctx1->gdn_rep_gather_clear();
-        ggml_cuda_graph_evaluate_and_capture(ctx1, cgraphs1[i], false, false, nullptr, ov1.pending ? &ov1 : nullptr);
-        k3_sg_ov_join(ctx1, &ov1);
         ctx1->convert_scratch_clear();
         ctx1->a16_cache_clear();
         ctx1->f16_src1_cache_clear();

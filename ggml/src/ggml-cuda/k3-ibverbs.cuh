@@ -141,6 +141,18 @@ GGML_BACKEND_API bool ggml_cuda_k3_gather_topk(
     float * out_vals,
     int32_t * out_nan);
 
+// 1-block PCIe P2P row swap for graph-captured 2-GPU local indexer sharding.
+// Copies n_elems int32_t from src_my_rows -> peer's dst_peer_rows, signals *d_peer_flag,
+// and waits until *d_my_flag reaches the new generation counter.
+void ggml_cuda_k3_launch_p2p_swap_rows_i32(
+    int32_t * dst_peer_rows,
+    const int32_t * src_my_rows,
+    int64_t n_elems,
+    uint32_t * d_my_gen,
+    volatile uint32_t * d_peer_flag,
+    volatile uint32_t * d_my_flag,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

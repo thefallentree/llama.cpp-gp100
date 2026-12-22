@@ -1410,7 +1410,8 @@ lightning_indexer_kernel_decode_q8_sm60(
         size_t nbw1, size_t nbw3,
         size_t nbm1, size_t nbm3,
         int64_t nem3,
-        const int32_t * __restrict__ d_kv_valid_hint
+        const int32_t * __restrict__ d_kv_valid_hint,
+        int32_t skip_le
     ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ != 610
     constexpr int K_VECS_PER_BLOCK = 64;
@@ -1423,6 +1424,9 @@ lightning_indexer_kernel_decode_q8_sm60(
     const int i_stream = blockIdx.z;
 
     const int hint    = d_kv_valid_hint ? __ldcg(d_kv_valid_hint) : 0;
+    if (skip_le > 0 && hint > 0 && hint <= skip_le) {
+        return;
+    }
     const int n_valid = (hint > 0 && hint < n_kv) ? hint : n_kv;
 
     if (start_kv >= n_valid) {
@@ -2341,7 +2345,8 @@ static void ggml_cuda_lightning_indexer_launch(
         const ggml_tensor * m,
         ggml_tensor * dst,
         int64_t row_start,
-        int64_t row_count) {
+        int64_t row_count,
+        int32_t skip_if_valid_le = 0) {
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
     GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
     GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
@@ -2620,21 +2625,26 @@ static void ggml_cuda_lightning_indexer_launch(
                         (void) cudaGetLastError();
                     }
                 }
+                static const bool sm60_skip_le_enabled = []() {
+                    const char * v = getenv("GGML_CUDA_INDEXER_SM60_SKIP_LE_TOPK");
+                    return v == nullptr || atoi(v) != 0;
+                }();
+                const int32_t skip_le = (sm60_skip_le_enabled && skip_if_valid_le > 0 && d_kv_hint != nullptr) ? skip_if_valid_le : 0;
                 constexpr int K_VECS_PER_BLOCK = 64;
                 dim3 block(256);
                 dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK, 1, n_stream);
                 if (n_batch == 1) {
                     lightning_indexer_kernel_decode_q8_sm60<1><<<grid, block, 0, ctx.stream()>>>(
-                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint);
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint, skip_le);
                 } else if (n_batch == 2) {
                     lightning_indexer_kernel_decode_q8_sm60<2><<<grid, block, 0, ctx.stream()>>>(
-                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint);
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint, skip_le);
                 } else if (n_batch <= 4) {
                     lightning_indexer_kernel_decode_q8_sm60<4><<<grid, block, 0, ctx.stream()>>>(
-                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint);
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint, skip_le);
                 } else {
                     lightning_indexer_kernel_decode_q8_sm60<6><<<grid, block, 0, ctx.stream()>>>(
-                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint);
+                        q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3, d_kv_hint, skip_le);
                 }
                 return;
             }
@@ -2705,7 +2715,7 @@ static void ggml_cuda_lightning_indexer_launch(
     }
 }
 
-void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int32_t skip_if_valid_le) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
@@ -2728,10 +2738,10 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->nb[1] <= dst->nb[2]);
     GGML_ASSERT(dst->nb[2] <= dst->nb[3]);
 
-    ggml_cuda_lightning_indexer_launch(ctx, q, k, w, m, dst, 0, q->ne[2]);
+    ggml_cuda_lightning_indexer_launch(ctx, q, k, w, m, dst, 0, q->ne[2], skip_if_valid_le);
 }
 
-bool ggml_cuda_op_lightning_indexer_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int64_t row_start, int64_t row_count) {
+bool ggml_cuda_op_lightning_indexer_slice(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int64_t row_start, int64_t row_count, int32_t skip_if_valid_le) {
     if (dst == nullptr) {
         return false;
     }
@@ -2767,7 +2777,7 @@ bool ggml_cuda_op_lightning_indexer_slice(ggml_backend_cuda_context & ctx, ggml_
     if (!ggml_cuda_lightning_indexer_supported(ggml_cuda_get_device(), dst)) {
         return false;
     }
-    ggml_cuda_lightning_indexer_launch(ctx, q, k, w, m, dst, row_start, row_count);
+    ggml_cuda_lightning_indexer_launch(ctx, q, k, w, m, dst, row_start, row_count, skip_if_valid_le);
     return true;
 }
 

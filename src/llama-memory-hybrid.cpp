@@ -149,6 +149,10 @@ void llama_memory_hybrid::clear(bool data) {
     mem_recr->clear(data);
 }
 
+void llama_memory_hybrid::set_kv_pad_hint(uint32_t hint) {
+    mem_attn->set_kv_pad_hint(hint);
+}
+
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
@@ -276,6 +280,11 @@ bool llama_memory_hybrid_context::apply() {
     res = res & ctx_recr->apply();
 
     return res;
+}
+
+void llama_memory_hybrid_context::reapply_tokens() {
+    ctx_attn->reapply_tokens();
+    ctx_recr->reapply_tokens();
 }
 
 llama_memory_status llama_memory_hybrid_context::get_status() const {

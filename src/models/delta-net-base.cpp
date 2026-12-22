@@ -40,10 +40,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
             ggml_row_size(result->type, S_v * H_v),
             ggml_row_size(result->type, S_v * H_v * n_tokens), 0);
 
-    ggml_tensor * new_state = ggml_view_4d(ctx0, result,
-            S_v, S_v, H_v, n_seqs,
-            ggml_row_size(result->type, S_v),
-            ggml_row_size(result->type, S_v * S_v),
+    // Flat [S_v*S_v*H_v, n_seqs] view matches build_recurrent_attn_replay so -sm tensor splits on H_v (not S_v).
+    ggml_tensor * new_state = ggml_view_2d(ctx0, result,
+            S_v * S_v * H_v, n_seqs,
             ggml_row_size(result->type, S_v * S_v * H_v),
             ggml_row_size(result->type, S_v * H_v * n_tokens * n_seqs));
 

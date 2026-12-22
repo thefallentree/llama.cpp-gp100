@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <unordered_map>
 #include <vector>
 #include <memory>
 #include <set>
@@ -127,6 +128,13 @@ public:
         GGML_UNUSED(params);
         return false;
     }
+
+    // Launch-ahead (llama_decode_prepare/commit): the inputs whose data depends on the ubatch's token ids are set
+    // again when the ids are known, after the graph was launched. Such an input returns its tensors here (the
+    // ones set_input writes), nothing otherwise.
+    virtual void token_tensors(std::vector<ggml_tensor *> & out) const {
+        GGML_UNUSED(out);
+    }
 protected:
     // env: LLAMA_GRAPH_INPUT_DEBUG
     int debug = 0;
@@ -143,6 +151,8 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override;
 
+    void token_tensors(std::vector<ggml_tensor *> & out) const override;
+
     ggml_tensor * tokens       = nullptr; // I32 [n_batch]
     ggml_tensor * embd         = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * mixed_tokens = nullptr; // I32 [n_tok_rows], mixed path: ids of the token rows
@@ -151,9 +161,60 @@ public:
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
 
+    // the token table in host memory whose rows set_input gathers into embd itself (llm_graph_tok_embd_host):
+    // the graph then has no get_rows on the CPU, so a decode window is one split of the device backend
+    const ggml_tensor * tok_embd_host = nullptr;
+    std::vector<float>  rows_buf;
+
     float scale_tok = 1.0f;
+    int   n_threads = 1;
 
     const int64_t n_embd = 0;
+};
+
+// Run fn(k0, k1) over [0, n_items) across up to n_threads persistent host-gather workers (sleeping when idle, with
+// the process's initial CPU affinity so a pinned launcher thread does not confine them to one core).
+void llm_graph_parallel_for(int n_threads, size_t n_items, size_t min_items_per_thread, const std::function<void(size_t, size_t)> & fn);
+
+// Whether the rows of tok_embd can be gathered on the host (a table in host memory of a type with to_float):
+// gathering them in set_input saves the CPU split that a get_rows of a host table costs every graph.
+bool llm_graph_tok_embd_host(const ggml_tensor * tok_embd);
+
+// rows ids[0..n) of tok_embd (llm_graph_tok_embd_host) as floats at dst, n_embd = tok_embd->ne[0] apart
+void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, int64_t n, float * dst, int n_threads = 1);
+
+// the residual rows of a ubatch that starts past layer 0 (llama_set_hc_input): row r of data is the residual of
+// the token at position pos0 + r, width floats each
+struct llama_hc_input {
+    // the caller's rows (not copied: valid until the llama_process that consumes them returns; pinned memory makes the
+    // H2D copy of llm_graph_input_hc_rows::set_input a DMA instead of a staged pageable copy)
+    const float * data   = nullptr;
+    llama_pos     pos0   = 0;
+    int64_t       n_rows = 0;
+    int64_t       width  = 0;
+
+    // the unmasked nextn output of a pipelined prefill is double-buffered (llama_set_embeddings_nextn_slot): the output
+    // buffer holds nextn_n_slots regions of n_embd_out x n_batch floats, nextn_slot is the one the next decode writes
+    // and llama_get_embeddings_nextn returns, so a sender thread can still read the previous one
+    int32_t  nextn_slot           = 0;
+    int32_t  nextn_n_slots        = 1;
+    size_t   nextn_reserve_floats = 0; // output_reserve always reserves at least this many floats for the nextn rows
+    float *  nextn_all            = nullptr;
+    size_t   nextn_all_size       = 0;
+};
+
+class llm_graph_input_hc_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_hc_rows(const llama_hc_input * src) : src(src) {}
+    virtual ~llm_graph_input_hc_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    const llama_hc_input * src  = nullptr;
+    ggml_tensor *          rows = nullptr; // F32 [width, n_batch]
+    std::vector<float>     buf;
 };
 
 // similar to llm_graph_input_embd but with an additional hidden state input, fed from ubatch.embd_state
@@ -170,6 +231,16 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+
+    // the token rows gathered on the host (llm_graph_tok_embd_host) instead of a get_rows of the host table
+    ggml_tensor *       tok_rows      = nullptr; // F32 [tok_embd->ne[0], n_batch]
+    const ggml_tensor * tok_embd_host = nullptr;
+    std::vector<float>  rows_buf;
+
+    // the graph reads the embd input as its token embeddings (built for an embd ubatch: image rows), not the tokens;
+    // a graph built for one kind of ubatch is not reused for the other
+    bool embd_in   = false;
+    int  n_threads = 1;
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
@@ -865,14 +936,15 @@ public:
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
+    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers, std::map<llama_seq_id, std::string> keys) :
+        samplers(std::move(samplers)), keys(std::move(keys)) { }
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::map<llama_seq_id, std::string>     keys; // llama_sampler_graph_key of each (llm_graph_params::sampler_keys)
 };
 
 //
@@ -912,19 +984,31 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    const llama_hc_input * hc_in = nullptr; // residual rows for a ubatch starting past layer 0
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    // llama_sampler_graph_key of each: samplers with the same non-empty key run the same graph (the server's
+    // requests one after the other), recorded at the build since the sampler of a kept graph may be gone
+    std::map<llama_seq_id, std::string> sampler_keys;
 
     static bool samplers_equal(
-          const std::map<llama_seq_id, llama_sampler *> & lhs,
-          const std::map<llama_seq_id, llama_sampler *> & rhs) {
+          const std::map<llama_seq_id, llama_sampler *> & lhs, const std::map<llama_seq_id, std::string> & lhs_keys,
+          const std::map<llama_seq_id, llama_sampler *> & rhs, const std::map<llama_seq_id, std::string> & rhs_keys) {
         if (lhs.size() != rhs.size()) {
             return false;
         }
         for (const auto & [seq_id, sampler] : lhs) {
             auto it = rhs.find(seq_id);
-            if (it == rhs.end() || it->second != sampler) {
+            if (it == rhs.end()) {
+                return false;
+            }
+            if (it->second == sampler) {
+                continue;
+            }
+            auto kl = lhs_keys.find(seq_id);
+            auto kr = rhs_keys.find(seq_id);
+            if (kl == lhs_keys.end() || kr == rhs_keys.end() || kl->second.empty() || kl->second != kr->second) {
                 return false;
             }
         }
@@ -936,6 +1020,31 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+
+    // the draft chain (llama_set_draft_chain): a ubatch whose token and h come from these tensors (in), one that
+    // writes them for the next ubatch (out)
+    struct {
+        bool          in       = false;
+        bool          out      = false;
+        ggml_tensor * tok_in   = nullptr; // I32 [1]
+        ggml_tensor * h_in     = nullptr; // F32 [n_embd_out]
+        ggml_tensor * tok_out  = nullptr; // I32 [1]
+        ggml_tensor * h_out    = nullptr; // F32 [n_embd_out]
+        ggml_tensor * tok_embd = nullptr; // [n_embd, n_vocab_draft], null: the model's own table
+        ggml_tensor * eye      = nullptr; // F32 [n_dev, n_dev], a head sharded over the vocabulary: the shards' best rows meet through it
+        ggml_tensor * off      = nullptr; // F32 [n_dev]: the first row of every shard
+    } chain;
+
+    // DFlash2 distributed top-k gather on vocab-sharded Meta output.weight:
+    // eye [top_k*n_shards, top_k*n_shards] (identity, SPLIT_AXIS_0) and off [top_k*n_shards] (per-shard vocab offset, SPLIT_AXIS_0)
+    struct {
+        ggml_tensor * eye = nullptr;
+        ggml_tensor * off = nullptr;
+    } dflash2_gather;
+
+    // DeepSeek-V4.1 exact long-prompt layer skip (llama_set_prompt_end): this ubatch only feeds the shared streams of
+    // the layers up to the last stream source, the layers after it are not built
+    bool prompt_skip = false;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -978,7 +1087,21 @@ struct llm_graph_params {
             return false;
         }
 
-        if (!samplers_equal(samplers, other.samplers)) {
+        if (chain.in != other.chain.in || chain.out != other.chain.out ||
+                (chain.in  && (chain.tok_in  != other.chain.tok_in  || chain.h_in  != other.chain.h_in)) ||
+                (chain.out && (chain.tok_out != other.chain.tok_out || chain.h_out != other.chain.h_out))) {
+            return false;
+        }
+
+        if (prompt_skip != other.prompt_skip) {
+            return false;
+        }
+
+        if (cparams.layer_begin != other.cparams.layer_begin || cparams.layer_end != other.cparams.layer_end) {
+            return false;
+        }
+
+        if (!samplers_equal(samplers, sampler_keys, other.samplers, other.sampler_keys)) {
             return false;
         }
 
@@ -1001,15 +1124,22 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.layer_begin != other.cparams.layer_begin || cparams.layer_end != other.cparams.layer_end) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.embeddings_layer_inp_source == other.cparams.embeddings_layer_inp_source &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
+            dflash2_gather.eye == other.dflash2_gather.eye &&
+            dflash2_gather.off == other.dflash2_gather.off &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1049,6 +1179,9 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+
+    // launch-ahead: set the inputs that depend on the token ids again, and return their tensors (llm_graph_input_i::token_tensors)
+    void set_token_inputs(const llama_ubatch * ubatch, std::vector<ggml_tensor *> & tensors);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
@@ -1070,6 +1203,10 @@ public:
 
     void set_params(const llm_graph_params & params);
 
+    // would a graph built with these params have the topology of this one (its inputs aside)?
+    bool allow_reuse(const llm_graph_params & params) const { return this->params.allow_reuse(params); }
+    const llm_graph_params & get_params() const { return this->params; }
+
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
@@ -1078,6 +1215,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_draft_tok   = nullptr; // I32 [1]: the draft chain's token of the single output row, the greedy sampler takes it
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1139,8 +1277,18 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// op_params[12..15] of a MUL_MAT_ID whose experts continue in a cold tensor: { magic, n_cold, data pointer (2 ints) }
+// (the low op_params of MUL_MAT_ID hold precision settings); on a tensor-split device the cold tensor is src[3] instead
+#define LLAMA_EXPS_COLD_MAGIC 0x434f4c44
+#define LLAMA_EXPS_COLD_PARAM 12
+#define LLAMA_EXPS_COLD_SRC   3
+
 struct llm_graph_context {
     const llama_model & model;
+    // hot expert tensor -> cold expert tensor (pinned host memory); set by models that split their experts
+    const std::unordered_map<const ggml_tensor *, ggml_tensor *> * exps_cold = nullptr;
+
+    const llm_arch arch; // = model.arch (kept for the fork's graph code)
 
     const llama_hparams & hparams;
     const llama_cparams & cparams;
@@ -1173,6 +1321,7 @@ struct llm_graph_context {
 
     const int64_t n_tokens;
     const int64_t n_outputs;
+    const bool    prompt_skip; // llm_graph_params::prompt_skip
     const int32_t n_ctx_orig; // yarn
 
     const enum llama_pooling_type pooling_type;
@@ -1194,9 +1343,11 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    const llama_hc_input * hc_in;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::map<llama_seq_id, std::string>     sampler_keys;
 
     const llm_graph_cb & cb_func;
 
@@ -1438,8 +1589,9 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask  = nullptr,
-            ggml_tensor * top_k = nullptr) const;
+            ggml_tensor * mask     = nullptr,
+            ggml_tensor * top_k    = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

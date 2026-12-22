@@ -1,4 +1,16 @@
 #include "llama-graph.h"
+#include "fn-prof.h"
+#include <typeinfo>
+
+// the Meta (tensor-split) backend's shard count, for the candidate pre-selection (ggml-backend-impl.h is not on
+// llama's include path)
+extern "C" {
+    GGML_API bool   ggml_backend_is_meta       (ggml_backend_t backend);
+    GGML_API size_t ggml_backend_meta_n_backends(ggml_backend_t meta_backend);
+    // the split axis of a tensor allocated in a meta buffer (a weight), MIRRORED for any other
+    GGML_API enum ggml_backend_meta_split_axis ggml_backend_meta_tensor_split_axis(const struct ggml_tensor * tensor);
+}
+FN_PROF_DECL("graph");
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -27,8 +39,24 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 // dedup helpers
+
+static bool rs_z_memset_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_RS_Z_MEMSET");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
 
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
@@ -133,8 +161,212 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+#if defined(__linux__)
+// Captured before the CUDA window launcher pins the main decode thread to a single core.
+static cpu_set_t llm_host_gather_cpus;
+static const bool llm_host_gather_cpus_ok = [] {
+    CPU_ZERO(&llm_host_gather_cpus);
+    return sched_getaffinity(0, sizeof(llm_host_gather_cpus), &llm_host_gather_cpus) == 0;
+}();
+#endif
+
+namespace {
+
+struct llm_host_gather_pool {
+    static constexpr int MAX_WORKERS = 15;
+
+    std::mutex              call_mtx;
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+
+    uint64_t gen            = 0;
+    int      active_workers = 0;
+    int      pending        = 0;
+    size_t   n_items        = 0;
+    size_t   chunk          = 0;
+    bool     stop           = false;
+    const std::function<void(size_t, size_t)> * fn = nullptr;
+
+    ~llm_host_gather_pool() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
+    void worker_main(int id, uint64_t seen_init) {
+#if defined(__linux__)
+        if (llm_host_gather_cpus_ok) {
+            pthread_setaffinity_np(pthread_self(), sizeof(llm_host_gather_cpus), &llm_host_gather_cpus);
+        }
+#endif
+        uint64_t seen = seen_init;
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv_work.wait(lock, [&] { return stop || gen != seen; });
+            if (stop) {
+                return;
+            }
+            seen = gen;
+            if (id >= active_workers) {
+                continue;
+            }
+            const auto * f  = fn;
+            const size_t k0 = std::min(n_items, (size_t) (id + 1) * chunk);
+            const size_t k1 = std::min(n_items, k0 + chunk);
+            lock.unlock();
+            if (k0 < k1) {
+                (*f)(k0, k1);
+            }
+            lock.lock();
+            if (--pending == 0) {
+                cv_done.notify_one();
+            }
+        }
+    }
+
+    void run(int n_thr, size_t total, const std::function<void(size_t, size_t)> & user_fn) {
+        std::unique_lock<std::mutex> call_lock(call_mtx, std::try_to_lock);
+        if (!call_lock.owns_lock()) {
+            // another context (e.g. async draft catch-up) is already using the pool
+            user_fn(0, total);
+            return;
+        }
+        size_t c0 = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            const int n_need = std::min(MAX_WORKERS, n_thr - 1);
+            while ((int) workers.size() < n_need) {
+                const int      id      = (int) workers.size();
+                const uint64_t cur_gen = gen;
+                workers.emplace_back([this, id, cur_gen] { worker_main(id, cur_gen); });
+            }
+            fn             = &user_fn;
+            n_items        = total;
+            const int eff  = n_need + 1;
+            chunk          = (total + eff - 1) / eff;
+            active_workers = n_need;
+            pending        = n_need;
+            c0             = std::min(total, chunk);
+            ++gen;
+        }
+        cv_work.notify_all();
+        if (c0 > 0) {
+            user_fn(0, c0);
+        }
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv_done.wait(lock, [&] { return pending == 0; });
+            fn = nullptr;
+        }
+    }
+};
+
+} // namespace
+
+void llm_graph_parallel_for(int n_threads, size_t n_items, size_t min_items_per_thread, const std::function<void(size_t, size_t)> & fn) {
+    if (n_items == 0) {
+        return;
+    }
+    static const int env_threads = getenv("LLAMA_HOST_GATHER_THREADS") != nullptr ? std::max(1, atoi(getenv("LLAMA_HOST_GATHER_THREADS"))) : 0;
+    const int cap = env_threads > 0 ? env_threads : std::min(8, std::max(1, n_threads));
+    const int n_thr = min_items_per_thread > 0
+        ? std::min<int>(cap, (int) ((n_items + min_items_per_thread - 1) / min_items_per_thread))
+        : cap;
+    if (n_thr <= 1 || n_items <= min_items_per_thread) {
+        fn(0, n_items);
+        return;
+    }
+    static llm_host_gather_pool pool;
+    pool.run(n_thr, n_items, fn);
+}
+
+bool llm_graph_tok_embd_host(const ggml_tensor * tok_embd) {
+    static const bool enabled = getenv("LLAMA_EMBD_HOST_ROWS") == nullptr || atoi(getenv("LLAMA_EMBD_HOST_ROWS")) != 0;
+    return enabled && tok_embd != nullptr && tok_embd->data != nullptr && tok_embd->buffer != nullptr &&
+           ggml_backend_buffer_is_host(tok_embd->buffer) && ggml_is_contiguous(tok_embd) &&
+           (tok_embd->type == GGML_TYPE_F32 || ggml_get_type_traits(tok_embd->type)->to_float != nullptr);
+}
+
+void llm_graph_gather_tok_embd(const ggml_tensor * tok_embd, const int32_t * ids, const int64_t n, float * dst, const int n_threads) {
+    if (n <= 0) {
+        return;
+    }
+    const int64_t n_embd    = tok_embd->ne[0];
+    const size_t  row_bytes = tok_embd->nb[1];
+    const auto *  traits    = ggml_get_type_traits(tok_embd->type);
+    static const int min_tok = getenv("LLAMA_EMBD_THREADS_MIN") != nullptr ? std::max(1, atoi(getenv("LLAMA_EMBD_THREADS_MIN"))) : 64;
+    const auto gather_range = [&](size_t k0, size_t k1) {
+        if (k1 - k0 > 1) {
+            for (size_t k = k0; k < k1; ++k) {
+                GGML_ASSERT(ids[k] >= 0 && ids[k] < tok_embd->ne[1]);
+                const char * row = (const char *) tok_embd->data + (size_t) ids[k]*row_bytes;
+                for (size_t o = 0; o < row_bytes; o += 64) {
+                    __builtin_prefetch(row + o);
+                }
+            }
+        }
+        for (size_t k = k0; k < k1; ++k) {
+            GGML_ASSERT(ids[k] >= 0 && ids[k] < tok_embd->ne[1]);
+            const char * row = (const char *) tok_embd->data + (size_t) ids[k]*row_bytes;
+            if (tok_embd->type == GGML_TYPE_F32) {
+                memcpy(dst + k*n_embd, row, n_embd*sizeof(float));
+            } else {
+                traits->to_float(row, dst + k*n_embd, n_embd);
+            }
+        }
+    };
+    if (n < min_tok || n_threads <= 1) {
+        gather_range(0, (size_t) n);
+        return;
+    }
+    llm_graph_parallel_for(n_threads, (size_t) n, 16, gather_range);
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token) {
+    if (tok_embd_host != nullptr) {
+        // every row from the host: the token rows dequantized here, the embd rows as given
+        const int64_t n_tokens = ubatch->n_tokens;
+        GGML_ASSERT(embd && embd->ne[0] == n_embd && embd->ne[1] == n_tokens && tok_embd_host->ne[0] == n_embd);
+        rows_buf.resize((size_t) n_tokens*n_embd);
+        if (ubatch->token && !ubatch->is_mixed()) {
+            llm_graph_gather_tok_embd(tok_embd_host, ubatch->token, n_tokens, rows_buf.data(), n_threads);
+            ggml_backend_tensor_set(embd, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+        } else if (ubatch->embd != nullptr) {
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                const bool is_embd = !ubatch->token || (ubatch->is_mixed() && ubatch->type[i]);
+                if (is_embd) {
+                    memcpy(rows_buf.data() + i*n_embd, ubatch->embd + i*n_embd, n_embd*sizeof(float));
+                } else {
+                    llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*n_embd, 1);
+                }
+            }
+            ggml_backend_tensor_set(embd, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+        } else {
+            if (ubatch->token != nullptr) {
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    const bool is_embd = ubatch->is_mixed() && ubatch->type[i];
+                    if (!is_embd) {
+                        llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*n_embd, 1);
+                    }
+                }
+                ggml_backend_tensor_set(embd, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+            }
+            ubatch->set_input_embd(embd);
+        }
+        // only allocated when a node reads it
+        if (tokens && tokens->buffer && ubatch->token) {
+            ggml_backend_tensor_set(tokens, ubatch->token, 0, ubatch->n_tokens*ggml_element_size(tokens));
+        }
+    } else if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
@@ -146,12 +378,12 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(embd_rows, ubatch->embd_row, 0, n_tokens*ggml_element_size(embd_rows));
     }
 
-    if (ubatch->has_embd() && embd && !ubatch->is_mixed()) {
+    if (tok_embd_host == nullptr && ubatch->has_embd() && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
         ubatch->set_input_embd(embd);
     }
 
-    if (ubatch->is_mixed() && embd) {
+    if (tok_embd_host == nullptr && ubatch->is_mixed() && embd) {
         GGML_ASSERT(mixed_tokens && mixed_slots && mixed_embd && "mixed token/embd ubatch is not supported here");
 
         std::vector<int32_t> ids;
@@ -194,9 +426,33 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
     return n;
 }
 
+void llm_graph_input_embd::token_tensors(std::vector<ggml_tensor *> & out) const {
+    // the token ids, or the rows gathered from them (the host path); an embd batch (no ids) has nothing that
+    // depends on them
+    if (tok_embd_host != nullptr) {
+        if (embd != nullptr) {
+            out.push_back(embd);
+        }
+        return;
+    }
+    if (tokens != nullptr) {
+        out.push_back(tokens);
+    }
+    if (mixed_tokens != nullptr) {
+        out.push_back(mixed_tokens);
+    }
+    if (mixed_embd != nullptr) {
+        out.push_back(mixed_embd);
+    }
+}
+
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    n_threads = params.cparams.n_threads_batch;
     bool res = true;
 
+    if (tok_embd_host != nullptr) {
+        return embd && embd->ne[1] == params.ubatch.n_tokens && (!scale_rows || scale_rows->ne[1] == params.ubatch.n_tokens);
+    }
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.has_embd()) || (embd && embd->ne[1] == params.ubatch.n_tokens);
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
@@ -207,12 +463,82 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_hc_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(src != nullptr && rows != nullptr && src->width == rows->ne[0]);
+
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t width    = src->width;
+
+    GGML_ASSERT(src->data != nullptr && "llama_set_hc_input was not called");
+
+    const bool by_idx = ubatch->data && ubatch->data->batch_idxs.size() == (size_t) n_tokens;
+    const auto row_of = [&](int64_t i) -> int64_t {
+        return by_idx ? (int64_t) ubatch->data->batch_idxs[i] : (int64_t) ubatch->pos[i] - src->pos0;
+    };
+
+    const int64_t r0 = row_of(0);
+    bool contiguous = r0 >= 0 && r0 + n_tokens <= src->n_rows;
+    for (int64_t i = 1; contiguous && i < n_tokens; ++i) {
+        contiguous = row_of(i) == r0 + i;
+    }
+    if (contiguous) {
+        ggml_backend_tensor_set(rows, src->data + r0*width, 0, (size_t) n_tokens*width*sizeof(float));
+        return;
+    }
+
+    buf.resize((size_t) n_tokens*width);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        const int64_t r = row_of(i);
+        GGML_ASSERT(r >= 0 && r < src->n_rows && "llama_set_hc_input holds no row for this batch entry");
+        memcpy(buf.data() + i*width, src->data + r*width, width*sizeof(float));
+    }
+    ggml_backend_tensor_set(rows, buf.data(), 0, buf.size()*sizeof(float));
+}
+
+bool llm_graph_input_hc_rows::can_reuse(const llm_graph_params & params) {
+    return params.hc_in == src && rows->ne[1] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
-    ASSERT_EMBD_OR_TOKEN(*ubatch);
+    if (tok_rows == nullptr) {
+        ASSERT_EMBD_OR_TOKEN(*ubatch); // the host-gathered rows take a mixed ubatch too
+    }
 
     const int64_t n_tokens = ubatch->n_tokens;
 
-    if (ubatch->token) {
+    if (tok_rows != nullptr) {
+        GGML_ASSERT(tok_embd_host && tok_rows->ne[0] == tok_embd_host->ne[0] && tok_rows->ne[1] == n_tokens);
+        const int64_t w = tok_rows->ne[0];
+        rows_buf.resize((size_t) n_tokens*w);
+        if (ubatch->token && !ubatch->is_mixed()) {
+            llm_graph_gather_tok_embd(tok_embd_host, ubatch->token, n_tokens, rows_buf.data(), n_threads);
+            ggml_backend_tensor_set(tok_rows, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+        } else if (ubatch->embd != nullptr) {
+            // image rows (an embd or mixed ubatch) are their own embeddings, the token rows come from the table
+            GGML_ASSERT(w == n_embd);
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                const bool is_embd = !ubatch->token || ubatch->type[i];
+                if (is_embd) {
+                    memcpy(rows_buf.data() + i*w, ubatch->embd + i*w, w*sizeof(float));
+                } else {
+                    llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*w);
+                }
+            }
+            ggml_backend_tensor_set(tok_rows, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+        } else {
+            GGML_ASSERT(w == n_embd);
+            if (ubatch->token != nullptr) {
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    const bool is_embd = ubatch->is_mixed() && ubatch->type[i];
+                    if (!is_embd) {
+                        llm_graph_gather_tok_embd(tok_embd_host, ubatch->token + i, 1, rows_buf.data() + i*w);
+                    }
+                }
+                ggml_backend_tensor_set(tok_rows, rows_buf.data(), 0, rows_buf.size()*sizeof(float));
+            }
+            ubatch->set_input_embd(tok_rows);
+        }
+    } else if (ubatch->token) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     } else {
         // note: mtmd embedding input goes through here
@@ -235,11 +561,15 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
+    n_threads = params.cparams.n_threads_batch;
     bool res = true;
 
     res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+    res &= (!tok_rows) || tok_rows->ne[1] == params.ubatch.n_tokens;
     res &= (!params.ubatch.has_embd()) || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd_state) || (h      && h->ne[1]      == params.ubatch.n_tokens);
+    // the host-gathered rows serve every kind of ubatch; else a graph reads either the tokens or the embd rows
+    res &= tok_rows != nullptr || embd_in == (params.ubatch.token == nullptr);
 
     const bool has_rows = params.ubatch.data && !params.ubatch.data->embd_state_row.empty();
     res &= has_rows == (h_rows != nullptr);
@@ -386,6 +716,12 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
         if (ubatch->output[i]) {
             data[n_outputs++] = i;
         }
+    }
+
+    // a graph built with more output rows than the ubatch marks (a prompt ubatch padded to one output, see
+    // llama_context::decode_impl): the rest read the last row, nothing extracts them
+    for (int i = n_outputs; i < (int) this->n_outputs; ++i) {
+        data[i] = (int32_t) n_tokens - 1;
     }
 }
 
@@ -592,7 +928,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
-    if (!has_rep) {
+    if (!has_rep || rep_n == nullptr || rep_n->buffer == nullptr || rep_cols == nullptr || rep_cols->buffer == nullptr) {
         return;
     }
 
@@ -629,7 +965,9 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= head == mctx->get_head();
-    res &= rs_z == mctx->get_rs_z();
+    if (!rs_z_memset_enabled()) {
+        res &= rs_z == mctx->get_rs_z();
+    }
     res &= rs_in_place == mctx->get_rs_in_place();
 
     return res;
@@ -1358,8 +1696,20 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (!rs_z_memset_enabled()) {
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+
+    static const int slots_debug = getenv("LLAMA_GRAPH_SLOTS_DEBUG") != nullptr ? atoi(getenv("LLAMA_GRAPH_SLOTS_DEBUG")) : 0;
+    if (!res && slots_debug > 1) {
+        LLAMA_LOG_WARN("%s: no reuse: k_idxs %d/%u kq_mask %d (n_kv %d -> %u) n_rs %d -> %u n_seqs %d/%u head %u -> %u rs_z %d -> %d\n", __func__,
+                (int) inp_attn->self_k_idxs->ne[0], params.ubatch.n_tokens,
+                (int) can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams),
+                (int) inp_attn->self_attn_mask.n_kv, mctx->get_attn()->get_n_kv(),
+                (int) inp_rs->s_copy->ne[0], mctx->get_recr()->get_n_rs(), (int) inp_rs->s_copy_main->ne[0], params.ubatch.n_seqs,
+                inp_rs->head, mctx->get_recr()->get_head(), (int) inp_rs->rs_z, (int) mctx->get_recr()->get_rs_z());
+    }
 
     return res;
 }
@@ -1406,7 +1756,9 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (!rs_z_memset_enabled()) {
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     return res;
@@ -1480,7 +1832,9 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (!rs_z_memset_enabled()) {
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     return res;
@@ -1568,7 +1922,9 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (!rs_z_memset_enabled()) {
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
 
     return res;
@@ -1598,15 +1954,13 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
-    if (samplers.size() != params.samplers.size()) {
+    if (!llm_graph_params::samplers_equal(samplers, keys, params.samplers, params.sampler_keys)) {
         return false;
     }
 
-    for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
-            return false;
-        }
-    }
+    // other samplers of the same keys: the graph is theirs now (set_input calls them)
+    samplers = params.samplers;
+    keys     = params.sampler_keys;
 
     return true;
 }
@@ -1638,6 +1992,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_draft_tok   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1676,7 +2031,20 @@ void llm_graph_result::reset() {
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
     for (auto & input : inputs) {
+        FN_PROF_T(t0);
         input->set_input(ubatch);
+        FN_PROF_ADD(typeid(*input).name(), t0);
+    }
+}
+
+void llm_graph_result::set_token_inputs(const llama_ubatch * ubatch, std::vector<ggml_tensor *> & tensors) {
+    tensors.clear();
+    for (auto & input : inputs) {
+        const size_t n0 = tensors.size();
+        input->token_tensors(tensors);
+        if (tensors.size() > n0) {
+            input->set_input(ubatch);
+        }
     }
 }
 
@@ -1698,7 +2066,8 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
-        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
+        const bool ranged = params.cparams.layer_begin > 0 || params.cparams.layer_end >= 0;
+        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev && !ranged; ++il) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
@@ -1714,9 +2083,17 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 }
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
+    // LLAMA_GRAPH_SLOTS_DEBUG=2: the reason a graph is not reused, at WARN (M2)
+    static const int slots_debug = getenv("LLAMA_GRAPH_SLOTS_DEBUG") != nullptr ? atoi(getenv("LLAMA_GRAPH_SLOTS_DEBUG")) : 0;
+
     if (!this->params.allow_reuse(params)) {
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
+        }
+        if (slots_debug > 1) {
+            LLAMA_LOG_WARN("%s: no reuse: graph parameters (n_tokens %u -> %u, n_outputs %d -> %d, gtype %d -> %d)\n", __func__,
+                    this->params.ubatch.n_tokens, params.ubatch.n_tokens, (int) this->params.n_outputs, (int) params.n_outputs,
+                    (int) this->params.gtype, (int) params.gtype);
         }
 
         return false;
@@ -1732,7 +2109,10 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
         const bool cur = input->can_reuse(params);
 
         if (debug > 1) {
-            LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
+            LLAMA_LOG_DEBUG("%s: can_reuse = %d (%s)\n", __func__, cur, typeid(*input).name());
+        }
+        if (!cur && slots_debug > 1) {
+            LLAMA_LOG_WARN("%s: no reuse: input %s\n", __func__, typeid(*input).name());
         }
 
         res = res && cur;
@@ -1773,6 +2153,7 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     model            (*params.model),
+    arch             (params.model->arch),
     hparams          (model.hparams),
     cparams          (params.cparams),
     ubatch           (params.ubatch),
@@ -1800,6 +2181,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     norm_rms_eps     (hparams.f_norm_rms_eps),
     n_tokens         (ubatch.n_tokens),
     n_outputs        (params.n_outputs),
+    prompt_skip      (params.prompt_skip),
     n_ctx_orig       (cparams.n_ctx_orig_yarn),
     pooling_type     (cparams.pooling_type),
     rope_type        (hparams.rope_type),
@@ -1815,8 +2197,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    hc_in            (params.hc_in),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    sampler_keys     (params.sampler_keys),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -2083,6 +2467,39 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     if (f32_act && res->type != GGML_TYPE_F32) {
         ggml_set_type(res, GGML_TYPE_F32);
     }
+
+    if (exps_cold) {
+        const auto it = exps_cold->find(w);
+        if (it != exps_cold->end()) {
+            // ids >= w->ne[2] select experts of the cold tensor; a backend that does not read this tag must not run the op
+            ggml_tensor * cold = it->second;
+            const int32_t tag[2] = { (int32_t) LLAMA_EXPS_COLD_MAGIC, (int32_t) cold->ne[2] };
+            memcpy(res->op_params + LLAMA_EXPS_COLD_PARAM, tag, sizeof(tag));
+            memcpy(res->op_params + LLAMA_EXPS_COLD_PARAM + 2, &cold->data, sizeof(void *));
+            // on a tensor-split device the cold tensor is a source of the node, so that each device gets its own slice;
+            // in a buffer this process cannot address (pinned memory on an RPC server) it must be one too: the raw
+            // pointer above only means something here, the source travels with the graph and resolves over there
+            if (cold->buffer != nullptr && (ggml_backend_buffer_is_meta(cold->buffer) || !ggml_backend_buffer_is_host(cold->buffer))) {
+                GGML_ASSERT(w_s == nullptr && x_s == nullptr && "exps_cold cannot be combined with scaled MUL_MAT_ID");
+                res->src[LLAMA_EXPS_COLD_SRC] = cold;
+            }
+            // the device computing the layer reads the cold tensor directly (pinned host memory, or its own server's
+            // memory over RPC): both must belong to the same backend registry, or the pointer means nothing there
+            if (cold->buffer != nullptr && w->buffer != nullptr) {
+                ggml_backend_dev_t dev_w = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+                ggml_backend_dev_t dev_c = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cold->buffer));
+                ggml_backend_reg_t reg_w = dev_w ? ggml_backend_dev_backend_reg(dev_w) : nullptr;
+                ggml_backend_reg_t reg_c = dev_c ? ggml_backend_dev_backend_reg(dev_c) : nullptr;
+                const bool cold_is_cpu = dev_c == nullptr || ggml_backend_dev_type(dev_c) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                if (reg_w != nullptr && !cold_is_cpu && reg_w != reg_c) {
+                    GGML_ABORT("%s: cold experts %s live in %s, unreachable from %s's device %s (place them with -ot on that device's pinned memory, or leave them unplaced)",
+                               __func__, cold->name, ggml_backend_buffer_name(cold->buffer), w->name, ggml_backend_dev_name(dev_w));
+                }
+            }
+        }
+    }
+
+    prec_policy.apply(res);
 
     set_prec_mm_id(res, w);
 
@@ -2662,10 +3079,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        if (arch == LLM_ARCH_DEEPSEEK41) {
-            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
-            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
-        } else if (hparams.expert_weights_norm_eps > 0.0f) {
+        if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
             // Avoid division by zero, clamp to smallest number representable by F16
@@ -2953,6 +3367,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+    inp->n_threads = cparams.n_threads_batch;
 
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
@@ -2970,6 +3385,40 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
                 break;
             }
         }
+    }
+
+    // the rows of a host table gathered by set_input: one input for every kind of batch, no CPU split
+    // (training feeds the graph through the token input, so it keeps the get_rows)
+    if (n_embd_inp == n_embd && loras->empty() && !cparams.training && llm_graph_tok_embd_host(tok_embd)) {
+        inp->tok_embd_host = tok_embd;
+
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+        cb(inp->embd, "inp_embd", -1);
+        ggml_set_input(inp->embd);
+
+        // the token ids stay available for graphs that index other tables by token (value embeddings, hash routing)
+        if (ubatch.token) {
+            inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            cb(inp->tokens, "inp_tokens", -1);
+            ggml_set_input(inp->tokens);
+            res->t_inp_tokens = inp->tokens;
+        }
+
+        ggml_tensor * cur = inp->embd;
+        res->t_inp_embd = cur;
+        inp->scale_tok = tok_scale*(hparams.f_embedding_scale != 0.0f && hparams.n_deepstack_layers > 0 ? hparams.f_embedding_scale : 1.0f);
+        if (hparams.f_embedding_scale != 0.0f && hparams.n_deepstack_layers == 0) {
+            cur = ggml_scale(ctx0, cur, hparams.f_embedding_scale);
+        }
+        if (inp->scale_tok != 1.0f) {
+            inp->scale_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
+            cb(inp->scale_rows, "inp_scale_rows", -1);
+            ggml_set_input(inp->scale_rows);
+            cur = ggml_mul(ctx0, cur, inp->scale_rows);
+        }
+        cb(cur, "embd", -1);
+        res->add_input(std::move(inp));
+        return cur;
     }
 
     // we have 3 standard paths to produce the input embeddings for the first layer:
@@ -3173,6 +3622,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 }
 
 ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const {
+    inp->n_threads = cparams.n_threads_batch;
     if (ubatch.data && !ubatch.data->embd_state_row.empty()) {
         GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd_state);
 
@@ -3778,7 +4228,8 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * mask,
-        ggml_tensor * top_k) const {
+        ggml_tensor * top_k,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (top_k) {
@@ -3861,7 +4312,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -4520,10 +4971,12 @@ ggml_tensor * llm_graph_context::build_rs(
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
 
-    // Clear a single state which will then be copied to the other cleared states.
-    // Note that this is a no-op when the view is zero-sized.
-    ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
-    ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+    if (rs_zero >= 0 || !rs_z_memset_enabled()) {
+        // Clear a single state which will then be copied to the other cleared states.
+        // Note that this is a no-op when the view is zero-sized.
+        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+    }
 
     // copy states
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
@@ -4581,7 +5034,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
     inp->head = mctx_cur->get_head();
-    inp->rs_z = mctx_cur->get_rs_z();
+    inp->rs_z = rs_z_memset_enabled() ? -1 : mctx_cur->get_rs_z();
 
     inp->rs_in_place = mctx_cur->get_rs_in_place();
     inp->s_copy_rows = ggml_view_1d(ctx0, inp->s_copy, inp->rs_in_place ? 0 : n_rs, 0);
@@ -4643,7 +5096,8 @@ ggml_tensor * llm_graph_context::build_rs(
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(),
+                    rs_z_memset_enabled() ? -1 : kv_state->get_rs_z(),
                     get_state_rows, in_place, from_cache);
 }
 
@@ -5066,7 +5520,8 @@ void llm_graph_context::build_logits() const {
 }
 
 void llm_graph_context::build_layer_inp_dev() const {
-    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+    const bool ranged = cparams.layer_begin > 0 || cparams.layer_end >= 0;
+    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || ranged) {
         return;
     }
 
@@ -5122,7 +5577,7 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, sampler_keys);
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -5152,6 +5607,25 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
+    // a Meta device shards the vocabulary when the rows of the head are split over its devices (the output head);
+    // a mirrored head (a draft head, see llama_meta_device_get_split_state) leaves every device the whole row
+    bool vocab_sharded = false;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_sched_get_backend(sched, i));
+        vocab_sharded |= dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META;
+    }
+    if (vocab_sharded) {
+        const ggml_tensor * t = res->t_logits;
+        while (t != nullptr && t->op != GGML_OP_MUL_MAT && t->src[0] != nullptr &&
+                (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT || t->op == GGML_OP_ADD ||
+                 t->op == GGML_OP_MUL || t->op == GGML_OP_SCALE || t->op == GGML_OP_GET_ROWS || t->op == GGML_OP_PAD)) {
+            t = t->src[0];
+        }
+        if (t != nullptr && t->op == GGML_OP_MUL_MAT && t->src[0] != nullptr && t->src[0]->buffer != nullptr) {
+            vocab_sharded = ggml_backend_meta_tensor_split_axis(t->src[0]) == GGML_BACKEND_SPLIT_AXIS_1;
+        }
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
@@ -5174,7 +5648,53 @@ void llm_graph_context::build_sampling() const {
             };
 
             assert(sampler->iface->backend_apply);
-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            ggml_tensor * logits_in = data.logits;
+            const int32_t k_pre = llama_sampler_chain_get_preselect_k(sampler);
+            if (k_pre > 0) {
+                // the candidates: the k_pre largest logits of every shard of the row (one shard without a Meta
+                // device), the chain samples from them on the CPU (llama_sampler_chain_set_preselect_k)
+                int n_shards = 1;
+                for (int b = 0; b < ggml_backend_sched_get_n_backends(sched) && vocab_sharded; ++b) {
+                    ggml_backend_t backend = ggml_backend_sched_get_backend(sched, b);
+                    if (ggml_backend_is_meta(backend)) {
+                        n_shards = (int) ggml_backend_meta_n_backends(backend);
+                    }
+                }
+                ggml_tensor * logits_row = ggml_reshape_1d(ctx0, data.logits, ggml_nelements(data.logits));
+                const int64_t k_all = std::min<int64_t>((int64_t) k_pre*n_shards, logits_row->ne[0]);
+                ggml_tensor * top = ggml_top_k(ctx0, logits_row, (int) k_all);
+                ggml_format_name(top, "preselect_ids_%d_%u", seq_id, i);
+                ggml_tensor * logits_rows = ggml_reshape_2d(ctx0, logits_row, 1, logits_row->ne[0]);
+                data.candidates = top;
+                data.logits     = ggml_get_rows(ctx0, logits_rows, top);
+                ggml_format_name(data.logits, "preselect_logits_%d_%u", seq_id, i);
+            } else {
+                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            }
+            if (res->t_draft_tok != nullptr && n_rows == 1 && rows.size() == 1 && data.sampled != nullptr &&
+                    data.sampled->op == GGML_OP_ARGMAX && ggml_nelements(data.sampled) == 1) {
+                // the draft chain computed the token of the output row (the shards' best rows merged on the
+                // device): the greedy sampler's own argmax is the same, read back as it is
+                data.sampled = res->t_draft_tok;
+            }
+            if (vocab_sharded && data.sampled != nullptr && data.sampled->op == GGML_OP_ARGMAX &&
+                    data.sampled->type == GGML_TYPE_I32 && data.sampled->src[0] != nullptr &&
+                    ggml_nelements(data.sampled) == 1) {
+                // A Meta device shards the vocabulary across backends, so no backend
+                // can reduce the row alone.  Typing a terminal argmax as I64 selects
+                // the packed max/location kernel; each shard yields one candidate and
+                // the Meta readback merges them into a global token id.
+                static bool announced = false;
+                if (!announced) {
+                    LLAMA_LOG_INFO("%s: sharded vocabulary: greedy argmax runs as a packed max/location reduction\n", __func__);
+                    announced = true;
+                }
+                data.sampled->type  = GGML_TYPE_I64;
+                data.sampled->nb[0] = ggml_type_size(GGML_TYPE_I64);
+                for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+                    data.sampled->nb[d] = data.sampled->nb[d - 1]*data.sampled->ne[d - 1];
+                }
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
@@ -5197,7 +5717,10 @@ void llm_graph_context::build_sampling() const {
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
 
-            if (data.logits != nullptr) {
+            // A chain that never touched its logits (a bare greedy sampler) has
+            // nothing to export: copying the untouched full-vocabulary row back
+            // to the host per output is the cost backend sampling removes.
+            if (data.logits != nullptr && data.logits != logits_in) {
                 if (active) {
                     res->t_sampled_logits[row] = data.logits;
                 }

@@ -54,6 +54,19 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         variant = VARIANT_LILICORR;
         load_hparams_lilicorr(ml);
     }
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_EDGE_SCALE, hparams.dflash_selector_edge_scale, false);
+    // The selector's transition term is calibrated against the target head's
+    // unary logits.  A checkpoint may ship a scale; a serving stack may override
+    // it without touching the file.
+    if (const char * value = std::getenv("LLAMA_DFLASH_SELECTOR_EDGE_SCALE")) {
+        char * end = nullptr;
+        const float parsed = std::strtof(value, &end);
+        if (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.0f) {
+            hparams.dflash_selector_edge_scale = parsed;
+        } else {
+            LLAMA_LOG_WARN("%s: ignoring invalid LLAMA_DFLASH_SELECTOR_EDGE_SCALE='%s'\n", __func__, value);
+        }
+    }
 
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
@@ -86,7 +99,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
     if (hparams.dsv4_hc_mult > 0) {
         load_hparams_dsv4(ml);
-        backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
+        backbone = BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
         load_hparams_mistral_large4(ml);
         backbone = BACKBONE_MISTRAL_LARGE4;
@@ -144,8 +157,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     switch (backbone) {
         case BACKBONE_BASE:           load_tensors_layers_base();           break;
-        case BACKBONE_DSV4:
-        case BACKBONE_DSV41:          load_tensors_layers_dsv4();           break;
+        case BACKBONE_DSV4:           load_tensors_layers_dsv4();           break;
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
     }
 }
@@ -688,7 +700,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     }
 
     // reduced-draft-vocab exports: scatter the draft logits to the target vocabulary via d2t
-    if (model.d2t) {
+    // (DFlash2 with I32 d2t runs top_k + unary directly on compact logits and maps candidate IDs inside build_dflash2_selector)
+    if (model.d2t && !(model.dflash_selector_hidden && model.d2t->type == GGML_TYPE_I32)) {
         const int64_t n_draft_vocab = cur->ne[0];
         const int64_t n_outputs     = cur->ne[1];
         const int64_t n_vocab       = (int64_t) model.vocab.n_tokens();
@@ -730,7 +743,6 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             switch (backbone) {
                 case BACKBONE_BASE:           break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
-                case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -127,7 +128,10 @@ llama_memory_recurrent::llama_memory_recurrent(
             const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
             int64_t       n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
             if (!kda && n_steps > 1) {
-                n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
+                static const bool rect_gdp = getenv("LLAMA_NEMOCHONK_RECT_GDP") == nullptr || atoi(getenv("LLAMA_NEMOCHONK_RECT_GDP")) != 0;
+                if (!rect_gdp) {
+                    n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
+                }
             }
             const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
@@ -857,6 +861,11 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
         return;
     }
 
+    // a range state (M2) holds attention cells only
+    if (g_state_layer_filter.range_active) {
+        return;
+    }
+
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
     uint32_t cell_count = 0;
@@ -871,7 +880,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
             ++cell_count;
             uint32_t rs_idx_cur = 0;
 
-            if (n_rs_seq != 0) {
+            if (!rs_replay && n_rs_seq != 0) {
                 if (seq_id != -1) {
                     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < rs_idx.size());
                     rs_idx_cur = rs_idx[seq_id];
@@ -938,8 +947,62 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     GGML_UNUSED(flags);
 
+    if (g_state_layer_filter.range_active) {
+        return;
+    }
+
     uint32_t cell_count;
     io.read(&cell_count, sizeof(cell_count));
+
+    if (seq_id != -1 && g_state_layer_filter.data_only) {
+        // layer data only (llama_state_seq_set_data_layers): into the row that holds the sequence's current state,
+        // the same row state_write() reads (with a pending rollback it lives in a snapshot plane)
+        int32_t cell = -1;
+        uint32_t n_cells = 0;
+        for (uint32_t i = 0; i < size; ++i) {
+            if (cells[i].has_seq_id(seq_id)) {
+                cell = cell < 0 ? (int32_t) i : cell;
+                ++n_cells;
+            }
+        }
+        if (n_cells != cell_count || cell_count != 1) {
+            throw std::runtime_error(format("recurrent layer data for %u cells, the sequence holds %u", cell_count, n_cells));
+        }
+        llama_pos pos;
+        uint32_t  n_seq_id;
+        io.read(&pos,      sizeof(pos));
+        io.read(&n_seq_id, sizeof(n_seq_id));
+        for (uint32_t j = 0; j < n_seq_id; ++j) {
+            llama_seq_id sid;
+            io.read(&sid, sizeof(sid));
+        }
+        if (rs_replay) {
+            uint32_t rs_pend = 0;
+            io.read(&rs_pend, sizeof(rs_pend));
+            cells[cell].rs_pend = rs_pend;
+        }
+        if (cells[cell].pos != pos) {
+            if (!g_state_layer_filter.adopt_pos) {
+                throw std::runtime_error(format("recurrent layer data at pos %d, the sequence is at %d", pos, cells[cell].pos));
+            }
+            cells[cell].pos = pos;
+        }
+        const uint32_t rs_idx_cur = (!rs_replay && n_rs_seq != 0) ? rs_idx[seq_id] : 0;
+        const uint32_t row        = rs_idx_cur * size + (cells[cell].src >= 0 ? (uint32_t) cells[cell].src : (uint32_t) cell);
+        const uint32_t head_saved = head;
+        head = row;
+        bool ok = false;
+        try {
+            ok = state_read_data(io, cell_count);
+        } catch (...) {
+            ok = false;
+        }
+        head = head_saved;
+        if (!ok) {
+            throw std::runtime_error("failed to restore the recurrent layer data");
+        }
+        return;
+    }
 
     bool res = true;
 
@@ -1001,6 +1064,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     for (uint32_t il = 0; il < n_layer; ++il) {
         // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
         if (r_l[il] == nullptr) continue;
+        if (g_state_layer_filter.skip((int32_t) il)) continue;
 
         // Write R tensor type
         const int32_t r_type_i = (int32_t)r_l[il]->type;
@@ -1034,6 +1098,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
 
             // Write S tensor type
             const int32_t s_type_i = (int32_t)s_l[il]->type;
@@ -1057,6 +1122,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers (read_data will handle this by checking "r_l" and "s_l" for null)
             if (s_l[il] == nullptr) continue;
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
 
             const uint32_t n_embd_s = hparams.n_embd_s();
 
@@ -1086,6 +1152,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     // rs_replay pending inputs travel with their cells
     if (rs_replay) {
         for (uint32_t il = 0; il < n_layer; ++il) {
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
 
@@ -1239,6 +1306,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     for (uint32_t il = 0; il < n_layer; ++il) {
         // skip null layers
         if (r_l[il] == nullptr) continue;
+        if (g_state_layer_filter.skip((int32_t) il)) continue;
 
         // Read type of key
         int32_t r_type_i_ref;
@@ -1282,6 +1350,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers
             if (s_l[il] == nullptr) continue;
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
 
             // Read type of value
             int32_t s_type_i_ref;
@@ -1312,6 +1381,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         for (uint32_t il = 0; il < n_layer; ++il) {
             // skip null layers
             if (s_l[il] == nullptr) continue;
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
 
             const uint32_t n_embd_s = hparams.n_embd_s();
 
@@ -1353,6 +1423,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
 
     if (rs_replay) {
         for (uint32_t il = 0; il < n_layer; ++il) {
+            if (g_state_layer_filter.skip((int32_t) il)) continue;
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
 
@@ -1404,6 +1475,14 @@ void llama_memory_recurrent::state_clear(llama_seq_id seq_id, uint32_t cell_head
         if (p_l[il] != nullptr) {
             const size_t p_size_row = p_l[il]->nb[1];
             ggml_backend_tensor_memset(p_l[il], 0, cell_head * p_size_row, cell_count * p_size_row);
+        }
+
+        if (rs_replay) {
+            for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
+                if (t != nullptr) {
+                    ggml_backend_tensor_memset(t, 0, cell_head * t->nb[1], cell_count * t->nb[1]);
+                }
+            }
         }
     }
 }
@@ -1473,8 +1552,9 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
-    // rollback snapshots, zeroed states and extra states go through the gather
-    if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+    static const bool rs_z_memset = getenv("LLAMA_RS_Z_MEMSET") == nullptr || atoi(getenv("LLAMA_RS_Z_MEMSET")) != 0;
+    // rollback snapshots, zeroed states (unless pre-zeroed by memset) and extra states go through the gather
+    if (is_full || get_rs_snapshots() || (!rs_z_memset && mem->rs_z >= 0) || mem->n != get_ubatch().n_seqs) {
         return false;
     }
 

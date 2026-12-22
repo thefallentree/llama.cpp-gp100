@@ -321,6 +321,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.find("altup")  == std::string::npos;
     quantize &= name.find("laurel") == std::string::npos;
 
+    // DeepSeek-V4.1 engram gate scales: one value per channel, applied with ggml_mul, which has
+    // no quantized path. They are two vectors per engram layer, so keeping them costs nothing.
+    quantize &= name.find("engram_q.weight") == std::string::npos;
+    quantize &= name.find("engram_k.weight") == std::string::npos;
+
     // these are not too big so keep them as it is
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
 
@@ -819,9 +824,9 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
         const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+        if (!named) { return tensor_type_fallback(qs, tensor, params->token_embedding_type); }
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return tensor_type_fallback(qs, tensor, params->output_tensor_type); }
 
     ggml_type new_type = default_type;
 

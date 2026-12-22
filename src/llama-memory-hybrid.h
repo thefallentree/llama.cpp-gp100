@@ -64,6 +64,8 @@ public:
 
     void clear(bool data) override;
 
+    void set_kv_pad_hint(uint32_t hint) override;
+
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
@@ -122,6 +124,8 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    void reapply_tokens() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

@@ -359,6 +359,11 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // optional partial trunk layer range [layer_begin, layer_end); layer_end < 0 means through last layer.
+        // env fallback when (0, -1): LLAMA_MODEL_LAYER_RANGE=begin:end
+        int32_t layer_begin;
+        int32_t layer_end;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -383,6 +388,9 @@ extern "C" {
         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
         uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
+        uint32_t n_graph_slots;         // graphs kept for reuse (0 or 1 = only the previous graph). more than 1 avoids
+                                        // rebuilding the graph when small ubatches alternate between shapes (e.g. a
+                                        // speculative drafter that alternates embedding injection and token drafting)
         int32_t  n_threads;             // number of threads to use for generation
         int32_t  n_threads_batch;       // number of threads to use for batch processing
 
@@ -618,6 +626,12 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
+    // the draft (MTP) head's reduced vocabulary: its size and its map to the target token ids (NULL: the full vocabulary)
+    LLAMA_API int32_t         llama_model_n_vocab_draft(const struct llama_model * model);
+    LLAMA_API const int64_t * llama_model_d2t          (const struct llama_model * model);
+    // true when the draft logits of this model stay in the draft vocabulary (a tensor-split model: the backend
+    // sampler's argmax is a draft id to map through d2t); false when they are scattered to the full vocabulary
+    LLAMA_API bool            llama_model_draft_logits_reduced(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1128,6 +1142,26 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Launch-ahead decode: llama_decode_prepare decodes a batch whose token ids may be placeholders; where the
+    // backend supports it (the CUDA tensor-split windows) the graph starts on the device and waits for the inputs
+    // that depend on the ids. llama_decode_commit gives the ids of all the batch's tokens (n_tokens of them, in
+    // batch order), releases the graph and makes the outputs available as llama_process would have. Between the
+    // two calls nothing of this context may be read (the accessors synchronize it); other contexts may run.
+    // A prepared decode is one ubatch. Return values as llama_decode(), and 3 when the backend could not hold the
+    // decode (it ran with the placeholders and was undone): the caller runs it with llama_process instead.
+    LLAMA_API int32_t llama_decode_prepare(struct llama_context * ctx, struct llama_batch_ext * batch);
+    LLAMA_API int32_t llama_decode_commit (struct llama_context * ctx, const llama_token * tokens, size_t n_tokens);
+
+    // The draft chain of an MTP context: the last n_chain rows of the next decode's batch are chain rows. Each runs
+    // as a ubatch of its own after the rest of the batch, and takes its token and its hidden state from the device:
+    // the argmax of the draft logits and the h_nextn row of the single output row of the ubatch before it. Their
+    // token ids and embeddings in the batch are placeholders (their positions and sequence are used). The outputs
+    // are those of a decode of the real rows, so n_chain draft steps run in one call without a round trip to the
+    // host between them. Applies to the next decode only. Returns false if the context cannot (no MTP head, or
+    // the embeddings of the draft vocabulary are not on the device).
+    LLAMA_API bool llama_draft_chain_supported(const struct llama_context * ctx);
+    LLAMA_API void llama_set_draft_chain      (      struct llama_context * ctx, int32_t n_chain);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
@@ -1153,6 +1187,12 @@ extern "C" {
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
+    // Pipelined prefill (see src/llama-ext.h llama_set_layer_range): the unmasked nextn output rows are double-buffered
+    // when the context was created with LLAMA_PREFILL_PEER / _SERVE / _LISTEN set (2 slots of n_embd_out x n_batch
+    // floats, LLAMA_PREFILL_PEER_NEXTN_SLOTS); this selects the slot the next decode writes and
+    // llama_get_embeddings_nextn returns, so a sender can still read the previous ubatch's rows. Default 0.
+    LLAMA_API void llama_set_embeddings_nextn_slot(struct llama_context * ctx, int32_t slot);
+
     // Wait until all computations are finished
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
@@ -1171,6 +1211,10 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // the raw logits of the i-th token even when a backend sampler left its (few) sampled logits for the row, which
+    // llama_get_logits_ith returns first; the row must have been copied (llama_sampler_chain_set_preselect_raw)
+    LLAMA_API float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
@@ -1213,6 +1257,22 @@ extern "C" {
 
     // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
+
+    // Pipelined prefill: run trunk layers [il_begin, il_end) only (il_end < 0: through the last layer).
+    // From il_begin > 0 the residual comes from llama_set_hc_input instead of token embeddings;
+    // up to il_end < n_layer the residual after layer il_end - 1 is written as unmasked nextn embeddings (no head/logits).
+    LLAMA_API void llama_set_layer_range(struct llama_context * ctx, int32_t il_begin, int32_t il_end);
+
+    // Residual rows for a decode starting past layer 0: row r is entry r of the next decode's batch
+    // (pos0: index of the batch's first entry in the prompt). Caller keeps data alive until llama_decode returns.
+    // Width per row is dsv4_hc_mult * n_embd for NemoChonk, n_embd_out otherwise.
+    LLAMA_API void llama_set_hc_input(struct llama_context * ctx, const float * data, llama_pos pos0, int64_t n_rows);
+
+    // Select the double-buffered unmasked nextn output slot for the next decode and llama_get_embeddings_nextn().
+    LLAMA_API void llama_set_embeddings_nextn_slot(struct llama_context * ctx, int32_t slot);
+
+    // Number of unmasked nextn output slots (1 when not double-buffered).
+    LLAMA_API int32_t llama_get_embeddings_nextn_slots(const struct llama_context * ctx);
 
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
@@ -1274,6 +1334,15 @@ extern "C" {
     LLAMA_API llama_token * llama_get_sampled_candidates_ith      (struct llama_context * ctx, int32_t i);
     LLAMA_API uint32_t      llama_get_sampled_candidates_count_ith(struct llama_context * ctx, int32_t i);
 
+    // Configure TP=2 GPU-side logit top-k extraction (used when LLAMA_TP_GPU_TOPK=1 or k > 0).
+    // Passing k == 0 disables extraction and restores full FP32 logit D2H copies.
+    // If min_p_floor > 0, any batch where top[k-1] >= top[0] + log(min_p_floor) falls back to full logits.
+    LLAMA_API void llama_set_tp_gpu_topk(struct llama_context * ctx, int32_t k, float min_p_floor);
+
+    // Hint the minimum KV cache span to pad n_kv to (0 disables the hint).
+    // Must be called with the same value across all SPMD ranks before llama_process().
+    LLAMA_API void llama_set_kv_pad_hint(struct llama_context * ctx, uint32_t n_kv_hint);
+
     //
     // Vocab
     //
@@ -1331,6 +1400,23 @@ extern "C" {
         const struct llama_vocab * vocab,
                       const char * text,
                          int32_t   text_len,
+                     llama_token * tokens,
+                         int32_t   n_tokens_max,
+                            bool   add_special,
+                            bool   parse_special);
+
+    /// @details Like llama_tokenize(), but no special token - not even a user-defined one, which llama_tokenize()
+    ///          matches with parse_special == false - is matched inside the literal ranges: the text there is
+    ///          tokenized as plain text. The text runs between special tokens are still tokenized as a whole,
+    ///          across the range borders. For a rendered chat template with the user input as literal ranges.
+    /// @param literal_ranges n_literal_ranges pairs of [begin, end) byte offsets into text, sorted and not overlapping
+    /// @return As llama_tokenize(), INT32_MIN also for invalid ranges
+    LLAMA_API int32_t llama_tokenize_with_literals(
+        const struct llama_vocab * vocab,
+                      const char * text,
+                         int32_t   text_len,
+                   const int32_t * literal_ranges,
+                         int32_t   n_literal_ranges,
                      llama_token * tokens,
                          int32_t   n_tokens_max,
                             bool   add_special,
@@ -1517,6 +1603,17 @@ extern "C" {
 
     // the total number of samplers in the chain
     LLAMA_API int32_t                llama_sampler_chain_n  (const struct llama_sampler * chain);
+
+    // Candidate pre-selection for a backend that cannot run the chain itself (a vocabulary sharded over several
+    // devices): the backend keeps the k largest logits of every shard and the whole chain samples from those
+    // candidates on the CPU. Exact when the chain's first truncation is a top-k of at most k minus the tokens its
+    // penalties may lower (common_sampler_init sets it). 0 (the default) = the chain runs on the backend as far as
+    // it can, or on the CPU with every logit.
+    LLAMA_API void    llama_sampler_chain_set_preselect_k(      struct llama_sampler * chain, int32_t k);
+    LLAMA_API int32_t llama_sampler_chain_get_preselect_k(const struct llama_sampler * chain);
+    // the raw logits of the row are copied to the host next to the candidates (a grammar's full-row fallback)
+    LLAMA_API void    llama_sampler_chain_set_preselect_raw(      struct llama_sampler * chain, bool raw);
+    LLAMA_API bool    llama_sampler_chain_get_preselect_raw(const struct llama_sampler * chain);
 
     // after removing a sampler, the chain will no longer own it, and it will not be freed when the chain is freed
     LLAMA_API struct llama_sampler * llama_sampler_chain_remove(   struct llama_sampler * chain, int32_t i);

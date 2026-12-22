@@ -194,6 +194,58 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 //   cls / last = result of the first / last span
 LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
+// Pipelined prefill over two nodes (qwen4exp): the next decodes run layers [il_begin, il_end) only (il_end < 0: to the
+// last layer; 0, -1 = the whole model again). From il_begin > 0 the residual of every token comes from
+// llama_set_hc_input instead of the embeddings; up to il_end < n_layer the residual after layer il_end - 1 is the
+// nextn embedding output (llama_get_embeddings_nextn, unmasked) and the graph has no head (no logits).
+LLAMA_API void llama_set_layer_range(struct llama_context * ctx, int32_t il_begin, int32_t il_end);
+
+// The residual rows for a decode that starts past layer 0: row r (n_embd_out floats) is entry r of the next decode's batch
+// (pos0: the index of the batch's first entry in the prompt; not its position once the prompt holds images).
+LLAMA_API void llama_set_hc_input(struct llama_context * ctx, const float * data, llama_pos pos0, int64_t n_rows);
+
+// A sequence's state restricted to the layers [il_lo, il_hi) (il_hi < 0: to the last). The set call writes only the
+// data of those layers into the cells the sequence already holds (same positions in the same order, as after the
+// same tokens were decoded into an empty memory): the other layers and the cell metadata stay as they are.
+LLAMA_API size_t llama_state_seq_get_size_layers(struct llama_context * ctx, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi);
+LLAMA_API size_t llama_state_seq_get_data_layers(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi);
+LLAMA_API size_t llama_state_seq_set_data_layers(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi);
+
+// The same restricted by flags (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY: the recurrent rows of those layers only). A set with
+// LLAMA_STATE_SEQ_FLAGS_ADOPT_POS takes the saved recurrent position instead of requiring the sequence's own: the head of
+// a pipelined prefill assembles a context checkpoint at an earlier position from the stages' snapshots this way.
+#define LLAMA_STATE_SEQ_FLAGS_ADOPT_POS 256
+LLAMA_API size_t llama_state_seq_get_size_layers_ext(struct llama_context * ctx, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi, llama_state_seq_flags flags);
+LLAMA_API size_t llama_state_seq_get_data_layers_ext(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi, llama_state_seq_flags flags);
+LLAMA_API size_t llama_state_seq_set_data_layers_ext(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, int32_t il_lo, int32_t il_hi, llama_state_seq_flags flags);
+
+// M2: a range state: the attention cells of the sequence with a position in [pos_lo, pos_hi) (the indexer cells and
+// the pooled rows of the pools inside the range with them), no recurrent state. A set appends the cells to the
+// sequence as they are (positions saved), so a conversation is restored as its saved ranges in order, followed by
+// its recurrent state (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY). The cells of a saved range stay in the cache as "ghost"
+// cells after the sequence is removed: a set of the same data finds them and copies nothing (LLAMA_KV_GHOSTS=0 off).
+LLAMA_API size_t llama_state_seq_get_size_range(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_lo, llama_pos pos_hi);
+LLAMA_API size_t llama_state_seq_get_data_range(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos pos_lo, llama_pos pos_hi);
+LLAMA_API size_t llama_state_seq_set_data_range(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id);
+
+// M3: the first position >= p0 that the sequence's attention cells do not hold (the end of its contiguous run from p0);
+// pos_max + 1 when there is no hole, p0 when p0 itself is missing; -1 when the memory has no attention cache
+LLAMA_API llama_pos llama_memory_seq_pos_gap(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0);
+
+// Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
+// See https://github.com/ggml-org/llama.cpp/pull/29831 for details
+// A run of entries with the same value is one span, spans must be separated by entries with value 0
+// An option belongs to the last question before it
+enum llama_decision_order {
+    LLAMA_DECISION_ORDER_NONE            = 0, // not read by the head
+    LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1, // text of a question
+    LLAMA_DECISION_ORDER_QUESTION_CHOICE = 2,
+    LLAMA_DECISION_ORDER_QUESTION_SCORE  = 3,
+    LLAMA_DECISION_ORDER_OPTION          = 4, // text of an option
+};
+// The embeddings output has one value per entry: row i is the score of option i
+LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
+
 // role of a span, read by a decision head (clef, vllm-decision2)
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it
@@ -225,6 +277,34 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
+
+// the number of unmasked nextn output slots (llama_set_embeddings_nextn_slot): 1 when the rows are not double-buffered
+LLAMA_API int32_t llama_get_embeddings_nextn_slots(const struct llama_context * ctx);
+
+// Launch-ahead safety fence (LLAMA_SPEC_AHEAD=1): while a target context's gated decode window spins on the device,
+// disallow graph build/gallocr reallocation on the companion draft context (declines with GGML_STATUS_ABORTED instead
+// of calling ggml_gallocr_reserve -> cudaFree or instantiating a new CUDA graph).
+LLAMA_API void llama_set_disallow_graph_alloc(struct llama_context * ctx, bool value);
+
+// True when ctx already holds a warm (n_compute >= 2) single-token, single-output unchained graph slot and pos_next
+// does not sit on a geometric KV / k-pool bucket boundary.
+LLAMA_API bool llama_has_warm_draft_slot(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_next);
+
+// Selects the target layer_inp tap source for architectures with multi-stream hyper-connections (e.g. qwen4exp):
+// 0 = auto (attn_mix for qwen4exp), 1 = attn_mix (attn_in_next), 2 = mean (pre-PLE hc_stream_mean),
+// 3 = ple_mean (post-PLE hc_stream_mean), 4 = stream0. Overridden by LLAMA_QWEN4_DFLASH_TAP env var.
+LLAMA_API void llama_set_embeddings_layer_inp_source(struct llama_context * ctx, int32_t source);
+
+// DeepSeek-V4.1 exact long-prompt layer skip. Tells the context that the prompt of seq_id ends at pos_end (the position
+// after its last token): a ubatch of that sequence that has no output and lies wholly before pos_end minus the returned
+// number of rows only runs the layers up to the last compressed-stream source (and of that one only what it publishes
+// for the later rows), which leaves the logits of the prompt's last row and the state the decode reads as the full
+// work leaves them (see llama_model_deepseek41::graph). Only active with LLAMA_DSV41_LAYER_SKIP=1 (2: also with a
+// drafter's layer-input taps past the source, which then read zeros for the skipped rows).
+// Returns the number of rows before pos_end that run in full, 0 when the model or the env does not skip (the call then
+// clears seq_id). A negative pos_end clears the setting. Set it before every batch of a prompt and clear it after, a
+// ubatch of a sequence whose setting is stale would be skipped.
+LLAMA_API int32_t llama_set_prompt_end(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_end);
 
 //
 // model/context data extraction

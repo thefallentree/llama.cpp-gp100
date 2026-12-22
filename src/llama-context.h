@@ -93,6 +93,9 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    // the nextn output slots that llama_set_embeddings_nextn_slot can switch between (1 = no double buffer)
+    int32_t get_embeddings_nextn_slots() const;
+    uint32_t nextn_row_width() const;
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -126,6 +129,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_source(int32_t source);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
 
@@ -141,6 +145,12 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+
+    // pipelined prefill (llama_set_layer_range, llama_set_hc_input)
+    void set_layer_range(int32_t il_begin, int32_t il_end);
+    void set_hc_input(const float * data, llama_pos pos0, int64_t n_rows);
+    int32_t set_prompt_end(llama_seq_id seq_id, llama_pos pos_end);
+    void set_embeddings_nextn_slot(int32_t slot);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -166,6 +176,13 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+
+    // Launch-ahead: decode_prepare runs a decode whose token ids (some of them) are placeholders: the graph is
+    // launched and waits on the device for its token-dependent inputs. decode_commit gives the ids, sets those
+    // inputs and releases the graph, then extracts the outputs as decode does. Between the two the context is not
+    // synchronized (no accessor is called), other contexts may run. One ubatch per prepared decode.
+    int decode_prepare(const llama_batch_ext & batch_inp);
+    int decode_commit(const llama_token * tokens, size_t n_tokens);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -299,16 +316,29 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    void set_tp_gpu_topk(int32_t k, float min_p_floor);
+    bool tp_topk_active() const;
+    int32_t tp_topk_k_effective() const;
+
 private:
     llm_graph_result * get_gf_res_prev();
+
+    // DeepSeek-V4.1 exact long-prompt layer skip: whether a ubatch lies wholly before the rows the layers after the last
+    // stream source need their own work for (llama_set_prompt_end)
+    bool prompt_skip_for(const llama_ubatch & ubatch, uint32_t n_outputs, llm_graph_type gtype) const;
+
+    // the end of the prompt being read, per sequence
+    std::map<llama_seq_id, llama_pos> prompt_end;
+    uint32_t prompt_tail = 0; // the rows before the end that run in full, as of the last llama_set_prompt_end
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -397,6 +427,11 @@ private:
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+        std::map<llama_seq_id, std::string>     sampler_keys; // llama_sampler_graph_key of each
+        // the schedulers were reserved with every sequence's sampler small (a graph key: a bare greedy, the
+        // pre-selection) or absent: another such sampler needs no new reservation (a server's request after
+        // request: ~175 ms each, with the kept graphs rebuilt)
+        bool reserved_small = false;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -412,6 +447,19 @@ private:
     };
 
     sampling_info sampling;
+
+    struct tp_topk_info {
+        bool    configured  = false;
+        int32_t req_k       = 0;
+        float   min_p_floor = 0.0f;
+        int32_t k_cap       = 0;
+
+        std::vector<llama_token> ids;
+        std::vector<float>       vals;
+        std::vector<uint32_t>    counts; // 0 = fell back to full logits
+    };
+
+    tp_topk_info tp_topk;
 
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
@@ -502,8 +550,53 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // extra graphs kept for reuse (cparams.n_graph_slots > 1), each with its own scheduler so that its
+    // allocation survives while other graphs are built. used for ubatches of up to
+    // LLAMA_GRAPH_SLOT_N_TOKENS_MAX tokens; anything larger goes through the main scheduler.
+    struct graph_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        bool                   valid     = false;
+        uint64_t               last_use  = 0;
+        uint32_t               n_compute = 0; // computes of the graph since it was built
+    };
+
+    std::vector<graph_slot> gf_slots;
+
+    static constexpr int LLAMA_GRAPH_SLOT_N_TOKENS_MAX = 16;
+
+    int      gf_slot_cur   = -1; // slot holding the most recently computed graph (-1 = main scheduler)
+    uint64_t gf_slot_clock = 0;
+
+    ggml_backend_sched_t sched_active() const;
+
+    void gf_slots_invalidate();
+
+    // drop cached decode graphs and recreate their schedulers so leftover compute
+    // buffers (e.g. a previous 64k spec-decode) do not sit on the GPU through a
+    // later long prefill. force=true also recreates empty slots (OOM retry).
+    void gf_slots_release_compute(bool force = false);
+
+    // compute buffer bytes of the valid graph slots, all backends
+    size_t gf_slots_compute_size() const;
+
+    void gf_slots_recreate_one(graph_slot & slot);
+
+    // recreate the main scheduler so a prior large (prefill) compute buffer
+    // does not stay resident into decode. Q4_1 110k regrow still OOMd a
+    // 435 MiB CUDA1 alloc while that buffer was held.
+    void gf_main_sched_recreate();
+
+    bool main_sched_held_large = false;
+
+    // the graph slots stayed while the main scheduler ran a large ubatch
+    bool gf_slots_kept = false;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // residual rows of ubatches starting past layer 0 (llama_set_hc_input) and double-buffered nextn slots
+    llama_hc_input hc_in;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
@@ -536,6 +629,77 @@ private:
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+
+    // work put on the backends since the last synchronize(): the accessors synchronize at every call (a round of
+    // speculative decoding makes a dozen), which is a stream synchronization per device and a look at the expert
+    // cache each time; without pending work synchronize() returns at once
+    bool sync_pending = true;
+
+    // a decode launched by decode_prepare, waiting for its tokens (decode_commit)
+    struct decode_pending {
+        bool                     active = false;
+        llama_memory_context_ptr mctx;
+        llm_graph_result *       res = nullptr;
+        ggml_backend_sched_t     sch = nullptr;
+        uint32_t                 n_outputs_all = 0;
+        int64_t                  n_outputs_prev = 0;
+        int64_t                  n_tokens_prev  = 0;
+        int64_t                  t_d0 = 0;
+    } pending;
+
+    // the draft chain (llama_set_draft_chain): persistent tensors a ubatch's graph writes for the next one
+    struct draft_chain_t {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * tok[2]      = {};      // I32 [1]: ping-pong argmax of the draft logits of the output row
+        ggml_tensor * h[2]        = {};      // F32 [n_embd_out]: ping-pong h_nextn row
+        ggml_tensor * tok_embd    = nullptr; // [n_embd, n_vocab_draft]: the token embeddings of the draft vocabulary (null: model.tok_embd)
+        // a draft head sharded over the vocabulary: the shards' best rows meet through an AllReduce of a one-hot
+        // placement (see llama_model_qwen4exp::graph_mtp); eye [n_dev, n_dev] is the identity split by rows, off
+        // [n_dev] the first row of every shard, each device holding its own row of them
+        ggml_tensor * eye         = nullptr;
+        ggml_tensor * off         = nullptr;
+        int32_t       n           = 0;       // the chain rows of the next decode
+        bool          cur_in      = false;   // the ubatch being built reads the chain tensors
+        bool          cur_out     = false;   // ... writes them
+        int           cur_in_idx  = 0;       // ping-pong slot read when cur_in
+        int           cur_out_idx = 0;       // ping-pong slot written when cur_out
+    } draft_chain;
+
+    // DFlash2 distributed top-k gather constants on vocab-sharded Meta output.weight
+    struct dflash2_gather_t {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor * eye = nullptr; // F32 [top_k*n_shards, top_k*n_shards], SPLIT_AXIS_0
+        ggml_tensor * off = nullptr; // F32 [top_k*n_shards], SPLIT_AXIS_0
+    } dflash2_gather;
+
+    void draft_chain_init();
+    void dflash2_gather_init();
+
+public:
+    bool draft_chain_available() const { return draft_chain.tok[0] != nullptr; }
+    void set_draft_chain(int32_t n_chain) { draft_chain.n = draft_chain.tok[0] != nullptr ? std::max(0, n_chain) : 0; }
+    void set_disallow_graph_alloc(bool value) { disallow_graph_alloc = value; }
+    bool has_warm_draft_slot(llama_seq_id seq_id, llama_pos pos_next) const;
+
+private:
+    bool prepare_cur          = false;
+    bool disallow_graph_alloc = false;
+    bool declined_no_window   = false;
+
+    int  decode_impl(const llama_batch_ext & batch_inp, bool prepare);
+    // the outputs of a computed ubatch (the copies to the host, asynchronous)
+    void decode_extract(const llm_graph_result * res, const llama_ubatch & ubatch, uint32_t n_outputs_all, int64_t & n_outputs_prev, int64_t & n_tokens_prev, int64_t t_d0, int64_t t_d4);
+    // the end of a decode: the output mappings
+    void decode_finish(uint32_t n_outputs_all, int64_t t_d0);
+    // the target context whose layer input device buffer the decode being finished reads (DFlash device copies, #31506)
+    llama_context * inject_src_cur     = nullptr;
+    ggml_backend_t  inject_backend_cur = nullptr;
+    // the h_nextn device buffer written by the decode being finished and the state source it reads (#31927)
+    bool            write_h_nextn_cur = false;
+    llama_context * state_src_cur     = nullptr;
+    ggml_backend_t  state_backend_cur = nullptr;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

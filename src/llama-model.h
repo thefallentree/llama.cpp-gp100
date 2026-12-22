@@ -368,6 +368,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
     struct ggml_tensor * ffn_gate_exps     = nullptr;
     struct ggml_tensor * ffn_down_exps     = nullptr;
+    struct ggml_tensor * ffn_gate_exps_cold = nullptr;
+    struct ggml_tensor * ffn_up_exps_cold   = nullptr;
+    struct ggml_tensor * ffn_down_exps_cold = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
@@ -614,7 +617,6 @@ struct llama_layer {
     struct ggml_tensor * engram_lookup_norm = nullptr;
     struct ggml_tensor * engram_pre_gamma   = nullptr;
     struct ggml_tensor * engram_hc_scale    = nullptr;
-
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
     struct ggml_tensor * index_k_proj = nullptr;
@@ -633,6 +635,12 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_down_inject  = nullptr; // [hc_ffn_down | hc_ffn_inject] in one weight
     struct ggml_tensor * wqkv_z              = nullptr; // [wqkv | wqkv_gate] in one weight
     struct ggml_tensor * ssm_beta_alpha_cat  = nullptr; // [ssm_beta | ssm_alpha] in one weight, unlike the grouped ssm_beta_alpha
+
+    // Engram (n-gram keyed lookup table) for DeepSeek-V4.1
+    struct ggml_tensor * engram_embd    = nullptr;
+    struct ggml_tensor * engram_k       = nullptr;
+    struct ggml_tensor * engram_q       = nullptr;
+    struct ggml_tensor * engram_wkv     = nullptr;
 
     struct ggml_tensor * ple_key        = nullptr;
     struct ggml_tensor * ple_value      = nullptr;
@@ -823,6 +831,9 @@ struct llama_rope_params {
 };
 
 struct llama_model {
+    // hot expert tensor -> tensor holding the remaining (cold) experts of the same weight
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> exps_cold;
+
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -852,7 +863,6 @@ struct llama_model {
     std::vector<int32_t> engram_token_map;
     // hy_v4_flash Engram: n_modules*ngram_size hash multipliers, more than hparams.ple_layer_multipliers holds
     std::vector<uint64_t> engram_multipliers;
-
     struct ggml_tensor * tok_embd   = nullptr;
     struct ggml_tensor * type_embd  = nullptr;
     struct ggml_tensor * pos_embd   = nullptr;
@@ -938,6 +948,10 @@ struct llama_model {
     // eagle3 / dflash feature fusion layer
     struct ggml_tensor * fc   = nullptr;
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+    mutable std::vector<int64_t> d2t_host; // its host copy, read once on demand (llama_model_d2t)
+
+    // the MTP graph implements the draft chain (llm_graph_params::chain)
+    bool draft_chain_supported() const;
 
     // dspark
     struct ggml_tensor * fc_norm = nullptr;
@@ -1032,6 +1046,10 @@ struct llama_model {
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
+
+    // resolved partial trunk layer range [layer_begin, layer_end); layer_end < 0 means through last layer
+    int32_t layer_begin = 0;
+    int32_t layer_end   = -1;
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();

@@ -18,10 +18,17 @@ struct llama_cparams {
     bool     rs_replay;       // roll back by replaying kept tokens instead of keeping n_rs_seq snapshots
     uint32_t n_outputs_max;   // max outputs supported by the context
     uint32_t n_outputs_max_per_seq;
+    uint32_t n_graph_slots;
     int32_t  n_threads;       // number of threads to use for generation
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+
+    // pipelined prefill over two nodes (llama_set_layer_range): the graph runs layers [layer_begin, layer_end) only
+    // (layer_end < 0: to the last); from layer_begin > 0 the residual comes in through llama_set_hc_input, and up to
+    // layer_end < n_layer the residual after layer_end - 1 goes out as the nextn embeddings (no head, no logits)
+    int32_t  layer_begin = 0;
+    int32_t  layer_end   = -1;
 
     float rope_freq_base;
     float rope_freq_scale;
@@ -70,6 +77,7 @@ struct llama_cparams {
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    int32_t embeddings_layer_inp_source; // 0=auto, 1=attn_mix, 2=mean, 3=ple_mean, 4=stream0 (qwen4exp DFlash tap)
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()

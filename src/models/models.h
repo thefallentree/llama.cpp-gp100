@@ -9,6 +9,38 @@
 #include <map>
 
 class llama_memory_hybrid_idx_context;
+class llama_dsv4_comp_state;
+struct dsv41_rope_cfg;
+
+// The compressor state of a DeepSeek-V4 style compressed stream, as the graph sees it.
+struct dsv4_state_tensors {
+    ggml_tensor * kv;
+    ggml_tensor * score;
+};
+
+// Shared by the DeepSeek-V4 and V4.1 graphs, which run the same compressed stream machinery.
+float dsv4_rope_attn_factor(float freq_scale, float ext_factor);
+
+ggml_tensor * dsv4_view_2d(
+        ggml_context * ctx,
+        ggml_tensor  * t,
+        int64_t        ne0,
+        int64_t        ne1,
+        int64_t        i0);
+
+dsv4_state_tensors dsv4_build_state_restore(
+        ggml_context * ctx,
+        const llm_graph_input_dsv4::comp_input & inp,
+        const llama_dsv4_comp_state * state,
+        int32_t il);
+
+dsv4_state_tensors dsv4_build_state_snapshot(
+        ggml_context * ctx,
+        const llm_graph_input_dsv4::comp_input & inp,
+        const llama_dsv4_comp_state * state,
+        ggml_tensor * source_kv,
+        ggml_tensor * source_score,
+        int32_t il);
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/28068
 static inline ggml_tensor * build_gdn_l2_norm(ggml_context * ctx, ggml_tensor * x, float eps) {
@@ -1357,15 +1389,6 @@ struct llama_model_dots3note : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-// YaRN attention factor that cancels ggml's rope mscale (the DeepSeek-V4 reference applies none)
-static inline float dsv4_rope_attn_factor(float freq_scale, float ext_factor) {
-    if (ext_factor == 0.0f) {
-        return 1.0f;
-    }
-
-    return 1.0f / (1.0f + 0.1f*logf(1.0f/freq_scale));
-}
-
 struct llama_model_deepseek4 : public llama_model_base {
     llama_model_deepseek4(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -1388,17 +1411,9 @@ struct llama_model_deepseek4 : public llama_model_base {
         // mean over the hyper-connection streams: [n_embd, hc, n_tokens] -> [n_embd, n_tokens]
         ggml_tensor * build_hc_mean(ggml_tensor * x) const;
 
-        // all outputs of the hc mix builders:
-        //   build_hc_pre   - cur is the collapsed input, post / comb feed build_hc_post
-        //   build_hc_mixes - pre is the pre weights, post / comb feed build_hc_post
+        // all outputs of the hc mix builders: cur is the collapsed input, post / comb feed build_hc_post
         struct hc_pre {
             ggml_tensor * cur;
-            ggml_tensor * post;
-            ggml_tensor * comb;
-        };
-
-        struct hc_mixes {
-            ggml_tensor * pre;
             ggml_tensor * post;
             ggml_tensor * comb;
         };
@@ -1410,11 +1425,25 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * hc_base,
                 int il) const;
 
-        hc_mixes build_hc_mixes(
+        // derive the pre / post / comb weights without collapsing the stream
+        void build_hc_mixes(
+                ggml_tensor *  x,
+                ggml_tensor *  hc_fn,
+                ggml_tensor *  hc_scale,
+                ggml_tensor *  hc_base,
+                ggml_tensor ** pre,
+                ggml_tensor ** post,
+                ggml_tensor ** comb,
+                int il) const;
+
+        // returns the collapsed input and fills the post / comb weights
+        ggml_tensor * build_hc_pre(
                 ggml_tensor * x,
                 ggml_tensor * hc_fn,
                 ggml_tensor * hc_scale,
                 ggml_tensor * hc_base,
+                ggml_tensor ** post,
+                ggml_tensor ** comb,
                 int il) const;
 
         ggml_tensor * build_hc_post(
@@ -1459,9 +1488,11 @@ struct llama_model_deepseek4 : public llama_model_base {
                 ggml_tensor * state_read_idxs,
                 ggml_tensor * comp_pos,
                 ggml_tensor * norm,
+                int64_t ratio,
                 int64_t n_embd_head,
                 const char * name,
-                int il) const;
+                int il,
+                ggml_tensor ** pre_rope = nullptr) const;
 
         ggml_tensor * build_overlap_compressed_kv_from_state(
                 ggml_tensor * kv_state,
@@ -1569,53 +1600,93 @@ struct llama_model_xing4_0 : public llama_model_base {
 };
 
 
+// DeepSeek-V4.1. Same machinery as V4, minus the hash layers, the MTP block and the learned
+// hyper-connection head, plus the engram n-gram tables. See src/models/deepseek41.cpp.
 struct llama_model_deepseek41 : public llama_model_deepseek4 {
     llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return false; }
 
-    // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host (ggml has no int64 mul/xor/mod)
-    int engram_index(int il) const;
+    // engram hash constants, read from the file
+    // these live here rather than in hparams because the token map alone is half a megabyte
+    uint32_t engram_n_layer = 0;
+    uint32_t engram_pad_id  = 0;   // already through the token map, as the reference stores it
+    bool     engram_ple_dialect = false; // Unsloth's files: the PLE keys and one table of all engram layers
 
-    void engram_hash(int e, const llama_ubatch & ubatch, const std::vector<llama_token> & prev, std::vector<int32_t> & out) const;
+    std::vector<uint64_t> engram_multipliers; // [engram_n_layer][engram_max_ngram_size]
+    std::vector<uint64_t> engram_primes;      // [engram_n_layer][engram_max_ngram_size - 1][engram_n_head]
+    std::vector<uint64_t> engram_offsets;     // same layout as engram_primes
+    std::vector<int32_t>  engram_token_map;   // [n_vocab], folds case and accents together
+
+    // The shared stream layer roles live in hparams as dsv41_kv_source and friends, because the
+    // KV cache needs them to alias a reader's storage onto its source's. See load_arch_tensors.
+
+    // position of layer il in the engram constants, or -1 if that layer has no engram
+    int engram_index(int il) const;
 
     struct graph : public llama_model_deepseek4::graph {
         graph(const llm_graph_params & params);
         // helpers only (no graph built): base of graph_dsv41
         graph(const llm_graph_params & params, no_build) : llama_model_deepseek4::graph(params, no_build{}) {}
 
+        // gather the n-gram rows of layer il: [engram_key_length * n_hash_cols, n_tokens]
+        ggml_tensor * build_inp_engram(
+                const llama_model & model,
+                int il);
+
         ggml_tensor * build_engram(
-                const llama_model_deepseek41 & model,
+                const llama_model & model,
                 ggml_tensor * x,
-                ggml_tensor * rows,
+                ggml_tensor * emb,
                 ggml_tensor * keep,
                 int il) const;
 
-        ggml_tensor * build_attention41(
-                const llama_model_deepseek41 & model,
+        struct dsv41_rope_cfg rope_cfg(int il) const;
+
+        ggml_tensor * build_attention_tail(
+                const llama_model & model,
+                ggml_tensor * out,
+                ggml_tensor * inp_pos,
+                int64_t nt,
+                int il) const;
+
+        // which compressed positions this layer's queries attend to
+        ggml_tensor * build_indexer_top_k(
+                const llama_model & model,
+                llm_graph_input_dsv4 * inp_dsv4,
+                const llm_graph_input_dsv4::comp_input & inp_comp,
+                ggml_tensor * qr,
+                ggml_tensor * cur,
+                ggml_tensor * inp_pos,
+                int il) const;
+
+        // what an index source picked, kept for the layers that read it
+        struct comp_pick {
+            ggml_tensor * kq_mask  = nullptr; // the window and the picked compressed rows
+            int64_t       n_kv_max = 0;       // bound on the finite entries in a row of kq_mask
+        };
+
+        std::vector<comp_pick> comp_picks; // per layer, set by the index sources
+
+        // the views of a source layer's compressed K and index keys, built once and shared by the layers that read them:
+        // the scheduler copies a view to another device once per view, so a view per reader layer meant one copy of the
+        // whole compressed stream per reader (and per pipeline copy) on a device that does not hold the source
+        mutable std::vector<ggml_tensor *> comp_k_views; // per source layer
+        mutable std::vector<ggml_tensor *> idx_k_views;  // per index key owner
+
+        ggml_tensor * build_attention_v41(
+                const llama_model & model,
                 llm_graph_input_dsv4 * inp_dsv4,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
-                ggml_tensor * cand_pin,
-                int il);
-
-        std::vector<ggml_tensor *> topk_of; // top-k of each index source layer
-        std::vector<ggml_tensor *> comp_row_of; // [n_layer] new compressed rows of each kv source (for mirrors)
-        ggml_tensor * cand_sel    = nullptr; // candidate blocks of the candidate source layer
-        int64_t       cand_n_comp = 0;       // compressed rows the candidate source scored
-
-        // sparse path (LLAMA_DSV41_SPARSE=0 disables): fused indexer, FA bounded to window + top-k, decode gather
-        bool sparse = true;
-        // gather path, shared by layers with the same top-k: selected K rows per (storage layer, top-k source),
-        // the sorted top-k and the mask per top-k source (one input copy per split)
-        std::map<std::pair<int32_t, int32_t>, ggml_tensor *> gather_k_of;
-        std::map<int32_t, ggml_tensor *> gather_sel_of;
-        std::map<int32_t, ggml_tensor *> gather_mask_of;
+                int il,
+                bool kv_only = false);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
 
 struct llama_model_deepseek2ocr : public llama_model_base {
     llama_model_deepseek2ocr(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -1687,7 +1758,6 @@ struct llama_model_dflash : public llama_model_base {
     enum backbone_type {
         BACKBONE_BASE,
         BACKBONE_DSV4,
-        BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
     };
 
@@ -1782,18 +1852,23 @@ struct llama_model_nemochonk : public llama_model_base {
     using llama_model_base::llama_model_base;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 48; }
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+        ggml_tensor * build_trunk_ab(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mqa_slice(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t tok_off, int64_t tok_count);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_mask_slice(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t tok_off, int64_t tok_count, ggml_tensor * k_idxs_s);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_gdp_slice(llm_graph_input_rs * inp, ggml_tensor * x, int il, int64_t tok_count, bool is_A, bool is_B, ggml_tensor * qkv_tail_in, ggml_tensor * state_in, ggml_tensor ** qkv_tail_out, ggml_tensor ** state_out);
     };
 };
 
@@ -3299,15 +3374,13 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+        // self-attention over the cells the QSA selection keeps
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
                     ggml_tensor * sel,
-                    ggml_tensor * sel_rows,
-                        int64_t   n_sel,
                           float   kq_scale,
                             int   il);
 
@@ -3325,7 +3398,6 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                    ggml_tensor ** sel_rows,
                             int   il);
 
         ggml_tensor * build_qsa_sel_no_mem(
@@ -3339,7 +3411,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * pooled,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                    ggml_tensor ** sel_rows,
+                    ggml_tensor * member_rows,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
@@ -3367,7 +3439,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                           bool   cont_tail = true);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);

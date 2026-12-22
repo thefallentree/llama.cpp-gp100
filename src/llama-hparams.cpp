@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 
 void llama_hparams::set_swa_pattern(uint32_t n_pattern, bool dense_first) {
     if (dense_first) {
@@ -278,7 +279,8 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        static const bool rect_gdp = getenv("LLAMA_NEMOCHONK_RECT_GDP") == nullptr || atoi(getenv("LLAMA_NEMOCHONK_RECT_GDP")) != 0;
+        return rect_gdp ? (ssm_d_state * ssm_d_inner) : (ssm_d_state * ssm_d_state * ssm_n_group);
     }
 
     // corresponds to Mamba's ssm_states size

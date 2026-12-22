@@ -877,8 +877,6 @@ def test_completion_checkpoint_hybrid_swa():
     assert actual["timings"]["cache_n"] == len(prefix) + len(first["tokens"]) - 1
     assert actual["timings"]["prompt_n"] == len(suffix) + 1
     assert_same_output(actual, expected)
-
-
 # the prompt cache has to be consulted even when the selected slot already holds a usable prefix, and even when the slot was picked by id
 # ref: https://github.com/ggml-org/llama.cpp/issues/28139
 # ref: https://github.com/ggml-org/llama.cpp/issues/28276
@@ -944,3 +942,38 @@ def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     n_reuse, n_cached = completion_cached(PROMPT_LONG, id_slot=1)
     assert n_cached == n_cold - n_reuse
     assert n_reuse < n_cold - n_short
+
+
+@pytest.mark.parametrize("n_predict,n_expected", [
+    (64, 16),   # asks for more than the bound
+    (-1, 16),   # asks for no limit
+    (8, 8),     # below the bound: unchanged
+])
+def test_completion_n_predict_max(n_predict: int, n_expected: int):
+    global server
+    server.n_predict = None
+    server.n_predict_max = 16
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "n_predict": n_predict,
+        "prompt": "I believe the meaning of life is",
+        "ignore_eos": True,
+    })
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == n_expected
+    assert res.body["stop_type"] == "limit"
+
+
+@pytest.mark.parametrize("max_tokens_key", ["max_tokens", "max_completion_tokens"])
+def test_chat_completion_n_predict_max(max_tokens_key: str):
+    global server
+    server.n_predict_max = 16
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        max_tokens_key: 64,
+        "messages": [{"role": "user", "content": "Tell me a long story"}],
+        "ignore_eos": True,
+    })
+    assert res.status_code == 200
+    assert res.body["usage"]["completion_tokens"] == 16
+    assert res.body["choices"][0]["finish_reason"] == "length"

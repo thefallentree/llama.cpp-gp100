@@ -1,4 +1,6 @@
 #include "server-connect.h"
+#include "server-pp.h"
+#include "server-spmd.h"
 #include "server-context.h"
 #include "server-http.h"
 #include "server-models.h"
@@ -724,7 +726,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     }
 
     server_connect connect_proc;
-    if (!server_on_listening(ctx_http, params, connect_proc)) {
+    if (!pp_is_worker_env() && !spmd_is_worker_env() && !server_on_listening(ctx_http, params, connect_proc)) {
         ctx_http.stop();
         ctx_http.join();
         clean_up();
@@ -925,7 +927,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     server_connect connect_proc;
-    if (!server_on_listening(ctx_http, params, connect_proc)) {
+    if (!pp_is_worker_env() && !spmd_is_worker_env() && !server_on_listening(ctx_http, params, connect_proc)) {
         ctx_http.stop();
         ctx_http.join();
         clean_up();

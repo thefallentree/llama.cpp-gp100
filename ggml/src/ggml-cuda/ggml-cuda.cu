@@ -30,6 +30,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-cuda/fn-nemochonk.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -37,6 +38,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/k3-ibverbs.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmid-mxfp4-sm60.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmvq-kquant-sm60.cuh"
@@ -1877,8 +1879,11 @@ struct ggml_backend_cuda_buffer_context {
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_mem_trace("buffer free", buffer->size, ((ggml_backend_cuda_buffer_context *) buffer->context)->device);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
-    ggml_cuda_fn_planes_release(ctx->dev_ptr, buffer->size);
-    ggml_cuda_expert_cache_release(ctx->dev_ptr, buffer->size);
+    if (ctx && ctx->dev_ptr != nullptr && buffer->size > 0) {
+        ggml_cuda_fn_planes_release(ctx->dev_ptr, buffer->size);
+        ggml_cuda_pmx4_release(ctx->dev_ptr, buffer->size);
+        ggml_cuda_expert_cache_release(ctx->dev_ptr, buffer->size);
+    }
     delete ctx;
 }
 
@@ -4612,6 +4617,7 @@ static void ggml_cuda_invalidate_caches_for_node(ggml_backend_cuda_context * cud
     if (!skip_a16) {
         cuda_ctx->a16_cache_invalidate_overlap(n->data, nbytes);
     }
+    ggml_cuda_fn_act_invalidate(*cuda_ctx, n->data, nbytes);
     cuda_ctx->f16_src1_cache_invalidate_overlap(n->data, nbytes);
     cuda_ctx->q8_cache_invalidate_overlap(n->data, nbytes);
     if (n->op == GGML_OP_CPY && n->src[1] != nullptr) {
@@ -4619,6 +4625,7 @@ static void ggml_cuda_invalidate_caches_for_node(ggml_backend_cuda_context * cud
         if (!skip_a16) {
             cuda_ctx->a16_cache_invalidate_overlap(n->src[1]->data, db);
         }
+        ggml_cuda_fn_act_invalidate(*cuda_ctx, n->src[1]->data, db);
         cuda_ctx->f16_src1_cache_invalidate_overlap(n->src[1]->data, db);
         cuda_ctx->q8_cache_invalidate_overlap(n->src[1]->data, db);
     } else if (n->op == GGML_OP_SET_ROWS && n->src[2] != nullptr) {
@@ -4626,6 +4633,7 @@ static void ggml_cuda_invalidate_caches_for_node(ggml_backend_cuda_context * cud
         if (!skip_a16) {
             cuda_ctx->a16_cache_invalidate_overlap(n->src[2]->data, db);
         }
+        ggml_cuda_fn_act_invalidate(*cuda_ctx, n->src[2]->data, db);
         cuda_ctx->f16_src1_cache_invalidate_overlap(n->src[2]->data, db);
         cuda_ctx->q8_cache_invalidate_overlap(n->src[2]->data, db);
     }
@@ -4794,9 +4802,9 @@ static bool k3_sg_wait_needed_at(
             ++add_seen;
         }
     } else if (op == GGML_OP_MUL_MAT_ID) {
-        // Cover shared_expert (6 compute ops), gate+bias+up+bias+GLU (5), relu_sqr (6), add_id (2).
+        // Cover shared_expert (6), gate+bias+up+bias+GLU (5), relu_sqr (6), add_id (2), and PMX4_WRED (1 MUL + <=15 ADD + <=15 VIEW).
         int compute_seen = 0;
-        for (int j = i + 1; j < cgraph->n_nodes && j <= i + 16 && compute_seen < 5; ++j) {
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + 32 && compute_seen < 16; ++j) {
             const ggml_tensor * next = cgraph->nodes[j];
             if (next == nullptr || ggml_cuda_is_view_or_noop(next) || (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                 continue;
@@ -4981,6 +4989,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             tag = "FUSED_MMID_GLU_SHARED";
         } else if (last->op == GGML_OP_GLU) {
             tag = (first->op == GGML_OP_MUL_MAT_ID) ? "FUSED_MMID_GLU" : "FUSED_MM_GLU";
+        } else if (first->op == GGML_OP_MUL_MAT_ID && skip >= 2 && last->op == GGML_OP_ADD &&
+                   cg->nodes[start_i + 1]->op == GGML_OP_MUL) {
+            tag = "FUSED_PMX4_WRED";
         } else if ((first->op == GGML_OP_MUL_MAT || first->op == GGML_OP_MUL_MAT_ID) &&
                    (last->op == GGML_OP_ADD || last->op == GGML_OP_ADD_ID)) {
             tag = (first->op == GGML_OP_MUL_MAT_ID) ? "FUSED_MMID_ADD" : "FUSED_MM_ADD";
@@ -5239,6 +5250,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node == concurrent_event->join_node) {
                         cuda_ctx->curr_stream_no = 0;
                         cuda_ctx->q8_cache_clear();
+                        ggml_cuda_fn_act_clear(*cuda_ctx);
                         for (int i = 1; i <= concurrent_event->n_streams; ++i) {
                             // Wait on join events of forked streams in the main stream
                             CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
@@ -5281,6 +5293,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (cuda_ctx->q8_cache_valid) {
                         cuda_ctx->q8_cache_clear();
                     }
+                    ggml_cuda_fn_act_clear(*cuda_ctx);
                     k3_sg_ov_join(cuda_ctx, k3_ov);
                 }
 
@@ -5337,6 +5350,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 ggml_cuda_a16_cache_take_produced(*cuda_ctx);
+                ggml_cuda_fn_act_clear_just_produced(*cuda_ctx);
 
                 if (nodes_to_skip == GGML_CUDA_FUSE_DEFERRED) {
                     continue;
@@ -5465,6 +5479,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     for (int j = i; j <= i + nodes_to_skip; ++j) {
                         ggml_cuda_invalidate_caches_for_node(cuda_ctx, cgraph->nodes[j], /*skip_a16 =*/ a16_produced);
                     }
+                    ggml_cuda_fn_act_clear_just_produced(*cuda_ctx);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -5792,6 +5807,20 @@ static void ggml_cuda_node_time_maybe_print(int device) {
     }
 }
 
+
+static void ggml_cuda_prepare_planar_cgraph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool allow_reorder) {
+    if (!cuda_ctx || !cgraph) {
+        return;
+    }
+    if (cgraph->uid == 0 || cuda_ctx->fn_planes_seen(cgraph->uid)) {
+        ggml_cuda_fn_planes_optimize(*cuda_ctx, cgraph);
+        ggml_cuda_pmx4_optimize(*cuda_ctx, cgraph);
+    }
+    if (allow_reorder) {
+        ggml_cuda_fn_reorder(cgraph);
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -5800,9 +5829,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_mem_checkpoint(cuda_ctx->device, "before graph_compute", "");
     ggml_cuda_in_flush(*cuda_ctx);
     FN_PROF_T(t_gc0);
+    ggml_cuda_prepare_planar_cgraph(cuda_ctx, cgraph, false);
 
     // The sm_60 activation cache keys on a tensor pointer a later graph may reuse.
     cuda_ctx->a16_cache_clear();
+    ggml_cuda_fn_act_clear(*cuda_ctx);
     cuda_ctx->f16_src1_cache_clear();
     cuda_ctx->q8_cache_clear();
     if (!cuda_ctx->window_active) {
@@ -6047,6 +6078,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
     cuda_ctx->a16_cache_clear();
+    ggml_cuda_fn_act_clear(*cuda_ctx);
     cuda_ctx->f16_src1_cache_clear();
     cuda_ctx->q8_cache_clear();
     cuda_ctx->f16_src1_cache_clear();
@@ -6090,9 +6122,8 @@ static bool ggml_cuda_graph_opt_enabled() {
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
-    ggml_cuda_fn_planes_optimize(*cuda_ctx, cgraph);
+    ggml_cuda_prepare_planar_cgraph(cuda_ctx, cgraph, true);
     ggml_cuda_moe_host_reorder(cgraph);
-    ggml_cuda_fn_reorder(cgraph);
     ggml_cuda_internal_async_reorder(cgraph);
 
     if (!ggml_cuda_fusion_disabled()) {
@@ -7950,12 +7981,14 @@ static void k3_par_worker_main(ggml_backend_cuda_comm_context * comm_ctx) {
             auto * ctx1 = comm_ctx->par_ctx1;
             ggml_cuda_set_device(ctx1->device);
             ctx1->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
             ggml_cuda_graph_evaluate_and_capture(ctx1, comm_ctx->par_cg1, false, false, nullptr);
             ctx1->convert_scratch_clear();
             ctx1->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
@@ -8274,28 +8307,37 @@ static bool ggml_backend_cuda_comm_k3_eval_eager_pair_ex(
     auto * ctx0 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[0]->context);
     auto * ctx1 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[1]->context);
 
+    ggml_cuda_set_device(ctx0->device);
+    ggml_cuda_prepare_planar_cgraph(ctx0, cg0, true);
+    ggml_cuda_set_device(ctx1->device);
+    ggml_cuda_prepare_planar_cgraph(ctx1, cg1, true);
+
     auto eval_pair_raw = [&](ggml_cgraph * a0, ggml_cgraph * a1) {
         if (!k3_par_eager_enabled() || ggml_cuda_op_profile_level() > 0) {
             ggml_cuda_set_device(ctx0->device);
             ctx0->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx0);
             ctx0->f16_src1_cache_clear();
             ctx0->q8_cache_clear();
             ctx0->gdn_rep_gather_clear();
             ggml_cuda_graph_evaluate_and_capture(ctx0, a0, false, false, nullptr);
             ctx0->convert_scratch_clear();
             ctx0->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx0);
             ctx0->f16_src1_cache_clear();
             ctx0->q8_cache_clear();
             ctx0->gdn_rep_gather_clear();
 
             ggml_cuda_set_device(ctx1->device);
             ctx1->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
             ggml_cuda_graph_evaluate_and_capture(ctx1, a1, false, false, nullptr);
             ctx1->convert_scratch_clear();
             ctx1->a16_cache_clear();
+            ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
@@ -8314,12 +8356,14 @@ static bool ggml_backend_cuda_comm_k3_eval_eager_pair_ex(
         }
         ggml_cuda_set_device(ctx0->device);
         ctx0->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx0);
         ctx0->f16_src1_cache_clear();
         ctx0->q8_cache_clear();
         ctx0->gdn_rep_gather_clear();
         ggml_cuda_graph_evaluate_and_capture(ctx0, a0, false, false, nullptr);
         ctx0->convert_scratch_clear();
         ctx0->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx0);
         ctx0->f16_src1_cache_clear();
         ctx0->q8_cache_clear();
         ctx0->gdn_rep_gather_clear();
@@ -8659,6 +8703,12 @@ static bool ggml_backend_cuda_comm_k3_sg_eval_eager(
     }
     auto * ctx0 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[0]->context);
     auto * ctx1 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[1]->context);
+    for (size_t i = 0; i < n_sg; ++i) {
+        ggml_cuda_set_device(ctx0->device);
+        ggml_cuda_prepare_planar_cgraph(ctx0, cgraphs0[i], true);
+        ggml_cuda_set_device(ctx1->device);
+        ggml_cuda_prepare_planar_cgraph(ctx1, cgraphs1[i], true);
+    }
     const bool use_par_eager = k3_par_eager_enabled();
     for (size_t i = 0; i < n_sg; ++i) {
         if (use_par_eager) {
@@ -9018,6 +9068,14 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
     (void) k3_p2p_idx_ensure_init(comm_ctx, ctx0, ctx1);
     int p2p_idx_slot = 0;
 
+    // Repack planar dense/PMX4 weights and pre-allocate activation slots strictly BEFORE graph capture begins.
+    for (size_t i = 0; i < n_sg; ++i) {
+        ggml_cuda_set_device(ctx0->device);
+        ggml_cuda_prepare_planar_cgraph(ctx0, cgraphs0[i], true);
+        ggml_cuda_set_device(ctx1->device);
+        ggml_cuda_prepare_planar_cgraph(ctx1, cgraphs1[i], true);
+    }
+
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_lock);
         ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
@@ -9043,11 +9101,13 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
     for (size_t i = 0; i < n_sg; ++i) {
         ggml_cuda_set_device(ctx0->device);
         ctx0->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx0);
         ctx0->f16_src1_cache_clear();
         ctx0->q8_cache_clear();
         ctx0->gdn_rep_gather_clear();
         ggml_cuda_set_device(ctx1->device);
         ctx1->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx1);
         ctx1->f16_src1_cache_clear();
         ctx1->q8_cache_clear();
         ctx1->gdn_rep_gather_clear();
@@ -9066,6 +9126,7 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
         ggml_cuda_set_device(ctx0->device);
         ctx0->convert_scratch_clear();
         ctx0->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx0);
         ctx0->f16_src1_cache_clear();
         ctx0->q8_cache_clear();
         ctx0->gdn_rep_gather_clear();
@@ -9073,6 +9134,7 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
         ggml_cuda_set_device(ctx1->device);
         ctx1->convert_scratch_clear();
         ctx1->a16_cache_clear();
+        ggml_cuda_fn_act_clear(*ctx1);
         ctx1->f16_src1_cache_clear();
         ctx1->q8_cache_clear();
         ctx1->gdn_rep_gather_clear();
@@ -9437,6 +9499,12 @@ static bool ggml_backend_cuda_comm_tp2_sg_eval_eager(
     }
     auto * ctx0 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[0]->context);
     auto * ctx1 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[1]->context);
+    for (size_t i = 0; i < n_sg; ++i) {
+        ggml_cuda_set_device(ctx0->device);
+        ggml_cuda_prepare_planar_cgraph(ctx0, cgraphs0[i], true);
+        ggml_cuda_set_device(ctx1->device);
+        ggml_cuda_prepare_planar_cgraph(ctx1, cgraphs1[i], true);
+    }
     const bool use_par_eager = k3_par_eager_enabled();
     for (size_t i = 0; i < n_sg; ++i) {
         if (use_par_eager) {
@@ -9527,6 +9595,13 @@ static bool ggml_backend_cuda_comm_tp2_sg_capture_launch(
     }
     auto * ctx0 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[0]->context);
     auto * ctx1 = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[1]->context);
+
+    for (size_t i = 0; i < n_sg; ++i) {
+        ggml_cuda_set_device(ctx0->device);
+        ggml_cuda_prepare_planar_cgraph(ctx0, cgraphs0[i], true);
+        ggml_cuda_set_device(ctx1->device);
+        ggml_cuda_prepare_planar_cgraph(ctx1, cgraphs1[i], true);
+    }
 
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_lock);

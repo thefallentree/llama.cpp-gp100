@@ -338,6 +338,11 @@ private:
                           llm_graph_type   gtype,
                     ggml_backend_sched_t   sched) const;
 
+    llm_graph_params & graph_params_reuse(
+                      const llama_ubatch & ubatch,
+            const llama_memory_context_i * mctx,
+                          llm_graph_type   gtype);
+
     llm_graph_cb graph_get_cb(ggml_backend_sched_t sched) const;
 
     // parameters defining the backend scheduler instance
@@ -475,6 +480,7 @@ private:
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 
     std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
+    uint32_t             output_ids_dirty_end = 0; // high-water mark of written entries in output_ids
 
     struct swap_info {
         uint32_t i0;
@@ -539,6 +545,21 @@ private:
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 
+    using cpu_set_threadpool_fn_t   = void (*)(ggml_backend_t, ggml_threadpool_t);
+    using cpu_threadpool_pause_fn_t = void (*)(ggml_threadpool_t);
+    cpu_set_threadpool_fn_t   cpu_set_threadpool_fn   = nullptr;
+    cpu_threadpool_pause_fn_t cpu_threadpool_pause_fn = nullptr;
+    int32_t                   last_graph_n_threads    = -1;
+    ggml_threadpool_t         last_graph_tp           = nullptr;
+    bool                      last_graph_tp_set       = false;
+
+    using cuda_topk_launch_pinned_fn_t = bool (*)(ggml_backend_t, const ggml_tensor *, int, int, int);
+    using cuda_topk_read_fn_t          = bool (*)(ggml_backend_t, int, int, int32_t *, float *, int32_t *);
+    ggml_backend_reg_t           cuda_topk_reg             = nullptr;
+    cuda_topk_launch_pinned_fn_t cuda_topk_launch_pinned   = nullptr;
+    cuda_topk_read_fn_t          cuda_topk_read            = nullptr;
+    bool                         ctx_needs_host_input_sync = false;
+
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
@@ -568,6 +589,45 @@ private:
     int      gf_slot_cur   = -1; // slot holding the most recently computed graph (-1 = main scheduler)
     uint64_t gf_slot_clock = 0;
 
+    llm_graph_params gf_params_scratch;
+    bool             gf_params_scratch_dirty = true;
+    bool             ctx_has_recr_layers     = false;
+    bool             has_layer_inp_enabled   = false;
+
+    // Optional per-step microsecond breakdown for MTP draft context (LLAMA_MTP_STEP_TRACE=1, default 0).
+    struct mtp_step_trace_state {
+        uint64_t calls             = 0;
+        uint64_t hits              = 0;
+        uint64_t misses            = 0;
+        uint64_t tok1_calls        = 0;
+        uint64_t sum_splits        = 0;
+        int64_t  sum_balloc_us     = 0;
+        int64_t  sum_pre_us        = 0;
+        int64_t  sum_mem_init_us   = 0;
+        int64_t  sum_gfind_us      = 0;
+        int64_t  sum_gbuild_us     = 0;
+        int64_t  sum_sched_alloc_us = 0;
+        int64_t  sum_set_inp_us    = 0;
+        int64_t  sum_compute_us    = 0;
+        int64_t  sum_out_us        = 0;
+        int64_t  sum_post_us       = 0;
+        int64_t  sum_tot_us        = 0;
+        int64_t  sum_tok1_tot_us   = 0;
+        int64_t  sum_tok1_comp_us  = 0;
+        int64_t  sum_tok1_post_us  = 0;
+
+        // Per-decode scratch populated by process_ubatch() / decode().
+        int64_t  cur_mctx_apply_us  = 0;
+        int64_t  cur_gfind_us       = 0;
+        int64_t  cur_gbuild_us      = 0;
+        int64_t  cur_sched_alloc_us = 0;
+        int64_t  cur_set_inp_us     = 0;
+        int64_t  cur_compute_us     = 0;
+        int64_t  cur_out_us         = 0;
+        int32_t  cur_splits         = 0;
+        bool     cur_hit            = false;
+    };
+    mtp_step_trace_state mtp_trace;
     ggml_backend_sched_t sched_active() const;
 
     void gf_slots_invalidate();
@@ -700,6 +760,9 @@ private:
     bool            write_h_nextn_cur = false;
     llama_context * state_src_cur     = nullptr;
     ggml_backend_t  state_backend_cur = nullptr;
+
+    // true when all backend work submitted through this context has been synchronized
+    bool is_synced = true;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;

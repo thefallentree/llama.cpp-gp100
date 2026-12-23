@@ -3,8 +3,22 @@
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "fn-nemochonk.cuh"
 #include "ggml-common.h"
 #include "mmvq-f16-sm60.cuh"
+
+static __device__ __forceinline__ uint2 hc_pack_fn_half4(const float4 v, const float s) {
+#if defined(FP16_AVAILABLE)
+    const half2 h0 = __halves2half2(__float2half_rn(v.x * s), __float2half_rn(v.y * s));
+    const half2 h1 = __halves2half2(__float2half_rn(v.z * s), __float2half_rn(v.w * s));
+    return make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
+                      *reinterpret_cast<const uint32_t *>(&h1));
+#else
+    GGML_UNUSED_VARS(v, s);
+    NO_DEVICE_CODE;
+    return make_uint2(0, 0);
+#endif
+}
 
 
 static constexpr int DSV4_HC = 4;
@@ -1545,14 +1559,15 @@ struct nemochonk_hc_q8_1_dst {
 template <typename W_T, int MAX_PASSES, bool do_convert>
 static __global__ void __launch_bounds__(256)
 nemochonk_hc_read_norm_k3_m1_vec4(
-        const W_T *   w_ptr,
-        const float * streams,
-        const float * norm_ptr,
-        float *       dst,
-        int64_t       n_embd,
-        int64_t       norm_s1,
-        float         eps,
-        nemochonk_hc_q8_1_dst q8_dst) {
+        const W_T *                w_ptr,
+        const float *              streams,
+        const float *              norm_ptr,
+        float *                    dst,
+        int64_t                    n_embd,
+        int64_t                    norm_s1,
+        float                      eps,
+        nemochonk_hc_q8_1_dst      q8_dst,
+        const ggml_cuda_fn_act_dst fn_dst = {}) {
     ggml_cuda_pdl_lc();
 
     const int64_t tok     = blockIdx.x;
@@ -1568,6 +1583,7 @@ nemochonk_hc_read_norm_k3_m1_vec4(
 
     __shared__ float4 tile[8][96];
     __shared__ float  s_sum[8];
+    __shared__ float  s_amax[8];
 
     const float4 * x4 = reinterpret_cast<const float4 *>(streams + tok * n_embd * 3);
     const float4 * n4 = reinterpret_cast<const float4 *>(norm_ptr + tok * norm_s1);
@@ -1623,9 +1639,12 @@ nemochonk_hc_read_norm_k3_m1_vec4(
     block_q8_1 * q8c = nullptr;
     if constexpr (do_convert) {
         q8c = q8_dst.data + tok * q8_dst.stride_row;
+        GGML_UNUSED(fn_dst);
     } else {
         GGML_UNUSED(q8_dst);
     }
+
+    float fn_amax = 0.0f;
 
     #pragma unroll
     for (int p = 0; p < MAX_PASSES; ++p) {
@@ -1658,6 +1677,9 @@ nemochonk_hc_read_norm_k3_m1_vec4(
                 if ((lane & 7) == 0) {
                     b->ds = make_half2(d, d * sum);
                 }
+            } else if (fn_dst.X != nullptr) {
+                xs[p]   = r;
+                fn_amax = fmaxf(fn_amax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
             }
         }
     }
@@ -1673,6 +1695,39 @@ nemochonk_hc_read_norm_k3_m1_vec4(
             }
             b->ds = make_half2(0.0f, 0.0f);
         }
+    } else if (fn_dst.X != nullptr) {
+#if defined(FP16_AVAILABLE)
+        fn_amax = warp_reduce_max<32>(fn_amax);
+        if (lane == 0) {
+            s_amax[warp_id] = fn_amax;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            float mv = (lane < 8) ? s_amax[lane] : 0.0f;
+            mv = warp_reduce_max<32>(mv);
+            if (lane == 0) {
+                s_amax[0] = mv;
+            }
+        }
+        __syncthreads();
+        const float mv   = s_amax[0];
+        const float gain = ggml_cuda_fn_gain((int) n_embd);
+        const float s    = mv > 0.0f ? gain / mv : 0.0f;
+        uint2 * X4 = reinterpret_cast<uint2 *>(fn_dst.X + tok * n_embd);
+        #pragma unroll
+        for (int p = 0; p < MAX_PASSES; ++p) {
+            const int64_t c_base = ((int64_t) p * 8 + warp_id) * 128;
+            if (c_base < n_embd) {
+                const int64_t c4 = (c_base >> 2) + lane;
+                X4[c4] = hc_pack_fn_half4(xs[p], s);
+            }
+        }
+        if (tid == 0) {
+            fn_dst.xs[tok] = mv > 0.0f ? mv / gain : 0.0f;
+        }
+#else
+        GGML_UNUSED(s_amax);
+#endif
     }
 }
 
@@ -1855,12 +1910,13 @@ static void nemochonk_hc_read_norm_launch(
         q8_dst.data       = (block_q8_1 *) scratch->data;
         q8_dst.stride_row = GGML_PAD(n_embd, MATRIX_ROW_PADDING) / QK8_1;
         if (n_tokens * q8_dst.stride_row * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            const ggml_cuda_fn_act_dst no_fn = {};
             if (n_embd <= 3072) {
                 ggml_cuda_kernel_launch(nemochonk_hc_read_norm_k3_m1_vec4<W_T, 3, true>, launch_params,
-                        w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, q8_dst);
+                        w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, q8_dst, no_fn);
             } else {
                 ggml_cuda_kernel_launch(nemochonk_hc_read_norm_k3_m1_vec4<W_T, 4, true>, launch_params,
-                        w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, q8_dst);
+                        w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, q8_dst, no_fn);
             }
             ctx.convert_scratch_set(scratch, n_tokens, GGML_TYPE_Q8_1);
             return;
@@ -1869,12 +1925,18 @@ static void nemochonk_hc_read_norm_launch(
 
     const nemochonk_hc_q8_1_dst no_q8 = { nullptr, 0 };
     if (vec4_ok) {
+        ggml_cuda_fn_act_dst fn_dst = {};
+        if (n_tokens <= FN_MAX_T && ggml_cuda_fn_act_producer_fuse_enabled()) {
+            ggml_cuda_fn_act_try_reserve(
+                    ctx, mul_node, dst_d, n_embd, n_tokens,
+                    (int64_t) (mul_node->nb[1] / sizeof(float)), fn_dst.X, fn_dst.xs);
+        }
         if (n_embd <= 3072) {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_k3_m1_vec4<W_T, 3, false>, launch_params,
-                    w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, no_q8);
+                    w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, no_q8, fn_dst);
         } else {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_k3_m1_vec4<W_T, 4, false>, launch_params,
-                    w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, no_q8);
+                    w_d, x_d, n_d, dst_d, n_embd, norm_s1, eps, no_q8, fn_dst);
         }
         return;
     }
@@ -1958,20 +2020,22 @@ static __device__ __forceinline__ void nemochonk_hc_zero_q8_1_pad(
 template <typename W_T, int MAX_PASSES, bool do_convert>
 static __global__ void __launch_bounds__(256)
 nemochonk_hc_read_norm_dual_k3_m1_vec4(
-        const W_T *   w_a_ptr,
-        const W_T *   w_b_ptr,
-        const float * streams,
-        const float * norm_a_ptr,
-        const float * norm_b_ptr,
-        float *       dst_a,
-        float *       dst_b,
-        int64_t       n_embd,
-        int64_t       norm_a_s1,
-        int64_t       norm_b_s1,
-        float         eps_a,
-        float         eps_b,
-        nemochonk_hc_q8_1_dst q8_dst_a,
-        nemochonk_hc_q8_1_dst q8_dst_b) {
+        const W_T *                w_a_ptr,
+        const W_T *                w_b_ptr,
+        const float *              streams,
+        const float *              norm_a_ptr,
+        const float *              norm_b_ptr,
+        float *                    dst_a,
+        float *                    dst_b,
+        int64_t                    n_embd,
+        int64_t                    norm_a_s1,
+        int64_t                    norm_b_s1,
+        float                      eps_a,
+        float                      eps_b,
+        nemochonk_hc_q8_1_dst      q8_dst_a,
+        nemochonk_hc_q8_1_dst      q8_dst_b,
+        const ggml_cuda_fn_act_dst fn_dst_a = {},
+        const ggml_cuda_fn_act_dst fn_dst_b = {}) {
     ggml_cuda_pdl_lc();
 
     const int64_t tok     = blockIdx.x;
@@ -1991,6 +2055,8 @@ nemochonk_hc_read_norm_dual_k3_m1_vec4(
     __shared__ float4 tile[8][96];
     __shared__ float  s_sum_a[8];
     __shared__ float  s_sum_b[8];
+    __shared__ float  s_amax_a[8];
+    __shared__ float  s_amax_b[8];
 
     const float4 * x4  = reinterpret_cast<const float4 *>(streams + tok * n_embd * 3);
     const float4 * na4 = reinterpret_cast<const float4 *>(norm_a_ptr + tok * norm_a_s1);
@@ -2065,10 +2131,14 @@ nemochonk_hc_read_norm_dual_k3_m1_vec4(
     if constexpr (do_convert) {
         q8a = q8_dst_a.data ? (q8_dst_a.data + tok * q8_dst_a.stride_row) : nullptr;
         q8b = q8_dst_b.data ? (q8_dst_b.data + tok * q8_dst_b.stride_row) : nullptr;
+        GGML_UNUSED_VARS(fn_dst_a, fn_dst_b);
     } else {
         GGML_UNUSED(q8_dst_a);
         GGML_UNUSED(q8_dst_b);
     }
+
+    float fn_amax_a = 0.0f;
+    float fn_amax_b = 0.0f;
 
     #pragma unroll
     for (int p = 0; p < MAX_PASSES; ++p) {
@@ -2099,6 +2169,15 @@ nemochonk_hc_read_norm_dual_k3_m1_vec4(
                 if (q8b != nullptr) {
                     nemochonk_hc_store_q8_1_vec4(rb, q8b, c_base, lane);
                 }
+            } else {
+                if (fn_dst_a.X != nullptr) {
+                    xs_a[p]   = ra;
+                    fn_amax_a = fmaxf(fn_amax_a, fmaxf(fmaxf(fabsf(ra.x), fabsf(ra.y)), fmaxf(fabsf(ra.z), fabsf(ra.w))));
+                }
+                if (fn_dst_b.X != nullptr) {
+                    xs_b[p]   = rb;
+                    fn_amax_b = fmaxf(fn_amax_b, fmaxf(fmaxf(fabsf(rb.x), fabsf(rb.y)), fmaxf(fabsf(rb.z), fabsf(rb.w))));
+                }
             }
         }
     }
@@ -2110,6 +2189,74 @@ nemochonk_hc_read_norm_dual_k3_m1_vec4(
         if (q8b != nullptr) {
             nemochonk_hc_zero_q8_1_pad(q8b, n_embd, tid);
         }
+    } else if (fn_dst_a.X != nullptr || fn_dst_b.X != nullptr) {
+#if defined(FP16_AVAILABLE)
+        if (fn_dst_a.X != nullptr) {
+            fn_amax_a = warp_reduce_max<32>(fn_amax_a);
+            if (lane == 0) {
+                s_amax_a[warp_id] = fn_amax_a;
+            }
+        }
+        if (fn_dst_b.X != nullptr) {
+            fn_amax_b = warp_reduce_max<32>(fn_amax_b);
+            if (lane == 0) {
+                s_amax_b[warp_id] = fn_amax_b;
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            if (fn_dst_a.X != nullptr) {
+                float ma_v = (lane < 8) ? s_amax_a[lane] : 0.0f;
+                ma_v = warp_reduce_max<32>(ma_v);
+                if (lane == 0) {
+                    s_amax_a[0] = ma_v;
+                }
+            }
+            if (fn_dst_b.X != nullptr) {
+                float mb_v = (lane < 8) ? s_amax_b[lane] : 0.0f;
+                mb_v = warp_reduce_max<32>(mb_v);
+                if (lane == 0) {
+                    s_amax_b[0] = mb_v;
+                }
+            }
+        }
+        __syncthreads();
+        const float gain = ggml_cuda_fn_gain((int) n_embd);
+        if (fn_dst_a.X != nullptr) {
+            const float ma_v = s_amax_a[0];
+            const float sa   = ma_v > 0.0f ? gain / ma_v : 0.0f;
+            uint2 * Xa4 = reinterpret_cast<uint2 *>(fn_dst_a.X + tok * n_embd);
+            #pragma unroll
+            for (int p = 0; p < MAX_PASSES; ++p) {
+                const int64_t c_base = ((int64_t) p * 8 + warp_id) * 128;
+                if (c_base < n_embd) {
+                    const int64_t c4 = (c_base >> 2) + lane;
+                    Xa4[c4] = hc_pack_fn_half4(xs_a[p], sa);
+                }
+            }
+            if (tid == 0) {
+                fn_dst_a.xs[tok] = ma_v > 0.0f ? ma_v / gain : 0.0f;
+            }
+        }
+        if (fn_dst_b.X != nullptr) {
+            const float mb_v = s_amax_b[0];
+            const float sb   = mb_v > 0.0f ? gain / mb_v : 0.0f;
+            uint2 * Xb4 = reinterpret_cast<uint2 *>(fn_dst_b.X + tok * n_embd);
+            #pragma unroll
+            for (int p = 0; p < MAX_PASSES; ++p) {
+                const int64_t c_base = ((int64_t) p * 8 + warp_id) * 128;
+                if (c_base < n_embd) {
+                    const int64_t c4 = (c_base >> 2) + lane;
+                    Xb4[c4] = hc_pack_fn_half4(xs_b[p], sb);
+                }
+            }
+            if (tid == 0) {
+                fn_dst_b.xs[tok] = mb_v > 0.0f ? mb_v / gain : 0.0f;
+            }
+        }
+#else
+        GGML_UNUSED_VARS(s_amax_a, s_amax_b);
+#endif
     }
 }
 
@@ -2281,12 +2428,13 @@ static void nemochonk_hc_read_norm_dual_launch(
     }
 
     if (q8_dst_a.data != nullptr || q8_dst_b.data != nullptr) {
+        const ggml_cuda_fn_act_dst no_fn = {};
         if (n_embd <= 3072) {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_dual_k3_m1_vec4<W_T, 3, true>, launch_params,
-                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b);
+                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b, no_fn, no_fn);
         } else {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_dual_k3_m1_vec4<W_T, 4, true>, launch_params,
-                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b);
+                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b, no_fn, no_fn);
         }
         if (q8_dst_a.data != nullptr) {
             ctx.convert_scratch_set(scratch_a, n_tokens, GGML_TYPE_Q8_1);
@@ -2298,12 +2446,30 @@ static void nemochonk_hc_read_norm_dual_launch(
     }
 
     if (vec4_ok) {
+        ggml_cuda_fn_act_dst fn_dst_a = {};
+        ggml_cuda_fn_act_dst fn_dst_b = {};
+        if (n_tokens <= FN_MAX_T && ggml_cuda_fn_act_producer_fuse_enabled()) {
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(dst_a_d);
+            const uintptr_t a1 = a0 + ggml_nbytes(mul_a);
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(dst_b_d);
+            const uintptr_t b1 = b0 + ggml_nbytes(mul_b);
+            if (!(a0 < b1 && b0 < a1)) {
+                ggml_cuda_fn_act_try_reserve(
+                        ctx, mul_a, dst_a_d, n_embd, n_tokens,
+                        (int64_t) (mul_a->nb[1] / sizeof(float)), fn_dst_a.X, fn_dst_a.xs);
+                ggml_cuda_fn_act_try_reserve(
+                        ctx, mul_b, dst_b_d, n_embd, n_tokens,
+                        (int64_t) (mul_b->nb[1] / sizeof(float)), fn_dst_b.X, fn_dst_b.xs);
+            }
+        }
         if (n_embd <= 3072) {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_dual_k3_m1_vec4<W_T, 3, false>, launch_params,
-                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b);
+                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b,
+                    q8_dst_a, q8_dst_b, fn_dst_a, fn_dst_b);
         } else {
             ggml_cuda_kernel_launch(nemochonk_hc_read_norm_dual_k3_m1_vec4<W_T, 4, false>, launch_params,
-                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b, q8_dst_a, q8_dst_b);
+                    wa_d, wb_d, x_d, na_d, nb_d, dst_a_d, dst_b_d, n_embd, norm_a_s1, norm_b_s1, eps_a, eps_b,
+                    q8_dst_a, q8_dst_b, fn_dst_a, fn_dst_b);
         }
         return;
     }
@@ -2628,9 +2794,11 @@ nemochonk_hc_write_read_norm_k3_m1_vec4_decode(
         int64_t       u2_s1,
         int64_t       norm_a_s1,
         int64_t       norm_b_s1,
-        float         eps_a,
-        float         eps_b,
-        const ggml_cuda_a16_dst a16_dst_a) {
+        float                      eps_a,
+        float                      eps_b,
+        const ggml_cuda_a16_dst    a16_dst_a,
+        const ggml_cuda_fn_act_dst fn_dst_a,
+        const ggml_cuda_fn_act_dst fn_dst_b) {
     ggml_cuda_pdl_lc();
 
     constexpr int64_t N_EMBD = 3072;
@@ -2672,6 +2840,8 @@ nemochonk_hc_write_read_norm_k3_m1_vec4_decode(
     __shared__ float4 tile[24][96];
     __shared__ float  s_sum_a[24];
     __shared__ float  s_sum_b[DUAL ? 24 : 1];
+    __shared__ float  s_amax_a[24];
+    __shared__ float  s_amax_b[DUAL ? 24 : 1];
 
     const float4 * x4       = reinterpret_cast<const float4 *>(streams_in  + tok * N_EMBD * 3);
     const float4 * u1_4_ptr = reinterpret_cast<const float4 *>(u1_ptr      + tok * u1_s1);
@@ -2795,17 +2965,78 @@ nemochonk_hc_write_read_norm_k3_m1_vec4_decode(
                                   scale_a * xs_a.w * ma.w);
     ya4[c4] = ra;
 
+    float4 rb = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if constexpr (DUAL) {
         const float4 mb = (norm_b_s1 == 0) ? __ldg(nb4 + c4) : nb4[c4];
-        const float4 rb = make_float4(scale_b * xs_b.x * mb.x,
-                                      scale_b * xs_b.y * mb.y,
-                                      scale_b * xs_b.z * mb.z,
-                                      scale_b * xs_b.w * mb.w);
+        rb = make_float4(scale_b * xs_b.x * mb.x,
+                         scale_b * xs_b.y * mb.y,
+                         scale_b * xs_b.z * mb.z,
+                         scale_b * xs_b.w * mb.w);
         yb4[c4] = rb;
+    } else {
+        GGML_UNUSED_VARS(fn_dst_b, s_amax_b);
     }
 
 #if defined(FP16_AVAILABLE)
-    if (a16_dst_a.aq != nullptr) {
+    if (fn_dst_a.X != nullptr || (DUAL && fn_dst_b.X != nullptr)) {
+        constexpr float fn_gain = 400.0f / (float) N_EMBD;
+        if (fn_dst_a.X != nullptr) {
+            float amax_a = fmaxf(fmaxf(fabsf(ra.x), fabsf(ra.y)), fmaxf(fabsf(ra.z), fabsf(ra.w)));
+            amax_a = warp_reduce_max<32>(amax_a);
+            if (lane == 0) {
+                s_amax_a[warp_id] = amax_a;
+            }
+        }
+        if constexpr (DUAL) {
+            if (fn_dst_b.X != nullptr) {
+                float amax_b = fmaxf(fmaxf(fabsf(rb.x), fabsf(rb.y)), fmaxf(fabsf(rb.z), fabsf(rb.w)));
+                amax_b = warp_reduce_max<32>(amax_b);
+                if (lane == 0) {
+                    s_amax_b[warp_id] = amax_b;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            if (fn_dst_a.X != nullptr) {
+                float ma_v = (lane < 24) ? s_amax_a[lane] : 0.0f;
+                ma_v = warp_reduce_max<32>(ma_v);
+                if (lane == 0) {
+                    s_amax_a[0] = ma_v;
+                }
+            }
+            if constexpr (DUAL) {
+                if (fn_dst_b.X != nullptr) {
+                    float mb_v = (lane < 24) ? s_amax_b[lane] : 0.0f;
+                    mb_v = warp_reduce_max<32>(mb_v);
+                    if (lane == 0) {
+                        s_amax_b[0] = mb_v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (fn_dst_a.X != nullptr) {
+            const float ma_v = s_amax_a[0];
+            const float sa   = ma_v > 0.0f ? fn_gain / ma_v : 0.0f;
+            uint2 * Xa4 = reinterpret_cast<uint2 *>(fn_dst_a.X + tok * N_EMBD);
+            Xa4[c4] = hc_pack_fn_half4(ra, sa);
+            if (tid == 0) {
+                fn_dst_a.xs[tok] = ma_v > 0.0f ? ma_v / fn_gain : 0.0f;
+            }
+        }
+        if constexpr (DUAL) {
+            if (fn_dst_b.X != nullptr) {
+                const float mb_v = s_amax_b[0];
+                const float sb   = mb_v > 0.0f ? fn_gain / mb_v : 0.0f;
+                uint2 * Xb4 = reinterpret_cast<uint2 *>(fn_dst_b.X + tok * N_EMBD);
+                Xb4[c4] = hc_pack_fn_half4(rb, sb);
+                if (tid == 0) {
+                    fn_dst_b.xs[tok] = mb_v > 0.0f ? mb_v / fn_gain : 0.0f;
+                }
+            }
+        }
+    } else if (a16_dst_a.aq != nullptr) {
         const unsigned int gmask = 0xFFu << (lane & ~7);
         ggml_cuda_a16_quantize_reg4(
                 ra.x, ra.y, ra.z, ra.w,
@@ -2814,7 +3045,7 @@ nemochonk_hc_write_read_norm_k3_m1_vec4_decode(
                 c4 >> 3, lane & 7, gmask);
     }
 #else
-    GGML_UNUSED(a16_dst_a);
+    GGML_UNUSED_VARS(a16_dst_a, fn_dst_a, fn_dst_b, s_amax_a, s_amax_b);
 #endif
 }
 
@@ -3177,25 +3408,51 @@ static void nemochonk_hc_write_read_norm_launch(
 
     if (can_vec4) {
         if (ggml_cuda_nemochonk_hc_decode_768_enabled() && n_tokens <= 8 && n_embd == 3072) {
-            ggml_cuda_a16_dst a16_dst_a = {};
+            ggml_cuda_a16_dst    a16_dst_a = {};
+            ggml_cuda_fn_act_dst fn_dst_a  = {};
+            ggml_cuda_fn_act_dst fn_dst_b  = {};
+            const bool use_fn = ggml_cuda_fn_act_producer_fuse_enabled();
+            const uintptr_t o0 = reinterpret_cast<uintptr_t>(xout_d);
+            const uintptr_t o1 = o0 + ggml_nbytes(add_dst);
             if (mul_a->type == GGML_TYPE_F32 && mul_a->ne[0] == 3072 &&
                     mul_a->ne[1] == n_tokens && mul_a->ne[2] == 1 && mul_a->ne[3] == 1 &&
                     ggml_is_contiguous(mul_a)) {
                 const uintptr_t a0 = reinterpret_cast<uintptr_t>(dst_a_d);
                 const uintptr_t a1 = a0 + ggml_nbytes(mul_a);
-                const uintptr_t o0 = reinterpret_cast<uintptr_t>(xout_d);
-                const uintptr_t o1 = o0 + ggml_nbytes(add_dst);
-                bool no_overlap = !(a0 < o1 && o0 < a1);
+                bool no_overlap_a = !(a0 < o1 && o0 < a1);
                 if constexpr (DUAL) {
                     const uintptr_t b0 = reinterpret_cast<uintptr_t>(dst_b_d);
                     const uintptr_t b1 = b0 + ggml_nbytes(mul_b);
-                    no_overlap = no_overlap && !(a0 < b1 && b0 < a1);
+                    no_overlap_a = no_overlap_a && !(a0 < b1 && b0 < a1);
                 }
-                if (no_overlap) {
-                    ggml_cuda_a16_cache_try_reserve(
-                            ctx, mul_a, dst_a_d, n_embd, n_tokens,
-                            (int64_t) (mul_a->nb[1] / sizeof(float)),
-                            a16_dst_a.aq, a16_dst_a.ads);
+                if (no_overlap_a) {
+                    if (use_fn) {
+                        ggml_cuda_fn_act_try_reserve(
+                                ctx, mul_a, dst_a_d, n_embd, n_tokens,
+                                (int64_t) (mul_a->nb[1] / sizeof(float)),
+                                fn_dst_a.X, fn_dst_a.xs);
+                    } else {
+                        ggml_cuda_a16_cache_try_reserve(
+                                ctx, mul_a, dst_a_d, n_embd, n_tokens,
+                                (int64_t) (mul_a->nb[1] / sizeof(float)),
+                                a16_dst_a.aq, a16_dst_a.ads);
+                    }
+                }
+            }
+            if constexpr (DUAL) {
+                if (use_fn && mul_b->type == GGML_TYPE_F32 && mul_b->ne[0] == 3072 &&
+                        mul_b->ne[1] == n_tokens && mul_b->ne[2] == 1 && mul_b->ne[3] == 1 &&
+                        ggml_is_contiguous(mul_b)) {
+                    const uintptr_t a0 = reinterpret_cast<uintptr_t>(dst_a_d);
+                    const uintptr_t a1 = a0 + ggml_nbytes(mul_a);
+                    const uintptr_t b0 = reinterpret_cast<uintptr_t>(dst_b_d);
+                    const uintptr_t b1 = b0 + ggml_nbytes(mul_b);
+                    if (!(b0 < o1 && o0 < b1) && !(b0 < a1 && a0 < b1)) {
+                        ggml_cuda_fn_act_try_reserve(
+                                ctx, mul_b, dst_b_d, n_embd, n_tokens,
+                                (int64_t) (mul_b->nb[1] / sizeof(float)),
+                                fn_dst_b.X, fn_dst_b.xs);
+                    }
                 }
             }
             const ggml_cuda_kernel_launch_params launch_params_768(
@@ -3203,11 +3460,11 @@ static void nemochonk_hc_write_read_norm_launch(
             if (has_u2) {
                 ggml_cuda_kernel_launch(nemochonk_hc_write_read_norm_k3_m1_vec4_decode<MIX_T, W_T, DUAL, true>, launch_params_768,
                         mix_d, xin_d, w_wr_d, u1_d, u2_d, xout_d, wa_d, wb_d, na_d, nb_d, dst_a_d, dst_b_d,
-                        u1_s1, u2_s1, norm_a_s1, norm_b_s1, eps_a, eps_b, a16_dst_a);
+                        u1_s1, u2_s1, norm_a_s1, norm_b_s1, eps_a, eps_b, a16_dst_a, fn_dst_a, fn_dst_b);
             } else {
                 ggml_cuda_kernel_launch(nemochonk_hc_write_read_norm_k3_m1_vec4_decode<MIX_T, W_T, DUAL, false>, launch_params_768,
                         mix_d, xin_d, w_wr_d, u1_d, u2_d, xout_d, wa_d, wb_d, na_d, nb_d, dst_a_d, dst_b_d,
-                        u1_s1, u2_s1, norm_a_s1, norm_b_s1, eps_a, eps_b, a16_dst_a);
+                        u1_s1, u2_s1, norm_a_s1, norm_b_s1, eps_a, eps_b, a16_dst_a, fn_dst_a, fn_dst_b);
             }
             return;
         }

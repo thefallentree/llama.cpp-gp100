@@ -623,6 +623,10 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
     LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
+    // Returns true if token_embd.weight resides in host memory and supports direct single-row F32 dequantization.
+    LLAMA_API bool    llama_model_tok_embd_is_host(const struct llama_model * model);
+    // Dequantize one token_embd row directly from host memory into `out` (n_embd floats) with zero allocations.
+    LLAMA_API bool    llama_model_get_tok_embd_host_row(const struct llama_model * model, llama_token token, float * out, int32_t n_embd);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);

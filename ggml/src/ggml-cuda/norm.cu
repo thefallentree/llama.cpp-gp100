@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "fn-nemochonk.cuh"
 #include "mmvq-f16-sm60.cuh"
 #include <cstdint>
 
@@ -999,10 +1000,11 @@ static inline bool norm_3072_a16_enabled() {
 }
 
 // Specialized F32 [ADD ->] RMS_NORM + MUL (NCOLS in {768, 3072}, 1 <= nrows <= 8) with optional
-// fused bit-exact a16_cache output. Matches rms_norm_f32<float, 256, vpt, true, ...> arithmetic
-// and block_reduce<SUM, 256> order exactly while keeping STACK:0, LOCAL:0 on sm_60.
+// fused bit-exact a16_cache (ACT_MODE=1) or fn_act (ACT_MODE=2) output. Matches
+// rms_norm_f32<float, 256, vpt, true, ...> arithmetic and block_reduce<SUM, 256> order exactly
+// while keeping STACK:0, LOCAL:0 on sm_60.
 // Non-__restrict__ x/add_y/add_dst/dst permit exact same-pointer, same-stride in-place aliasing.
-template <int NCOLS, bool HAS_ADD, bool WRITE_ADD, bool WRITE_A16 = true>
+template <int NCOLS, bool HAS_ADD, bool WRITE_ADD, int ACT_MODE = 1>
 static __global__ void __launch_bounds__(256)
 rms_norm_mul_a16_f32(
         const float * x,
@@ -1010,13 +1012,14 @@ rms_norm_mul_a16_f32(
         float *       add_dst,
         float *       dst,
         const float * __restrict__ mul,
-        half2 *       __restrict__ a16_aq,
-        half2 *       __restrict__ a16_ads,
+        void *        __restrict__ act_p0,
+        void *        __restrict__ act_p1,
         const int64_t              x_stride_row,
         const int64_t              y_stride_row,
         const float                eps) {
     static_assert(NCOLS == 768 || NCOLS == 3072, "supported NCOLS: 768 or 3072");
     static_assert(!WRITE_ADD || HAS_ADD, "WRITE_ADD requires HAS_ADD");
+    static_assert(ACT_MODE == 0 || ACT_MODE == 1 || ACT_MODE == 2, "ACT_MODE: 0=none, 1=a16, 2=fn");
     constexpr int ncols4  = NCOLS / 4;             // 192 (768, 6 full warps) or 768 (3072, 8 full warps x 3)
     constexpr int nblocks = NCOLS / 32;            // 24 (768) or 96 (3072)
     constexpr int n_iters = (NCOLS + 1023) / 1024; // 1 (768) or 3 (3072)
@@ -1060,9 +1063,11 @@ rms_norm_mul_a16_f32(
 
 #if defined(FP16_AVAILABLE)
     [[maybe_unused]] const unsigned int gmask = 0xFFu << ((tid & (WARP_SIZE - 1)) & ~7);
-    [[maybe_unused]] half2 * a16_aq_row  = WRITE_A16 ? (a16_aq  + (size_t) row * (nblocks * 16)) : nullptr;
-    [[maybe_unused]] half2 * a16_ads_row = WRITE_A16 ? (a16_ads + (size_t) row * nblocks)        : nullptr;
+    [[maybe_unused]] half2 * a16_aq_row  = (ACT_MODE == 1) ? ((half2 *) act_p0 + (size_t) row * (nblocks * 16)) : nullptr;
+    [[maybe_unused]] half2 * a16_ads_row = (ACT_MODE == 1) ? ((half2 *) act_p1 + (size_t) row * nblocks)        : nullptr;
 #endif
+
+    float fn_amax = 0.0f;
 
 #pragma unroll
     for (int it = 0; it < n_iters; ++it) {
@@ -1075,7 +1080,7 @@ rms_norm_mul_a16_f32(
                                          scale * xs[it].w * m.w);
             ((float4 *) dstc)[col4] = r;
 
-            if constexpr (WRITE_A16) {
+            if constexpr (ACT_MODE == 1) {
 #if defined(FP16_AVAILABLE)
                 ggml_cuda_a16_quantize_reg4(
                         r.x, r.y, r.z, r.w,
@@ -1083,15 +1088,160 @@ rms_norm_mul_a16_f32(
                         a16_ads_row,
                         col4 >> 3, tid & 7, gmask);
 #else
-                GGML_UNUSED_VARS(a16_aq, a16_ads);
+                GGML_UNUSED_VARS(act_p0, act_p1);
                 NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
+            } else if constexpr (ACT_MODE == 2) {
+                xs[it]  = r;
+                fn_amax = fmaxf(fn_amax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
             }
         }
     }
-    if constexpr (!WRITE_A16) {
-        GGML_UNUSED_VARS(a16_aq, a16_ads);
+    if constexpr (ACT_MODE == 2) {
+#if defined(FP16_AVAILABLE)
+        // s_sum[0..7] held the SUM reduction; s_sum[8..15] is disjoint within the 32-float smem allocation.
+        fn_amax = block_reduce<block_reduce_method::MAX, 256>(fn_amax, s_sum + 8);
+        constexpr float fn_gain = 400.0f / (float) NCOLS;
+        const float     fn_s    = fn_amax > 0.0f ? fn_gain / fn_amax : 0.0f;
+        uint2 *         fn_X4   = reinterpret_cast<uint2 *>((half *) act_p0 + (size_t) row * NCOLS);
+        float *         fn_xs   = (float *) act_p1;
+#pragma unroll
+        for (int it = 0; it < n_iters; ++it) {
+            const int col4 = tid + it * 256;
+            if (NCOLS == 3072 || col4 < ncols4) {
+                const half2 h0 = __halves2half2(__float2half_rn(xs[it].x * fn_s), __float2half_rn(xs[it].y * fn_s));
+                const half2 h1 = __halves2half2(__float2half_rn(xs[it].z * fn_s), __float2half_rn(xs[it].w * fn_s));
+                fn_X4[col4] = make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
+                                         *reinterpret_cast<const uint32_t *>(&h1));
+            }
+        }
+        if (tid == 0) {
+            fn_xs[row] = fn_amax > 0.0f ? fn_amax / fn_gain : 0.0f;
+        }
+#else
+        GGML_UNUSED_VARS(act_p0, act_p1, fn_amax);
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
     }
+    if constexpr (ACT_MODE == 0) {
+        GGML_UNUSED_VARS(act_p0, act_p1, fn_amax);
+    }
+}
+
+// Single-CTA (512-thread) dual F32 RMS_NORM + MUL (3072 each half) + CONCAT -> [6144, T]
+// with fused fn_act quantization (single row-wide amax across all 6144 cols).
+// Launch: grid = (T, 1, 1), block = 512.
+static __global__ void __launch_bounds__(512)
+dual_rms_norm_mul_concat_fn_f32(
+        const float * e_x,
+        const float * e_w,
+        const float * h_x,
+        const float * h_w,
+        float *       __restrict__ dst,
+        half *        __restrict__ fn_X,
+        float *       __restrict__ fn_xs,
+        const int64_t              e_stride_row,
+        const int64_t              h_stride_row,
+        const float                e_eps,
+        const float                h_eps) {
+#if defined(FP16_AVAILABLE)
+    constexpr int ncols    = 3072;
+    constexpr int cat_cols = 6144;
+    constexpr int n_iters  = 3;
+    ggml_cuda_pdl_lc();
+    const int row      = blockIdx.x;
+    const int tid      = threadIdx.x;
+    const int half_idx = tid >> 8;
+    const int ltid     = tid & 255;
+    const int warp_id  = tid >> 5;
+    const int lane     = tid & 31;
+
+    __shared__ float s_sum[16];
+    __shared__ float s_scale[2];
+    __shared__ float s_amax[16];
+
+    ggml_cuda_pdl_sync();
+
+    const float *  xc   = (half_idx == 0) ? (e_x + (int64_t) row * e_stride_row)
+                                          : (h_x + (int64_t) row * h_stride_row);
+    const float4 * mul4 = (const float4 *) ((half_idx == 0) ? e_w : h_w);
+    float *        dstc = dst + (int64_t) row * cat_cols + half_idx * ncols;
+
+    float4 xs[n_iters];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int it = 0; it < n_iters; ++it) {
+        const int col4 = ltid + it * 256;
+        xs[it] = ((const float4 *) xc)[col4];
+        tmp += xs[it].x * xs[it].x + xs[it].y * xs[it].y + xs[it].z * xs[it].z + xs[it].w * xs[it].w;
+    }
+    tmp = warp_reduce_sum<32>(tmp);
+    if (lane == 0) {
+        s_sum[warp_id] = tmp;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        float v = (lane < 8) ? s_sum[lane] : 0.0f;
+        v = warp_reduce_sum<32>(v);
+        if (lane == 0) {
+            s_scale[0] = rsqrtf(v / ncols + e_eps);
+        }
+    } else if (warp_id == 8) {
+        float v = (lane < 8) ? s_sum[8 + lane] : 0.0f;
+        v = warp_reduce_sum<32>(v);
+        if (lane == 0) {
+            s_scale[1] = rsqrtf(v / ncols + h_eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = s_scale[half_idx];
+    float amax = 0.0f;
+#pragma unroll
+    for (int it = 0; it < n_iters; ++it) {
+        const int    col4 = ltid + it * 256;
+        const float4 m    = mul4[col4];
+        const float4 r    = make_float4(scale * xs[it].x * m.x,
+                                        scale * xs[it].y * m.y,
+                                        scale * xs[it].z * m.z,
+                                        scale * xs[it].w * m.w);
+        ((float4 *) dstc)[col4] = r;
+        xs[it] = r;
+        amax   = fmaxf(amax, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+    }
+    amax = warp_reduce_max<32>(amax);
+    if (lane == 0) {
+        s_amax[warp_id] = amax;
+    }
+    __syncthreads();
+    if (warp_id == 0) {
+        float m = (lane < 16) ? s_amax[lane] : 0.0f;
+        m = warp_reduce_max<32>(m);
+        if (lane == 0) {
+            s_amax[0] = m;
+        }
+    }
+    __syncthreads();
+
+    const float     m       = s_amax[0];
+    constexpr float fn_gain = 400.0f / (float) cat_cols;
+    const float     fn_s    = m > 0.0f ? fn_gain / m : 0.0f;
+    uint2 *         fn_X4   = reinterpret_cast<uint2 *>(fn_X + (size_t) row * cat_cols + half_idx * ncols);
+#pragma unroll
+    for (int it = 0; it < n_iters; ++it) {
+        const int   col4 = ltid + it * 256;
+        const half2 h0   = __halves2half2(__float2half_rn(xs[it].x * fn_s), __float2half_rn(xs[it].y * fn_s));
+        const half2 h1   = __halves2half2(__float2half_rn(xs[it].z * fn_s), __float2half_rn(xs[it].w * fn_s));
+        fn_X4[col4] = make_uint2(*reinterpret_cast<const uint32_t *>(&h0),
+                                 *reinterpret_cast<const uint32_t *>(&h1));
+    }
+    if (tid == 0) {
+        fn_xs[row] = m > 0.0f ? m / fn_gain : 0.0f;
+    }
+#else
+    GGML_UNUSED_VARS(e_x, e_w, h_x, h_w, dst, fn_X, fn_xs, e_stride_row, h_stride_row, e_eps, h_eps);
+    NO_DEVICE_CODE;
+#endif
 }
 
 // Fused dual F32 RMS_NORM + MUL (NCOLS == 3072 each half) + CONCAT(dim=0) -> [6144, T]
@@ -1276,26 +1426,47 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                              (mul_tensor->data == rms_norm_src->data && s01 == ne00);
         const bool mul_ok  = !a16_ranges_overlap(mul_tensor->data, dst_bytes, mul_src->data, mul_bytes);
         if (src0_ok && mul_ok) {
-            half2 * a16_aq  = nullptr;
-            half2 * a16_ads = nullptr;
-            if (ggml_cuda_a16_cache_try_reserve(
-                        ctx, mul_tensor, mul_tensor->data, ne00, ne01,
-                        (int64_t) (mul_tensor->nb[1] / sizeof(float)), a16_aq, a16_ads)) {
-                const ggml_cuda_kernel_launch_params launch_params{
-                    dim3((unsigned int) ne01, 1, 1), dim3(256, 1, 1), 32 * sizeof(float), stream
-                };
-                if (is_768) {
-                    ggml_cuda_kernel_launch(
-                            rms_norm_mul_a16_f32<768, false, false, true>, launch_params,
-                            (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
-                            (const float *) mul_src->data, a16_aq, a16_ads, s01, 0, eps);
-                } else {
-                    ggml_cuda_kernel_launch(
-                            rms_norm_mul_a16_f32<3072, false, false, true>, launch_params,
-                            (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
-                            (const float *) mul_src->data, a16_aq, a16_ads, s01, 0, eps);
+            const ggml_cuda_kernel_launch_params launch_params{
+                dim3((unsigned int) ne01, 1, 1), dim3(256, 1, 1), 32 * sizeof(float), stream
+            };
+            if (ggml_cuda_fn_act_producer_fuse_enabled()) {
+                half *  fn_X  = nullptr;
+                float * fn_xs = nullptr;
+                if (ggml_cuda_fn_act_try_reserve(
+                            ctx, mul_tensor, mul_tensor->data, ne00, ne01,
+                            (int64_t) (mul_tensor->nb[1] / sizeof(float)), fn_X, fn_xs)) {
+                    if (is_768) {
+                        ggml_cuda_kernel_launch(
+                                rms_norm_mul_a16_f32<768, false, false, 2>, launch_params,
+                                (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
+                                (const float *) mul_src->data, (void *) fn_X, (void *) fn_xs, s01, 0, eps);
+                    } else {
+                        ggml_cuda_kernel_launch(
+                                rms_norm_mul_a16_f32<3072, false, false, 2>, launch_params,
+                                (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
+                                (const float *) mul_src->data, (void *) fn_X, (void *) fn_xs, s01, 0, eps);
+                    }
+                    return;
                 }
-                return;
+            } else {
+                half2 * a16_aq  = nullptr;
+                half2 * a16_ads = nullptr;
+                if (ggml_cuda_a16_cache_try_reserve(
+                            ctx, mul_tensor, mul_tensor->data, ne00, ne01,
+                            (int64_t) (mul_tensor->nb[1] / sizeof(float)), a16_aq, a16_ads)) {
+                    if (is_768) {
+                        ggml_cuda_kernel_launch(
+                                rms_norm_mul_a16_f32<768, false, false, 1>, launch_params,
+                                (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
+                                (const float *) mul_src->data, (void *) a16_aq, (void *) a16_ads, s01, 0, eps);
+                    } else {
+                        ggml_cuda_kernel_launch(
+                                rms_norm_mul_a16_f32<3072, false, false, 1>, launch_params,
+                                (const float *) rms_norm_src->data, nullptr, nullptr, (float *) mul_tensor->data,
+                                (const float *) mul_src->data, (void *) a16_aq, (void *) a16_ads, s01, 0, eps);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -1413,55 +1584,75 @@ void ggml_cuda_op_add_rms_norm_mul_a16(ggml_backend_cuda_context & ctx,
     const int64_t s_b1 = (int64_t) (b->nb[1] / sizeof(float));
     GGML_ASSERT(s_a1 >= ne00 && (s_a1 % 4) == 0 && s_b1 >= ne00 && (s_b1 % 4) == 0);
 
-    half2 * a16_aq  = nullptr;
-    half2 * a16_ads = nullptr;
-    const bool try_a16 = (ne00 == 768) || norm_3072_a16_enabled();
-    const bool write_a16 = try_a16 &&
-                           ggml_cuda_a16_cache_try_reserve(
-                               ctx, mul_dst, mul_dst->data, ne00, ne01,
-                               (int64_t) (mul_dst->nb[1] / sizeof(float)), a16_aq, a16_ads);
+    void * act_p0   = nullptr;
+    void * act_p1   = nullptr;
+    int    act_mode = 0;
+    const bool try_act = (ne00 == 768) || norm_3072_a16_enabled();
+    if (try_act) {
+        if (ggml_cuda_fn_act_producer_fuse_enabled()) {
+            half *  fn_X  = nullptr;
+            float * fn_xs = nullptr;
+            if (ggml_cuda_fn_act_try_reserve(
+                        ctx, mul_dst, mul_dst->data, ne00, ne01,
+                        (int64_t) (mul_dst->nb[1] / sizeof(float)), fn_X, fn_xs)) {
+                act_p0   = (void *) fn_X;
+                act_p1   = (void *) fn_xs;
+                act_mode = 2;
+            }
+        } else {
+            half2 * a16_aq  = nullptr;
+            half2 * a16_ads = nullptr;
+            if (ggml_cuda_a16_cache_try_reserve(
+                        ctx, mul_dst, mul_dst->data, ne00, ne01,
+                        (int64_t) (mul_dst->nb[1] / sizeof(float)), a16_aq, a16_ads)) {
+                act_p0   = (void *) a16_aq;
+                act_p1   = (void *) a16_ads;
+                act_mode = 1;
+            }
+        }
+    }
 
     float * add_out = write_add ? (float *) add_dst->data : nullptr;
     const ggml_cuda_kernel_launch_params launch_params{
         dim3((unsigned int) ne01, 1, 1), dim3(256, 1, 1), 32 * sizeof(float), ctx.stream()
     };
 
+    auto launch_add_norm = [&](auto ncols_tag) {
+        constexpr int NC = decltype(ncols_tag)::value;
+        if (write_add) {
+            if (act_mode == 2) {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, true, 2>, launch_params,
+                        (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
+                        (const float *) mul_src->data, act_p0, act_p1, s_a1, s_b1, eps);
+            } else if (act_mode == 1) {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, true, 1>, launch_params,
+                        (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
+                        (const float *) mul_src->data, act_p0, act_p1, s_a1, s_b1, eps);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, true, 0>, launch_params,
+                        (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
+                        (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
+            }
+        } else {
+            if (act_mode == 2) {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, false, 2>, launch_params,
+                        (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
+                        (const float *) mul_src->data, act_p0, act_p1, s_a1, s_b1, eps);
+            } else if (act_mode == 1) {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, false, 1>, launch_params,
+                        (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
+                        (const float *) mul_src->data, act_p0, act_p1, s_a1, s_b1, eps);
+            } else {
+                ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<NC, true, false, 0>, launch_params,
+                        (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
+                        (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
+            }
+        }
+    };
     if (ne00 == 768) {
-        if (write_add && write_a16) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<768, true, true, true>, launch_params,
-                    (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
-                    (const float *) mul_src->data, a16_aq, a16_ads, s_a1, s_b1, eps);
-        } else if (write_add) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<768, true, true, false>, launch_params,
-                    (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
-                    (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
-        } else if (write_a16) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<768, true, false, true>, launch_params,
-                    (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
-                    (const float *) mul_src->data, a16_aq, a16_ads, s_a1, s_b1, eps);
-        } else {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<768, true, false, false>, launch_params,
-                    (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
-                    (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
-        }
+        launch_add_norm(std::integral_constant<int, 768>{});
     } else {
-        if (write_add && write_a16) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<3072, true, true, true>, launch_params,
-                    (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
-                    (const float *) mul_src->data, a16_aq, a16_ads, s_a1, s_b1, eps);
-        } else if (write_add) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<3072, true, true, false>, launch_params,
-                    (const float *) a->data, (const float *) b->data, add_out, (float *) mul_dst->data,
-                    (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
-        } else if (write_a16) {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<3072, true, false, true>, launch_params,
-                    (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
-                    (const float *) mul_src->data, a16_aq, a16_ads, s_a1, s_b1, eps);
-        } else {
-            ggml_cuda_kernel_launch(rms_norm_mul_a16_f32<3072, true, false, false>, launch_params,
-                    (const float *) a->data, (const float *) b->data, nullptr, (float *) mul_dst->data,
-                    (const float *) mul_src->data, nullptr, nullptr, s_a1, s_b1, eps);
-        }
+        launch_add_norm(std::integral_constant<int, 3072>{});
     }
 }
 
@@ -1499,11 +1690,30 @@ void ggml_cuda_op_dual_rms_norm_mul_concat_a16(ggml_backend_cuda_context & ctx,
     const int64_t h_s1 = (int64_t) (h_x->nb[1] / sizeof(float));
     GGML_ASSERT(e_s1 >= 3072 && (e_s1 % 4) == 0 && h_s1 >= 3072 && (h_s1 % 4) == 0);
 
+    if (ggml_cuda_fn_act_producer_fuse_enabled()) {
+        half *  fn_X  = nullptr;
+        float * fn_xs = nullptr;
+        if (ggml_cuda_fn_act_try_reserve(
+                    ctx, comb_dst, comb_dst->data, 6144, T,
+                    (int64_t) (comb_dst->nb[1] / sizeof(float)), fn_X, fn_xs)) {
+            const ggml_cuda_kernel_launch_params launch_params_fn{
+                dim3((unsigned int) T, 1, 1), dim3(512, 1, 1), 0, ctx.stream()
+            };
+            ggml_cuda_kernel_launch(dual_rms_norm_mul_concat_fn_f32, launch_params_fn,
+                    (const float *) e_x->data, (const float *) e_w->data,
+                    (const float *) h_x->data, (const float *) h_w->data,
+                    (float *) comb_dst->data, fn_X, fn_xs,
+                    e_s1, h_s1, e_eps, h_eps);
+            return;
+        }
+    }
+
     half2 * a16_aq  = nullptr;
     half2 * a16_ads = nullptr;
-    const bool write_a16 = ggml_cuda_a16_cache_try_reserve(
-        ctx, comb_dst, comb_dst->data, 6144, T,
-        (int64_t) (comb_dst->nb[1] / sizeof(float)), a16_aq, a16_ads);
+    const bool write_a16 = !ggml_cuda_fn_act_producer_fuse_enabled() &&
+                           ggml_cuda_a16_cache_try_reserve(
+                               ctx, comb_dst, comb_dst->data, 6144, T,
+                               (int64_t) (comb_dst->nb[1] / sizeof(float)), a16_aq, a16_ads);
 
     const ggml_cuda_kernel_launch_params launch_params{
         dim3((unsigned int) T, 2, 1), dim3(256, 1, 1), 32 * sizeof(float), ctx.stream()

@@ -51,17 +51,26 @@
 //   GGML_CUDA_MMID_MXFP4_UNIFIED   (default 0): 1 packs tile_mode=129 big+small tiles into one persistent TM=128 launch
 //   GGML_CUDA_MMID_MXFP4_UNIQUE_ACT (default 1): 1 quantizes n_tokens unique rows for ne11==1 prefill and gathers via ids_src1
 //   GGML_CUDA_MMID16_RELU_SQR      (default 1): 0 disables fused [softcap ->] relu -> sqr epilogue
+//   GGML_CUDA_PMX4                 (default 1): 0 disables in-place per-expert planar MXFP4 repack & keeps 17 B AoS path
+//   GGML_CUDA_PMX4_DEDUP           (default 0): 1 enables 2-row/subwarp T=2..8 token-expert dedup in PMX4 decode (or N>=2 sets min T)
+//   GGML_CUDA_PMX4_R4              (default 1): 1 enables 4-row/subwarp (RPB=64, single-wave at T=2..8) PMX4 decode kernel
+//   GGML_CUDA_PMX4_PREFILL_SMALL_M (default 1): 1 (=2) or 2..4 routes rem<=M prefill tiles in PMX4 to register-direct kernel (0 disables)
+//   GGML_CUDA_PMX4_FUSE_WRED       (default 1): 0 disables fused PMX4 down_exps + MOE_WEIGHTED_RED epilogue
+//   GGML_CUDA_PMX4_DEBUG           (default 0): 1 logs repacked PMX4 weight tensors, decode WRED rejects & first hits to stderr
 
 #include "mmid-mxfp4-sm60.cuh"
 #include "common-float.cuh"
 #include "common-reduce.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 #define MMID_MXFP4_TM        64
 #define MMID_MXFP4_LDS       36   // words per shared row: 32 half2 + 4 pad keeps LDS.128 16B-aligned
@@ -111,6 +120,17 @@ struct mmid_mxfp4_meta_cache {
     int          vec_up_ne01     = 0;
     bool         vec_act_valid   = false;
     bool         vec_act_captured = false;
+    // Dedicated fixed-size PMX4 decode dedup scratch buffer (pre-allocated in ggml_cuda_pmx4_optimize, capture-safe).
+    int32_t *    pmx4_dedup_buf      = nullptr;
+    size_t       pmx4_dedup_cap      = 0;
+    cudaStream_t pmx4_dedup_stream   = nullptr;
+    const void * pmx4_dedup_ids_data = nullptr;
+    int64_t      pmx4_dedup_si1      = 0;
+    int          pmx4_dedup_ne02     = 0;
+    int          pmx4_dedup_n_used   = 0;
+    int          pmx4_dedup_n_tokens = 0;
+    bool         pmx4_dedup_valid    = false;
+    bool         pmx4_dedup_captured = false;
 };
 
 static mmid_mxfp4_meta_cache g_mmid_mxfp4_meta_cache[MMID_MXFP4_META_MAX_DEV];
@@ -118,6 +138,321 @@ static mmid_mxfp4_meta_cache g_mmid_mxfp4_meta_cache[MMID_MXFP4_META_MAX_DEV];
 static bool mxfp4_env_enabled(const char * name, const bool def) {
     const char * v = getenv(name);
     return v == nullptr ? def : (atoi(v) != 0);
+}
+
+// =================================================================================================
+// In-place per-expert planar MXFP4 (PMX4) weight registry & chunked repack (0 MiB persistent VRAM)
+//
+// Inside each expert e (base = w->data + e * nb02, guaranteed 16B-aligned since data%16==0 & nb02%16==0):
+//   - QS plane: base + 0,                 size = ne01 * nb_row * 16 B  (uint4 at qs_base[row * nb_row + ib])
+//   - E  plane: base + ne01 * nb_row * 16, size = ne01 * nb_row      B  (uint8_t at e_base[row * nb_row + ib])
+// Total size per expert == ne01 * nb_row * 17 == nb02 exactly.
+// =================================================================================================
+
+struct pmx4_plane_entry {
+    int     device = 0;
+    int64_t ne00   = 0;
+    int64_t ne01   = 0;
+    int64_t ne02   = 0;
+    size_t  nb02   = 0;
+};
+
+static std::mutex                                        g_pmx4_mutex;
+static std::unordered_map<const void *, pmx4_plane_entry> g_pmx4_planes;
+static std::atomic<int>                                  g_pmx4_n_planes { 0 };
+
+bool ggml_cuda_pmx4_enabled() {
+    static const bool enabled = mxfp4_env_enabled("GGML_CUDA_PMX4", true);
+    return enabled;
+}
+
+bool ggml_cuda_pmx4_is_planar(const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr || t->type != GGML_TYPE_MXFP4 ||
+            g_pmx4_n_planes.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_pmx4_mutex);
+    return g_pmx4_planes.find(t->data) != g_pmx4_planes.end();
+}
+
+void ggml_cuda_pmx4_release(const void * base, const size_t size) {
+    if (base == nullptr || size == 0 || g_pmx4_n_planes.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    const char * b0 = (const char *) base;
+    const char * b1 = b0 + size;
+    std::lock_guard<std::mutex> lock(g_pmx4_mutex);
+    for (auto it = g_pmx4_planes.begin(); it != g_pmx4_planes.end();) {
+        const char * p = (const char *) it->first;
+        if (p >= b0 && p < b1) {
+            it = g_pmx4_planes.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    g_pmx4_n_planes.store((int) g_pmx4_planes.size(), std::memory_order_relaxed);
+}
+
+static __global__ void pmx4_repack_experts_kernel(
+        const char * __restrict__ src,
+        char * __restrict__ dst,
+        const int64_t n_exp,
+        const int64_t nblk_exp) {
+    const int64_t total = n_exp * nblk_exp;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t le  = idx / nblk_exp;
+    const int64_t blk = idx - le * nblk_exp;
+    const size_t  nb02 = (size_t) nblk_exp * sizeof(block_mxfp4);
+
+    const uint8_t * sb = (const uint8_t *) (src + (size_t) idx * sizeof(block_mxfp4));
+    const uint8_t   eb = sb[0];
+    const uint8_t * qs = sb + 1;
+    const uint32_t  q0 = (uint32_t) qs[0]  | ((uint32_t) qs[1]  << 8) | ((uint32_t) qs[2]  << 16) | ((uint32_t) qs[3]  << 24);
+    const uint32_t  q1 = (uint32_t) qs[4]  | ((uint32_t) qs[5]  << 8) | ((uint32_t) qs[6]  << 16) | ((uint32_t) qs[7]  << 24);
+    const uint32_t  q2 = (uint32_t) qs[8]  | ((uint32_t) qs[9]  << 8) | ((uint32_t) qs[10] << 16) | ((uint32_t) qs[11] << 24);
+    const uint32_t  q3 = (uint32_t) qs[12] | ((uint32_t) qs[13] << 8) | ((uint32_t) qs[14] << 16) | ((uint32_t) qs[15] << 24);
+
+    char * dst_exp = dst + (size_t) le * nb02;
+    ((uint4 *) dst_exp)[blk] = make_uint4(q0, q1, q2, q3);
+    ((uint8_t *) (dst_exp + (size_t) nblk_exp * 16))[blk] = eb;
+}
+
+static bool pmx4_all_consumers_mul_mat_id_src0(const ggml_cgraph * cgraph, const ggml_tensor * w) {
+    const char * wb = (const char *) w->data;
+    const char * we = wb + ggml_nbytes(w);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * nd = cgraph->nodes[i];
+        if (nd == nullptr) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * s = nd->src[j];
+            if (s == nullptr || s->data == nullptr) {
+                continue;
+            }
+            const char * sb = (const char *) s->data;
+            const char * se = sb + ggml_nbytes(s);
+            const bool overlaps = (sb < we && wb < se) || s->view_src == w;
+            if (!overlaps) {
+                continue;
+            }
+            if (!(nd->op == GGML_OP_MUL_MAT_ID && j == 0 && s->data == w->data &&
+                  s->type == w->type &&
+                  s->ne[0] == w->ne[0] && s->ne[1] == w->ne[1] &&
+                  s->ne[2] == w->ne[2] && s->ne[3] == 1 &&
+                  s->nb[0] == w->nb[0] && s->nb[1] == w->nb[1] && s->nb[2] == w->nb[2] &&
+                  nd->type == GGML_TYPE_F32 &&
+                  nd->src[1] != nullptr && nd->src[1]->type == GGML_TYPE_F32 &&
+                  nd->src[2] != nullptr && nd->src[2]->type == GGML_TYPE_I32 &&
+                  ggml_get_src_scale(nd, 0) == nullptr)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool pmx4_node_eligible(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * w = node->src[0];
+    if (w == nullptr || w->type != GGML_TYPE_MXFP4 ||
+            w->data == nullptr || w->buffer == nullptr || w->view_src != nullptr) {
+        return false;
+    }
+    if (ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            ggml_backend_buffer_get_type(w->buffer) != ggml_backend_cuda_buffer_type(ctx.device)) {
+        return false;
+    }
+    if (w->ne[0] < QK_MXFP4 || (w->ne[0] % QK_MXFP4) != 0 ||
+            w->ne[1] < 1 || w->ne[2] < 1 || w->ne[2] > MMID_MXFP4_MAX_EXP || w->ne[3] != 1) {
+        return false;
+    }
+    const int64_t nb_row   = w->ne[0] / QK_MXFP4;
+    const size_t  exp_nb01 = (size_t) nb_row * sizeof(block_mxfp4);
+    const size_t  exp_nb02 = (size_t) w->ne[1] * exp_nb01;
+    if (w->nb[0] != sizeof(block_mxfp4) || w->nb[1] != exp_nb01 || w->nb[2] != exp_nb02) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(w->data) % 16) != 0 || (exp_nb02 % 16) != 0) {
+        return false;
+    }
+    if (w->ne[1] * nb_row >= ((int64_t) 1 << 31)) {
+        return false;
+    }
+    return true;
+}
+
+void ggml_cuda_pmx4_optimize(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    if (!ggml_cuda_pmx4_enabled() || cgraph == nullptr) {
+        return;
+    }
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
+        return;
+    }
+
+    ggml_cuda_set_device(dev);
+    cudaStream_t stream = ctx.stream();
+    {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+        if (cap_err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        if (cap_status != cudaStreamCaptureStatusNone) {
+            return;
+        }
+    }
+
+    static const bool debug_pmx4 = mxfp4_env_enabled("GGML_CUDA_PMX4_DEBUG", false);
+    bool    synced       = false;
+    bool    has_planar   = false;
+    int64_t max_act_ne01 = 0;
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!pmx4_node_eligible(ctx, node)) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        {
+            std::lock_guard<std::mutex> lock(g_pmx4_mutex);
+            if (g_pmx4_planes.count(w->data) != 0) {
+                has_planar = true;
+                if (w->ne[1] > max_act_ne01) {
+                    max_act_ne01 = w->ne[1];
+                }
+                continue;
+            }
+        }
+        if (!pmx4_all_consumers_mul_mat_id_src0(cgraph, w)) {
+            continue;
+        }
+        if (!synced) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            synced = true;
+        }
+
+        const int64_t nb_row   = w->ne[0] / QK_MXFP4;
+        const int64_t nblk_exp = w->ne[1] * nb_row;
+        const size_t  nb02     = w->nb[2];
+        const int64_t ne02     = w->ne[2];
+        GGML_ASSERT(nb02 == (size_t) nblk_exp * sizeof(block_mxfp4));
+
+        // Chunked in-place repack using <= 32 MiB temporary device buffer (falls back to 1 expert if VRAM is tight).
+        const size_t  max_chunk_bytes = (size_t) 32 << 20;
+        int64_t       chunk_experts   = std::max<int64_t>(1, std::min<int64_t>(ne02, (int64_t) (max_chunk_bytes / nb02)));
+        if (chunk_experts > 64) {
+            chunk_experts = 64;
+        }
+        char * tmp = nullptr;
+        if (cudaMalloc((void **) &tmp, (size_t) chunk_experts * nb02) != cudaSuccess) {
+            (void) cudaGetLastError();
+            chunk_experts = 1;
+            if (cudaMalloc((void **) &tmp, nb02) != cudaSuccess) {
+                (void) cudaGetLastError();
+                continue;
+            }
+        }
+
+        for (int64_t e0 = 0; e0 < ne02; e0 += chunk_experts) {
+            const int64_t n_exp   = std::min<int64_t>(chunk_experts, ne02 - e0);
+            char *        dst_ptr = (char *) w->data + (size_t) e0 * nb02;
+            CUDA_CHECK(cudaMemcpyAsync(tmp, dst_ptr, (size_t) n_exp * nb02, cudaMemcpyDeviceToDevice, stream));
+            const int64_t total_blk = n_exp * nblk_exp;
+            const unsigned int grid = (unsigned int) ((total_blk + 255) / 256);
+            pmx4_repack_experts_kernel<<<grid, 256, 0, stream>>>(tmp, dst_ptr, n_exp, nblk_exp);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaFree(tmp));
+
+        pmx4_plane_entry entry;
+        entry.device = dev;
+        entry.ne00   = w->ne[0];
+        entry.ne01   = w->ne[1];
+        entry.ne02   = ne02;
+        entry.nb02   = nb02;
+        {
+            std::lock_guard<std::mutex> lock(g_pmx4_mutex);
+            g_pmx4_planes[w->data] = entry;
+            g_pmx4_n_planes.store((int) g_pmx4_planes.size(), std::memory_order_relaxed);
+        }
+        has_planar = true;
+        if (w->ne[1] > max_act_ne01) {
+            max_act_ne01 = w->ne[1];
+        }
+        if (debug_pmx4) {
+            fprintf(stderr, "pmx4: repacked %s [%lld x %lld x %lld] (%zu B/exp) on device %d\n",
+                    w->name, (long long) w->ne[0], (long long) w->ne[1], (long long) ne02, nb02, dev);
+        }
+    }
+
+    // Pre-allocate capture-safe PMX4 dedup scratch (20 KiB) & decode vec_act buffers BEFORE any CUDA graph capture.
+    if (has_planar && dev < MMID_MXFP4_META_MAX_DEV) {
+        mmid_mxfp4_meta_cache & cache = g_mmid_mxfp4_meta_cache[dev];
+        std::lock_guard<std::mutex> lock(cache.mtx);
+        const size_t need_dedup = (size_t) (2 + 5 * MMID_MXFP4_DEDUP_MAX);
+        if (!cache.pmx4_dedup_captured && (cache.pmx4_dedup_buf == nullptr || cache.pmx4_dedup_cap < need_dedup)) {
+            if (cache.pmx4_dedup_buf != nullptr) {
+                CUDA_CHECK(cudaFree(cache.pmx4_dedup_buf));
+                cache.pmx4_dedup_buf = nullptr;
+                cache.pmx4_dedup_cap = 0;
+            }
+            int32_t * new_buf = nullptr;
+            if (cudaMalloc((void **) &new_buf, need_dedup * sizeof(int32_t)) == cudaSuccess) {
+                cache.pmx4_dedup_buf = new_buf;
+                cache.pmx4_dedup_cap = need_dedup;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+
+        static const bool fused_act_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_FUSED_UP_DOWN_ACT", true);
+        if (fused_act_enabled && !cache.vec_act_captured) {
+            const size_t max_blocks = (size_t) std::max<int64_t>(32, (max_act_ne01 + 31) / 32);
+            const size_t alloc_xh   = (size_t) MMID_MXFP4_VEC_MAX_T * 16 * max_blocks * 16;
+            const size_t alloc_xs   = (size_t) MMID_MXFP4_VEC_MAX_T * 16 * max_blocks;
+            if (cache.vec_act_xh == nullptr || cache.vec_act_cap_xh < alloc_xh) {
+                if (cache.vec_act_xh != nullptr) {
+                    CUDA_CHECK(cudaFree(cache.vec_act_xh));
+                    cache.vec_act_xh     = nullptr;
+                    cache.vec_act_cap_xh = 0;
+                }
+                half2 * new_xh = nullptr;
+                if (cudaMalloc((void **) &new_xh, alloc_xh * sizeof(half2)) == cudaSuccess) {
+                    cache.vec_act_xh     = new_xh;
+                    cache.vec_act_cap_xh = alloc_xh;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (cache.vec_act_xh != nullptr && (cache.vec_act_xs == nullptr || cache.vec_act_cap_xs < alloc_xs)) {
+                if (cache.vec_act_xs != nullptr) {
+                    CUDA_CHECK(cudaFree(cache.vec_act_xs));
+                    cache.vec_act_xs     = nullptr;
+                    cache.vec_act_cap_xs = 0;
+                }
+                float * new_xs = nullptr;
+                if (cudaMalloc((void **) &new_xs, alloc_xs * sizeof(float)) == cudaSuccess) {
+                    cache.vec_act_xs     = new_xs;
+                    cache.vec_act_cap_xs = alloc_xs;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+    }
 }
 
 // Optional fused epilogue matching build_relu_clamp (softcap_f32 + op_relu_sqr) bit-for-bit:
@@ -165,6 +500,22 @@ static __device__ __forceinline__ uint32_t mxfp4_decode_byte_prmt(const uint32_t
 
 // Populate 1 KB shared-memory lookup table lut256[b] = half2(e2m1(b & 0xF), e2m1(b >> 4)).
 // Clears -0.0h (code 8) to +0.0h so every entry matches kvalues_mxfp4 * 0.5f bit-for-bit.
+template <int NT>
+static __device__ __forceinline__ void mxfp4_init_lut256_ct(uint32_t * __restrict__ lut256, const int tid) {
+#pragma unroll
+    for (int i = tid; i < 256; i += NT) {
+        const uint32_t b = (uint32_t) i;
+        uint32_t v = mxfp4_decode_byte_prmt(b);
+        if ((b & 0x0Fu) == 8u) {
+            v &= 0xFFFF0000u;
+        }
+        if ((b & 0xF0u) == 0x80u) {
+            v &= 0x0000FFFFu;
+        }
+        lut256[i] = v;
+    }
+}
+
 static __device__ __forceinline__ void mxfp4_init_lut256(uint32_t * __restrict__ lut256, const int tid, const int nt) {
     for (int i = tid; i < 256; i += nt) {
         const uint32_t b = (uint32_t) i;
@@ -335,6 +686,42 @@ static __global__ void mmid_mxfp4_convert_act_rows(
 #endif
 }
 
+// Per-32-element block activation conversion for odd nb_row (ne00 % 64 == 32) in PMX4 decode.
+// Grid: ((n_blocks + 3) / 4, n_tokens * ne11), Block: 128 (4 warps, 1 warp per 32-elem block).
+static __global__ void mmid_mxfp4_convert_act_blocks32(
+        const float * __restrict__ src1, half2 * __restrict__ xh, float * __restrict__ xs,
+        const int64_t s11, const int64_t s12, const int ne11, const int n_blocks) {
+#if defined(FP16_AVAILABLE)
+    const int row  = blockIdx.y;
+    const int tok  = ne11 == 1 ? row : (row / ne11);
+    const int ch   = ne11 == 1 ? 0   : (row - tok * ne11);
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b    = blockIdx.x * 4 + wid;
+    if (b >= n_blocks) {
+        return;
+    }
+    const float    v     = src1[(int64_t) tok * s12 + (int64_t) ch * s11 + (int64_t) b * 32 + lane];
+    const float    amax  = warp_reduce_max<32>(fabsf(v));
+    const bool     nz    = amax > 1e-30f;
+    const float    s     = nz ? amax : 1.0f;
+    const float    id    = nz ? (1.0f / amax) : 0.0f;
+    const half     qh    = __float2half(v * id);
+    const uint32_t qh_u  = (uint32_t) __half_as_ushort(qh);
+    const uint32_t qh_hu = __shfl_down_sync(0xffffffffu, qh_u, 16, 32);
+    const int64_t  bo    = (int64_t) row * n_blocks + b;
+    if (lane < 16) {
+        xh[bo * 16 + lane] = mxfp4_h2(qh_u | (qh_hu << 16));
+    }
+    if (lane == 0) {
+        xs[bo] = s;
+    }
+#else
+    GGML_UNUSED_VARS(src1, xh, xs, s11, s12, ne11, n_blocks);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Prefill activation conversion: expert-sorted compact rows indexed by ids_src1.
 // Grid: n_assign, Block: 128 (4 warps).
 template <bool ALIGN8, bool K64NORM>
@@ -397,11 +784,15 @@ static __global__ void mmid_mxfp4_dedup_decode(
     if (tid == 0) {
         int n_uniq = 0;
         int n_skip = 0;
+        int tok    = 0;
+        int slot   = 0;
         for (int i = 0; i < n_assign; ++i) {
-            const int e    = s_e[i];
-            const int tok  = i / n_used;
-            const int slot = i - tok * n_used;
+            const int e      = s_e[i];
             const int packed = (tok << 16) | slot;
+            if (++slot == n_used) {
+                slot = 0;
+                ++tok;
+            }
             if (e < 0 || e >= n_experts) {
                 skip_hits[n_skip++] = packed;
                 continue;
@@ -423,13 +814,18 @@ static __global__ void mmid_mxfp4_dedup_decode(
             s_cur[u] = off;
             off += c;
         }
+        tok  = 0;
+        slot = 0;
         for (int i = 0; i < n_assign; ++i) {
-            const int e = s_e[i];
+            const int e      = s_e[i];
+            const int packed = (tok << 16) | slot;
+            if (++slot == n_used) {
+                slot = 0;
+                ++tok;
+            }
             if (e >= 0 && e < n_experts) {
-                const int u    = s_head[e];
-                const int tok  = i / n_used;
-                const int slot = i - tok * n_used;
-                packed_hits[s_cur[u]++] = (tok << 16) | slot;
+                const int u = s_head[e];
+                packed_hits[s_cur[u]++] = packed;
             }
         }
         meta[0] = n_uniq;
@@ -2243,6 +2639,648 @@ mmvq_mxfp4_sm60_blk2_kernel(
 }
 
 // =================================================================================================
+// Path 1B: Planar PMX4 Decode Kernels (T = 1..8, 100% 16B-aligned LDG.E.128, 0 SMEM weight staging)
+// =================================================================================================
+
+// Non-dedup PMX4 decode GEMV (T == 1, non-R4 shapes, or GGML_CUDA_PMX4_R4=0):
+// NT = 128 (4 warps, 16 subwarps of 8 lanes), RPB = 32 (2 rows per subwarp).
+// 3D grid (ceil(ne01/32), n_used, n_tokens) avoids software division; compile-time LUT init +
+// 32-bit block offsets + lean register footprint allow 12 CTAs/SM (48 warps/SM, <=40 regs, 0 spills).
+template <bool FUSE_RELU_SQR, bool STORE_ACT, bool FUSE_WRED>
+static __global__ void __launch_bounds__(128, 12)
+mmvq_pmx4_sm60_kernel(
+        const char * __restrict__ w,
+        const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids, const int64_t si1,
+        const float * __restrict__ probs, const int64_t p_s_slot, const int64_t p_s_tok,
+        float * __restrict__ dst,
+        const int ne01, const int n_experts, const int nb_row, const int ne11, const int n_used,
+        const int64_t nb02, const int64_t sd1, const int64_t sd2,
+        const float inv_limit, const float limit,
+        half2 * __restrict__ out_xh, float * __restrict__ out_xs, const bool skip_dst) {
+#if defined(FP16_AVAILABLE)
+    static_assert(!(FUSE_WRED && (FUSE_RELU_SQR || STORE_ACT)), "FUSE_WRED cannot combine with RELU_SQR or STORE_ACT");
+    constexpr int NT  = 128;
+    constexpr int RPB = 32;
+
+    const int  tid    = threadIdx.x;
+    const int  lane_k = tid & 7;
+    const int  sw     = tid >> 3; // 0..15
+    const int  row0   = blockIdx.x * RPB + 2 * sw;
+    const int  row1   = row0 + 1;
+    const bool ok0    = row0 < ne01;
+    const bool ok1    = row1 < ne01;
+
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    const int e    = ids[(int64_t) tok * si1 + slot];
+    if (e < 0 || e >= n_experts) {
+        if constexpr (!FUSE_WRED) {
+            if (!skip_dst && lane_k == 0) {
+                float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1 + row0;
+                if (ok0) { d[0] = 0.0f; }
+                if (ok1) { d[1] = 0.0f; }
+            }
+            if constexpr (STORE_ACT) {
+                const int     flat = tok * n_used + slot;
+                const int64_t bo   = (int64_t) flat * (ne01 >> 5) + blockIdx.x;
+                if (tid < 8) {
+                    ((uint2 *) (out_xh + bo * 16))[tid] = make_uint2(0u, 0u);
+                }
+                if (tid == 0) {
+                    out_xs[bo] = 1.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint32_t lut256[256];
+    __shared__ float s_act[STORE_ACT ? 32 : 1];
+    mxfp4_init_lut256_ct<NT>(lut256, tid);
+    __syncthreads();
+
+    const char *    wexp     = w + (size_t) e * (size_t) nb02;
+    const uint32_t  nblk_exp = (uint32_t) ne01 * (uint32_t) nb_row;
+    const uint32_t  row0_off = (uint32_t) (ok0 ? row0 : 0) * (uint32_t) nb_row;
+    const int       row1_off = (ok0 && ok1) ? nb_row : 0;
+    const uint4 *   qs0      = (const uint4 *) wexp + row0_off;
+    const uint8_t * e0       = (const uint8_t *) (wexp + (size_t) nblk_exp * 16) + row0_off;
+
+    const int     xrow = tok * ne11 + (ne11 == 1 ? 0 : slot);
+    const int     xbo  = xrow * nb_row + lane_k;
+    const uint4 * xp   = (const uint4 *) (xh + (int64_t) xbo * 16);
+    const float * xsp  = xs + xbo;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+#pragma unroll 1
+    for (int b = lane_k; b < nb_row; b += 8) {
+        const uint4   q0  = __ldg(qs0 + b);
+        const uint4   q1  = __ldg(qs0 + row1_off + b);
+        const uint8_t eb0 = __ldg(e0  + b);
+        const uint8_t eb1 = __ldg(e0  + row1_off + b);
+
+        half2 h0 = make_half2(0.0f, 0.0f);
+        half2 h1 = make_half2(0.0f, 0.0f);
+        if constexpr (STORE_ACT) {
+            {
+                const uint4 xv = __ldg(xp + 0);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.x, lut256), xv, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.x, lut256), xv, h1);
+            }
+            {
+                const uint4 xv = __ldg(xp + 1);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.y, lut256), xv, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.y, lut256), xv, h1);
+            }
+            {
+                const uint4 xv = __ldg(xp + 2);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.z, lut256), xv, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.z, lut256), xv, h1);
+            }
+            {
+                const uint4 xv = __ldg(xp + 3);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.w, lut256), xv, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.w, lut256), xv, h1);
+            }
+        } else {
+            {
+                const uint4 xv0 = __ldg(xp + 0);
+                const uint4 xv1 = __ldg(xp + 1);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.x, lut256), xv0, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.x, lut256), xv0, h1);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.y, lut256), xv1, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.y, lut256), xv1, h1);
+            }
+            {
+                const uint4 xv2 = __ldg(xp + 2);
+                const uint4 xv3 = __ldg(xp + 3);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.z, lut256), xv2, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.z, lut256), xv2, h1);
+                h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.w, lut256), xv3, h0);
+                h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.w, lut256), xv3, h1);
+            }
+        }
+        const float  xs_val = __ldg(xsp);
+        const float2 f2     = mxfp4_hsum_pair(h0, h1);
+        acc0 += ggml_cuda_e8m0_to_fp32(eb0) * xs_val * f2.x;
+        acc1 += ggml_cuda_e8m0_to_fp32(eb1) * xs_val * f2.y;
+        xp  += 32;
+        xsp += 8;
+    }
+
+    acc0 = warp_reduce_sum<8>(acc0);
+    acc1 = warp_reduce_sum<8>(acc1);
+
+    if constexpr (FUSE_WRED) {
+        if (lane_k == 0) {
+            const float prob = __ldg(probs + (int64_t) blockIdx.z * p_s_tok + (int64_t) blockIdx.y * p_s_slot);
+            float * d = dst + (int64_t) blockIdx.z * sd2 + row0;
+            if (ok0) { atomicAdd(d + 0, acc0 * prob); }
+            if (ok1) { atomicAdd(d + 1, acc1 * prob); }
+        }
+        GGML_UNUSED_VARS(n_used, sd1, inv_limit, limit, out_xh, out_xs, skip_dst, s_act);
+    } else {
+        GGML_UNUSED_VARS(probs, p_s_slot, p_s_tok);
+        if (lane_k == 0) {
+            const float v0 = ok0 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc0, inv_limit, limit) : 0.0f;
+            const float v1 = ok1 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc1, inv_limit, limit) : 0.0f;
+            if (!skip_dst) {
+                float * d = dst + (int64_t) blockIdx.z * sd2 + (int64_t) blockIdx.y * sd1 + row0;
+                if (ok0) { d[0] = v0; }
+                if (ok1) { d[1] = v1; }
+            }
+            if constexpr (STORE_ACT) {
+                s_act[2 * sw + 0] = v0;
+                s_act[2 * sw + 1] = v1;
+            }
+        }
+        if constexpr (STORE_ACT) {
+            __syncthreads();
+            if (tid < 32) {
+                const float    v     = s_act[tid];
+                const float    amax  = warp_reduce_max<32>(fabsf(v));
+                const bool     nz    = amax > 1e-30f;
+                const float    s_q   = nz ? amax : 1.0f;
+                const float    id    = nz ? (1.0f / amax) : 0.0f;
+                const half     qh    = __float2half(v * id);
+                const uint32_t qh_u  = (uint32_t) __half_as_ushort(qh);
+                const uint32_t qh_hu = __shfl_down_sync(0xffffffffu, qh_u, 16, 32);
+                const int      flat  = (int) blockIdx.z * n_used + (int) blockIdx.y;
+                const int64_t  bo    = (int64_t) flat * (ne01 >> 5) + blockIdx.x;
+                if (tid < 16) {
+                    out_xh[bo * 16 + tid] = mxfp4_h2(qh_u | (qh_hu << 16));
+                }
+                if (tid == 0) {
+                    out_xs[bo] = s_q;
+                }
+            }
+        } else {
+            GGML_UNUSED_VARS(n_used, out_xh, out_xs, s_act);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids, si1, probs, p_s_slot, p_s_tok, dst, ne01, n_experts, nb_row,
+                     ne11, n_used, nb02, sd1, sd2, inv_limit, limit, out_xh, out_xs, skip_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// 4-row/subwarp single-wave PMX4 decode GEMV (RPB = 64, NT = 128, ne01 % 64 == 0, T = 2..8):
+// Amortizes each 64B activation block across 4 rows (2x lower act bandwidth, 2x fewer CTAs/lut inits/barriers),
+// fitting 400..480 CTAs at T=4 into ONE single wave on 56 SMs (<= 48..56 regs, 9..10 CTAs/SM, 0 spills).
+template <bool FUSE_RELU_SQR, bool STORE_ACT, bool FUSE_WRED>
+static __global__ void __launch_bounds__(128, STORE_ACT ? 9 : 10)
+mmvq_pmx4_sm60_r4_kernel(
+        const char * __restrict__ w,
+        const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids, const int64_t si1,
+        const float * __restrict__ probs, const int64_t p_s_slot, const int64_t p_s_tok,
+        float * __restrict__ dst,
+        const int ne01, const int n_experts, const int nb_row, const int ne11, const int n_used,
+        const int64_t nb02, const int64_t sd1, const int64_t sd2,
+        const float inv_limit, const float limit,
+        half2 * __restrict__ out_xh, float * __restrict__ out_xs, const bool skip_dst) {
+#if defined(FP16_AVAILABLE)
+    static_assert(!(FUSE_WRED && (FUSE_RELU_SQR || STORE_ACT)), "FUSE_WRED cannot combine with RELU_SQR or STORE_ACT");
+    constexpr int NT  = 128;
+    constexpr int RPB = 64;
+
+    const int tid    = threadIdx.x;
+    const int lane_k = tid & 7;
+    const int sw     = tid >> 3; // 0..15
+    const int row0   = blockIdx.x * RPB + 4 * sw;
+
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    const int e    = ids[(int64_t) tok * si1 + slot];
+    if (e < 0 || e >= n_experts) {
+        if constexpr (!FUSE_WRED) {
+            if (!skip_dst && lane_k == 0) {
+                float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1 + row0;
+                d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = 0.0f;
+            }
+            if constexpr (STORE_ACT) {
+                const int     flat = tok * n_used + slot;
+                const int64_t bo0  = (int64_t) flat * (ne01 >> 5) + (int64_t) blockIdx.x * 2;
+                if (tid < 16) {
+                    ((uint2 *) (out_xh + bo0 * 16))[tid] = make_uint2(0u, 0u);
+                }
+                if (tid < 2) {
+                    out_xs[bo0 + tid] = 1.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    __shared__ __align__(16) uint32_t lut256[256];
+    __shared__ float s_act[STORE_ACT ? 64 : 1];
+    mxfp4_init_lut256_ct<NT>(lut256, tid);
+    __syncthreads();
+
+    const char *    wexp     = w + (size_t) e * (size_t) nb02;
+    const uint32_t  nblk_exp = (uint32_t) ne01 * (uint32_t) nb_row;
+    const uint32_t  row0_off = (uint32_t) row0 * (uint32_t) nb_row;
+    const uint4 *   qs0      = (const uint4 *) wexp + row0_off;
+    const uint8_t * e0       = (const uint8_t *) (wexp + (size_t) nblk_exp * 16) + row0_off;
+
+    const int     xrow = tok * ne11 + (ne11 == 1 ? 0 : slot);
+    const int     xbo  = xrow * nb_row + lane_k;
+    const uint4 * xp   = (const uint4 *) (xh + (int64_t) xbo * 16);
+    const float * xsp  = xs + xbo;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+
+#pragma unroll 1
+    for (int b = lane_k; b < nb_row; b += 8) {
+        const uint4 q0 = __ldg(qs0 + b);
+        const uint4 q1 = __ldg(qs0 + b + nb_row);
+        const uint4 q2 = __ldg(qs0 + b + 2 * nb_row);
+        const uint4 q3 = __ldg(qs0 + b + 3 * nb_row);
+
+        half2 h0 = make_half2(0.0f, 0.0f);
+        half2 h1 = make_half2(0.0f, 0.0f);
+        half2 h2 = make_half2(0.0f, 0.0f);
+        half2 h3 = make_half2(0.0f, 0.0f);
+        {
+            const uint4 xv = __ldg(xp + 0);
+            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.x, lut256), xv, h0);
+            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.x, lut256), xv, h1);
+            h2 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q2.x, lut256), xv, h2);
+            h3 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q3.x, lut256), xv, h3);
+        }
+        {
+            const uint4 xv = __ldg(xp + 1);
+            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.y, lut256), xv, h0);
+            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.y, lut256), xv, h1);
+            h2 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q2.y, lut256), xv, h2);
+            h3 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q3.y, lut256), xv, h3);
+        }
+        {
+            const uint4 xv = __ldg(xp + 2);
+            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.z, lut256), xv, h0);
+            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.z, lut256), xv, h1);
+            h2 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q2.z, lut256), xv, h2);
+            h3 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q3.z, lut256), xv, h3);
+        }
+        {
+            const uint4 xv = __ldg(xp + 3);
+            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.w, lut256), xv, h0);
+            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.w, lut256), xv, h1);
+            h2 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q2.w, lut256), xv, h2);
+            h3 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q3.w, lut256), xv, h3);
+        }
+        const float  xs_val = __ldg(xsp);
+        const float2 f01    = mxfp4_hsum_pair(h0, h1);
+        const float2 f23    = mxfp4_hsum_pair(h2, h3);
+        acc0 += ggml_cuda_e8m0_to_fp32(__ldg(e0 + b))              * xs_val * f01.x;
+        acc1 += ggml_cuda_e8m0_to_fp32(__ldg(e0 + b + nb_row))     * xs_val * f01.y;
+        acc2 += ggml_cuda_e8m0_to_fp32(__ldg(e0 + b + 2 * nb_row)) * xs_val * f23.x;
+        acc3 += ggml_cuda_e8m0_to_fp32(__ldg(e0 + b + 3 * nb_row)) * xs_val * f23.y;
+        xp  += 32;
+        xsp += 8;
+    }
+
+    acc0 = warp_reduce_sum<8>(acc0);
+    acc1 = warp_reduce_sum<8>(acc1);
+    acc2 = warp_reduce_sum<8>(acc2);
+    acc3 = warp_reduce_sum<8>(acc3);
+
+    if constexpr (FUSE_WRED) {
+        if (lane_k == 0) {
+            const float prob = __ldg(probs + (int64_t) tok * p_s_tok + (int64_t) slot * p_s_slot);
+            float * d = dst + (int64_t) tok * sd2 + row0;
+            atomicAdd(d + 0, acc0 * prob);
+            atomicAdd(d + 1, acc1 * prob);
+            atomicAdd(d + 2, acc2 * prob);
+            atomicAdd(d + 3, acc3 * prob);
+        }
+        GGML_UNUSED_VARS(n_used, sd1, inv_limit, limit, out_xh, out_xs, skip_dst, s_act);
+    } else {
+        GGML_UNUSED_VARS(probs, p_s_slot, p_s_tok);
+        if (lane_k == 0) {
+            const float v0 = mxfp4_epilogue<FUSE_RELU_SQR>(acc0, inv_limit, limit);
+            const float v1 = mxfp4_epilogue<FUSE_RELU_SQR>(acc1, inv_limit, limit);
+            const float v2 = mxfp4_epilogue<FUSE_RELU_SQR>(acc2, inv_limit, limit);
+            const float v3 = mxfp4_epilogue<FUSE_RELU_SQR>(acc3, inv_limit, limit);
+            if (!skip_dst) {
+                float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1 + row0;
+                d[0] = v0; d[1] = v1; d[2] = v2; d[3] = v3;
+            }
+            if constexpr (STORE_ACT) {
+                s_act[4 * sw + 0] = v0;
+                s_act[4 * sw + 1] = v1;
+                s_act[4 * sw + 2] = v2;
+                s_act[4 * sw + 3] = v3;
+            }
+        }
+        if constexpr (STORE_ACT) {
+            __syncthreads();
+            const int wid  = tid >> 5;
+            const int lane = tid & 31;
+            if (wid < 2) {
+                const float    v     = s_act[wid * 32 + lane];
+                const float    amax  = warp_reduce_max<32>(fabsf(v));
+                const bool     nz    = amax > 1e-30f;
+                const float    s_q   = nz ? amax : 1.0f;
+                const float    id    = nz ? (1.0f / amax) : 0.0f;
+                const half     qh    = __float2half(v * id);
+                const uint32_t qh_u  = (uint32_t) __half_as_ushort(qh);
+                const uint32_t qh_hu = __shfl_down_sync(0xffffffffu, qh_u, 16, 32);
+                const int      flat  = tok * n_used + slot;
+                const int64_t  bo    = (int64_t) flat * (ne01 >> 5) + (int64_t) blockIdx.x * 2 + wid;
+                if (lane < 16) {
+                    out_xh[bo * 16 + lane] = mxfp4_h2(qh_u | (qh_hu << 16));
+                }
+                if (lane == 0) {
+                    out_xs[bo] = s_q;
+                }
+            }
+        } else {
+            GGML_UNUSED_VARS(n_used, out_xh, out_xs, s_act);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids, si1, probs, p_s_slot, p_s_tok, dst, ne01, n_experts, nb_row,
+                     ne11, n_used, nb02, sd1, sd2, inv_limit, limit, out_xh, out_xs, skip_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Stream-decoded 1-word-at-a-time helper for 2 tokens sharing one decoded weight word.
+static __device__ __forceinline__ void pmx4_step_word_2tok(
+        const uint32_t qw, const uint32_t * __restrict__ lut256,
+        const uint4 * __restrict__ pa, const uint4 * __restrict__ pb,
+        half2 & ha, half2 & hb) {
+    const uint4 wv = mxfp4_decode_u4<false>(qw, lut256);
+    ha = mxfp4_hfma2_u4(wv, __ldg(pa), ha);
+    hb = mxfp4_hfma2_u4(wv, __ldg(pb), hb);
+}
+
+// 2-row/subwarp low-register token-expert dedup PMX4 decode kernel (T = 2..8, opt-in GGML_CUDA_PMX4_DEDUP=1):
+// NT = 128 (4 warps, 16 subwarps of 8 lanes), RPB = 32 (2 rows per subwarp — matches mmvq_pmx4_sm60_kernel).
+// Processes up to 2 hits per pass (g0 += 2):
+//   - 1 hit  (~70% of unique experts at T=4): pure-register 2-row path matching mmvq_pmx4_sm60_kernel.
+//   - 2 hits (~25% of unique experts at T=4): loads q0/q1 ONCE from HBM2, decodes each word ONCE across both tokens.
+// __launch_bounds__(128, 9) holds REG = 56, STACK = 0 (0 spills), SHARED = 1040..1296 B (9 CTAs/SM = 36 warps/SM on sm_60).
+template <bool FUSE_RELU_SQR, bool STORE_ACT, bool FUSE_WRED>
+static __global__ void __launch_bounds__(128, 9)
+mmvq_pmx4_sm60_dedup_kernel(
+        const char * __restrict__ w,
+        const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ meta,
+        const int32_t * __restrict__ uniq_exp, const int32_t * __restrict__ uniq_off, const int32_t * __restrict__ uniq_cnt,
+        const int32_t * __restrict__ packed_hits, const int32_t * __restrict__ skip_hits,
+        const float * __restrict__ probs, const int64_t p_s_slot, const int64_t p_s_tok,
+        float * __restrict__ dst,
+        const int ne01, const int nb_row, const int ne11, const int n_used, const int n_assign,
+        const int64_t nb02, const int64_t sd1, const int64_t sd2,
+        const float inv_limit, const float limit,
+        half2 * __restrict__ out_xh, float * __restrict__ out_xs, const bool skip_dst) {
+#if defined(FP16_AVAILABLE)
+    static_assert(!(FUSE_WRED && (FUSE_RELU_SQR || STORE_ACT)), "FUSE_WRED cannot combine with RELU_SQR or STORE_ACT");
+    constexpr int NT  = 128;
+    constexpr int RPB = 32;
+
+    const int  tid    = threadIdx.x;
+    const int  lane_k = tid & 7;
+    const int  sw     = tid >> 3; // 0..15
+    const int  row0   = blockIdx.x * RPB + 2 * sw;
+    const int  row1   = row0 + 1;
+    const bool ok0    = row0 < ne01;
+    const bool ok1    = row1 < ne01;
+
+    const int n_uniq = meta[0];
+    const int n_skip = meta[1];
+    const int by     = blockIdx.y;
+
+    if (by >= n_assign - n_skip) {
+        if constexpr (!FUSE_WRED) {
+            const int packed = skip_hits[n_assign - 1 - by];
+            const int tok    = packed >> 16;
+            const int slot   = packed & 0xFFFF;
+            if (!skip_dst && lane_k == 0) {
+                float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1;
+                if (ok0) { d[row0] = 0.0f; }
+                if (ok1) { d[row1] = 0.0f; }
+            }
+            if constexpr (STORE_ACT) {
+                const int     flat = tok * n_used + slot;
+                const int64_t bo   = (int64_t) flat * (ne01 >> 5) + blockIdx.x;
+                if (tid < 8) {
+                    ((uint2 *) (out_xh + bo * 16))[tid] = make_uint2(0u, 0u);
+                }
+                if (tid == 0) {
+                    out_xs[bo] = 1.0f;
+                }
+            }
+        }
+        return;
+    }
+    if (by >= n_uniq) {
+        return;
+    }
+
+    __shared__ __align__(16) uint32_t lut256[256];
+    __shared__ float s_act[STORE_ACT ? 2 : 1][STORE_ACT ? 32 : 1];
+    __shared__ int   s_packed[2];
+    __shared__ int   s_xoff[2];
+    __shared__ float s_prob[FUSE_WRED ? 2 : 1];
+
+    mxfp4_init_lut256_ct<NT>(lut256, tid);
+    __syncthreads();
+
+    const int e   = uniq_exp[by];
+    const int off = uniq_off[by];
+    const int cnt = uniq_cnt[by];
+
+    const char *    wexp     = w + (size_t) e * (size_t) nb02;
+    const size_t    nblk_exp = (size_t) ne01 * (size_t) nb_row;
+    const size_t    row0_off = (size_t) (ok0 ? row0 : 0) * (size_t) nb_row;
+    const int       row1_off = (ok0 && ok1) ? nb_row : 0;
+    const uint4 *   qs0      = (const uint4 *) wexp + row0_off;
+    const uint8_t * e0       = (const uint8_t *) (wexp + nblk_exp * 16) + row0_off;
+    const uint4 *   xh4      = (const uint4 *) xh;
+
+    for (int g0 = 0; g0 < cnt; g0 += 2) {
+        const bool has2 = (g0 + 1) < cnt;
+        if (tid < (has2 ? 2 : 1)) {
+            const int p    = packed_hits[off + g0 + tid];
+            const int tok  = p >> 16;
+            const int slot = p & 0xFFFF;
+            const int xrow = tok * ne11 + (ne11 == 1 ? 0 : slot);
+            s_packed[tid]  = p;
+            s_xoff[tid]    = xrow * nb_row;
+            if constexpr (FUSE_WRED) {
+                s_prob[tid] = __ldg(probs + (int64_t) tok * p_s_tok + (int64_t) slot * p_s_slot);
+            }
+        }
+        __syncthreads();
+
+        float acc0a = 0.0f, acc1a = 0.0f;
+        float acc0b = 0.0f, acc1b = 0.0f;
+
+        if (!has2) {
+            const uint4 * xp0 = xh4 + (((int64_t) (s_xoff[0] + lane_k)) << 2);
+#pragma unroll 1
+            for (int b = lane_k; b < nb_row; b += 8) {
+                const uint4 q0 = __ldg(qs0 + b);
+                const uint4 q1 = __ldg(qs0 + row1_off + b);
+                half2 h0 = make_half2(0.0f, 0.0f);
+                half2 h1 = make_half2(0.0f, 0.0f);
+                {
+                    const uint4 xv = __ldg(xp0 + 0);
+                    h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.x, lut256), xv, h0);
+                    h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.x, lut256), xv, h1);
+                }
+                {
+                    const uint4 xv = __ldg(xp0 + 1);
+                    h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.y, lut256), xv, h0);
+                    h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.y, lut256), xv, h1);
+                }
+                {
+                    const uint4 xv = __ldg(xp0 + 2);
+                    h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.z, lut256), xv, h0);
+                    h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.z, lut256), xv, h1);
+                }
+                {
+                    const uint4 xv = __ldg(xp0 + 3);
+                    h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.w, lut256), xv, h0);
+                    h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.w, lut256), xv, h1);
+                }
+                const float  dw0 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + b));
+                const float  dw1 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + row1_off + b));
+                const float  xs0 = __ldg(xs + s_xoff[0] + b);
+                const float2 f2  = mxfp4_hsum_pair(h0, h1);
+                acc0a += dw0 * xs0 * f2.x;
+                acc1a += dw1 * xs0 * f2.y;
+                xp0  += 32;
+            }
+        } else {
+            const uint4 * xp0 = xh4 + (((int64_t) (s_xoff[0] + lane_k)) << 2);
+            const uint4 * xp1 = xh4 + (((int64_t) (s_xoff[1] + lane_k)) << 2);
+#pragma unroll 1
+            for (int b = lane_k; b < nb_row; b += 8) {
+                const uint4 q0 = __ldg(qs0 + b);
+                const uint4 q1 = __ldg(qs0 + row1_off + b);
+                {
+                    half2 h0a = make_half2(0.0f, 0.0f);
+                    half2 h0b = make_half2(0.0f, 0.0f);
+                    pmx4_step_word_2tok(q0.x, lut256, xp0 + 0, xp1 + 0, h0a, h0b);
+                    pmx4_step_word_2tok(q0.y, lut256, xp0 + 1, xp1 + 1, h0a, h0b);
+                    pmx4_step_word_2tok(q0.z, lut256, xp0 + 2, xp1 + 2, h0a, h0b);
+                    pmx4_step_word_2tok(q0.w, lut256, xp0 + 3, xp1 + 3, h0a, h0b);
+                    const float  dw0 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + b));
+                    const float2 f0  = mxfp4_hsum_pair(h0a, h0b);
+                    acc0a += dw0 * __ldg(xs + s_xoff[0] + b) * f0.x;
+                    acc0b += dw0 * __ldg(xs + s_xoff[1] + b) * f0.y;
+                }
+                {
+                    half2 h1a = make_half2(0.0f, 0.0f);
+                    half2 h1b = make_half2(0.0f, 0.0f);
+                    pmx4_step_word_2tok(q1.x, lut256, xp0 + 0, xp1 + 0, h1a, h1b);
+                    pmx4_step_word_2tok(q1.y, lut256, xp0 + 1, xp1 + 1, h1a, h1b);
+                    pmx4_step_word_2tok(q1.z, lut256, xp0 + 2, xp1 + 2, h1a, h1b);
+                    pmx4_step_word_2tok(q1.w, lut256, xp0 + 3, xp1 + 3, h1a, h1b);
+                    const float  dw1 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + row1_off + b));
+                    const float2 f1  = mxfp4_hsum_pair(h1a, h1b);
+                    acc1a += dw1 * __ldg(xs + s_xoff[0] + b) * f1.x;
+                    acc1b += dw1 * __ldg(xs + s_xoff[1] + b) * f1.y;
+                }
+                xp0  += 32;
+                xp1  += 32;
+            }
+        }
+
+        acc0a = warp_reduce_sum<8>(acc0a);
+        acc1a = warp_reduce_sum<8>(acc1a);
+        if (has2) {
+            acc0b = warp_reduce_sum<8>(acc0b);
+            acc1b = warp_reduce_sum<8>(acc1b);
+        }
+
+        if (lane_k == 0) {
+            auto emit = [&](const int k, const float a0, const float a1) {
+                if constexpr (FUSE_WRED) {
+                    const int   tok  = s_packed[k] >> 16;
+                    const float prob = s_prob[k];
+                    float * d = dst + (int64_t) tok * sd2;
+                    if (ok0) { atomicAdd(d + row0, a0 * prob); }
+                    if (ok1) { atomicAdd(d + row1, a1 * prob); }
+                } else {
+                    const float v0 = ok0 ? mxfp4_epilogue<FUSE_RELU_SQR>(a0, inv_limit, limit) : 0.0f;
+                    const float v1 = ok1 ? mxfp4_epilogue<FUSE_RELU_SQR>(a1, inv_limit, limit) : 0.0f;
+                    if (!skip_dst) {
+                        const int p    = s_packed[k];
+                        const int tok  = p >> 16;
+                        const int slot = p & 0xFFFF;
+                        float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1;
+                        if (ok0) { d[row0] = v0; }
+                        if (ok1) { d[row1] = v1; }
+                    }
+                    if constexpr (STORE_ACT) {
+                        s_act[k][2 * sw + 0] = v0;
+                        s_act[k][2 * sw + 1] = v1;
+                    }
+                }
+            };
+            emit(0, acc0a, acc1a);
+            if (has2) { emit(1, acc0b, acc1b); }
+        }
+
+        if constexpr (STORE_ACT) {
+            __syncthreads();
+            const int wid  = tid >> 5;
+            const int lane = tid & 31;
+            if (wid < (has2 ? 2 : 1)) {
+                const float    v     = s_act[wid][lane];
+                const float    amax  = warp_reduce_max<32>(fabsf(v));
+                const bool     nz    = amax > 1e-30f;
+                const float    s_q   = nz ? amax : 1.0f;
+                const float    id    = nz ? (1.0f / amax) : 0.0f;
+                const half     qh    = __float2half(v * id);
+                const uint32_t qh_u  = (uint32_t) __half_as_ushort(qh);
+                const uint32_t qh_hu = __shfl_down_sync(0xffffffffu, qh_u, 16, 32);
+                const int      p     = s_packed[wid];
+                const int      tok   = p >> 16;
+                const int      slot  = p & 0xFFFF;
+                const int      flat  = tok * n_used + slot;
+                const int64_t  bo    = (int64_t) flat * (ne01 >> 5) + blockIdx.x;
+                if (lane < 16) {
+                    out_xh[bo * 16 + lane] = mxfp4_h2(qh_u | (qh_hu << 16));
+                }
+                if (lane == 0) {
+                    out_xs[bo] = s_q;
+                }
+            }
+        }
+        if (g0 + 2 < cnt) {
+            __syncthreads();
+        }
+    }
+    if constexpr (FUSE_WRED) {
+        GGML_UNUSED_VARS(sd1, inv_limit, limit, out_xh, out_xs, skip_dst, s_act, n_used);
+    } else {
+        GGML_UNUSED_VARS(probs, p_s_slot, p_s_tok, s_prob);
+        if constexpr (!STORE_ACT) {
+            GGML_UNUSED_VARS(out_xh, out_xs, s_act, n_used);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, meta, uniq_exp, uniq_off, uniq_cnt, packed_hits, skip_hits,
+                     probs, p_s_slot, p_s_tok, dst, ne01, nb_row, ne11, n_used, n_assign,
+                     nb02, sd1, sd2, inv_limit, limit, out_xh, out_xs, skip_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// =================================================================================================
 // Path 2: Prefill Grouped GEMM (dst->ne[2] > 8)
 // Pure device-side count / scan+tile / scatter / zero-skipped -> convert_act_sorted -> HFMA2 GEMM.
 // =================================================================================================
@@ -2476,6 +3514,315 @@ static __global__ void mmid_mxfp4_scan_and_tiles_3bkt(
     if (e == n_experts - 1) {
         d_n_tiles[2] = scan[e];
     }
+}
+
+// 3-bucket tile table builder for planar PMX4 tile_mode=129 with small-M fast-path:
+//   Bucket 0 (TN=32): full 32-col chunks + remainder in [17..31]
+//   Bucket 1 (TN=16): remainder in [small_m+1..16]
+//   Bucket 2 (SMALL_M): remainder in [1..small_m] (1 <= small_m <= 4)
+static __global__ void mmid_mxfp4_scan_and_tiles_smallm(
+        const int32_t * __restrict__ counts,
+        int32_t * __restrict__ bounds, int32_t * __restrict__ cursor,
+        int32_t * __restrict__ d_n_tiles,
+        int32_t * __restrict__ tile_expert,  int32_t * __restrict__ tile_col0,
+        int32_t * __restrict__ tile_expert2, int32_t * __restrict__ tile_col02,
+        int32_t * __restrict__ tile_expert3, int32_t * __restrict__ tile_col03,
+        const int n_experts, const int small_m) {
+    __shared__ int32_t scan[MMID_MXFP4_MAX_EXP];
+    const int e    = threadIdx.x;
+    const int nthr = blockDim.x;
+    const int cnt  = e < n_experts ? counts[e] : 0;
+
+    scan[e] = cnt;
+    __syncthreads();
+    for (int off = 1; off < nthr; off <<= 1) {
+        const int v = e >= off ? scan[e - off] : 0;
+        __syncthreads();
+        scan[e] += v;
+        __syncthreads();
+    }
+    const int b0 = scan[e] - cnt;
+    if (e < n_experts) {
+        bounds[e] = b0;
+        cursor[e] = b0;
+    }
+    if (e == n_experts - 1) {
+        bounds[n_experts] = scan[e];
+    }
+    __syncthreads();
+
+    const int q32     = cnt >> 5;
+    const int r32     = cnt & 31;
+    const int rem_off = q32 << 5;
+    const int nt1     = q32 + (r32 >= 17 ? 1 : 0);
+    const int nt2     = (r32 > small_m && r32 <= 16) ? 1 : 0;
+    const int nt3     = (r32 >= 1 && r32 <= small_m) ? 1 : 0;
+
+    // Bucket 0: TN=32
+    scan[e] = nt1;
+    __syncthreads();
+    for (int off = 1; off < nthr; off <<= 1) {
+        const int v = e >= off ? scan[e - off] : 0;
+        __syncthreads();
+        scan[e] += v;
+        __syncthreads();
+    }
+    const int start1 = scan[e] - nt1;
+    for (int i = 0; i < nt1; ++i) {
+        tile_expert[start1 + i] = e;
+        tile_col0[start1 + i]   = b0 + i * 32;
+    }
+    if (e == n_experts - 1) {
+        d_n_tiles[0] = scan[e];
+    }
+    __syncthreads();
+
+    // Bucket 1: TN=16 (small_m < r32 <= 16)
+    scan[e] = nt2;
+    __syncthreads();
+    for (int off = 1; off < nthr; off <<= 1) {
+        const int v = e >= off ? scan[e - off] : 0;
+        __syncthreads();
+        scan[e] += v;
+        __syncthreads();
+    }
+    const int start2 = scan[e] - nt2;
+    if (nt2) {
+        tile_expert2[start2] = e;
+        tile_col02[start2]   = b0 + rem_off;
+    }
+    if (e == n_experts - 1) {
+        d_n_tiles[1] = scan[e];
+    }
+    __syncthreads();
+
+    // Bucket 2: SMALL_M (1 <= r32 <= small_m)
+    scan[e] = nt3;
+    __syncthreads();
+    for (int off = 1; off < nthr; off <<= 1) {
+        const int v = e >= off ? scan[e - off] : 0;
+        __syncthreads();
+        scan[e] += v;
+        __syncthreads();
+    }
+    const int start3 = scan[e] - nt3;
+    if (nt3) {
+        tile_expert3[start3] = e;
+        tile_col03[start3]   = b0 + rem_off;
+    }
+    if (e == n_experts - 1) {
+        d_n_tiles[2] = scan[e];
+    }
+}
+
+// Persistent register-direct PMX4 prefill kernel for small-M remainder tiles (1 <= m <= 4).
+// Avoids SMEM ws/xsm staging, K64NORM weight-ratio scaling, inner-loop barriers, and 14/16..15/16 wasted TN=16 columns.
+// Computes TM = 64 rows per CTA in two 32-row passes (2 rows/subwarp, NT=128) and emits coalesced 128B stores
+// and/or bit-exact K64NORM fused activation cache (STORE_ACT) matching mmid16_mxfp4_gemm_p.
+template <bool FUSE_RELU_SQR, bool INDIRECT_X, bool STORE_ACT>
+static __global__ void __launch_bounds__(128, 8)
+pmx4_prefill_small_m_kernel(
+        const char * __restrict__ w,
+        const half2 * __restrict__ xh, const float * __restrict__ xs,
+        const int32_t * __restrict__ ids_src1,
+        const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_bounds,
+        const int32_t * __restrict__ d_n_tiles,
+        const int32_t * __restrict__ tile_expert, const int32_t * __restrict__ tile_col0,
+        float * __restrict__ dst,
+        const int ne01, const int n_used, const int nkb,
+        const int64_t nb02, const int64_t sd1, const int64_t sd2,
+        const float inv_limit, const float limit,
+        const bool persist,
+        half2 * __restrict__ out_xh, float * __restrict__ out_xs,
+        const int nkb_down, const bool skip_dst) {
+#if defined(FP16_AVAILABLE)
+    constexpr int NT = 128;
+    const int n_tiles     = *d_n_tiles;
+    const int m_tile      = persist ? (int) blockIdx.x : (int) blockIdx.y;
+    const int tile0       = persist ? (int) blockIdx.y : (int) blockIdx.x;
+    const int tile_stride = persist ? (int) gridDim.y  : (int) gridDim.x;
+    if (tile0 >= n_tiles) {
+        return;
+    }
+
+    __shared__ __align__(16) uint32_t lut256[256];
+    __shared__ float s_out[4][65];
+    __shared__ int   s_xrow[4];
+    __shared__ int   s_dst[4];
+
+    const int tid    = threadIdx.x;
+    const int lane_k = tid & 7;
+    const int sw     = tid >> 3; // 0..15
+    const int wid    = tid >> 5;
+    const int lane   = tid & 31;
+    const int nb_row = nkb * 2;
+    const int row_base = m_tile * 64;
+    const uint32_t nblk_exp = (uint32_t) ne01 * (uint32_t) nb_row;
+    const uint4 * xh4 = (const uint4 *) xh;
+
+    mxfp4_init_lut256_ct<NT>(lut256, tid);
+    __syncthreads();
+
+    for (int tile_idx = tile0; tile_idx < n_tiles; tile_idx += tile_stride) {
+        const int e = tile_expert[tile_idx];
+        if (e < 0) {
+            continue;
+        }
+        const int c0   = tile_col0[tile_idx];
+        const int cend = expert_bounds[e + 1];
+        const int m    = cend - c0; // 1..4
+        if (tid < m) {
+            s_xrow[tid] = INDIRECT_X ? __ldg(&ids_src1[c0 + tid]) : (c0 + tid);
+            s_dst[tid]  = __ldg(&ids_dst[c0 + tid]);
+        }
+        __syncthreads();
+
+        const char *    wexp   = w + (size_t) e * (size_t) nb02;
+        const uint4 *   qs_exp = (const uint4 *) wexp;
+        const uint8_t * e_exp  = (const uint8_t *) (wexp + (size_t) nblk_exp * 16);
+
+        for (int rp = 0; rp < 2; ++rp) {
+            const int  r0_loc = rp * 32 + 2 * sw;
+            const int  row0   = row_base + r0_loc;
+            const int  row1   = row0 + 1;
+            const bool ok0    = row0 < ne01;
+            const bool ok1    = row1 < ne01;
+            const uint32_t row0_off = (uint32_t) (ok0 ? row0 : 0) * (uint32_t) nb_row;
+            const int      row1_off = (ok0 && ok1) ? nb_row : 0;
+            const uint4 *   qs0 = qs_exp + row0_off;
+            const uint8_t * e0  = e_exp  + row0_off;
+
+            for (int g0 = 0; g0 < m; g0 += 2) {
+                const bool has2 = (g0 + 1) < m;
+                const int  xoff0 = s_xrow[g0] * nb_row;
+                float acc0a = 0.0f, acc1a = 0.0f;
+                float acc0b = 0.0f, acc1b = 0.0f;
+
+                if (!has2) {
+                    const uint4 * xp0 = xh4 + (((int64_t) (xoff0 + lane_k)) << 2);
+#pragma unroll 1
+                    for (int b = lane_k; b < nb_row; b += 8) {
+                        const uint4 q0 = __ldg(qs0 + b);
+                        const uint4 q1 = __ldg(qs0 + row1_off + b);
+                        half2 h0 = make_half2(0.0f, 0.0f);
+                        half2 h1 = make_half2(0.0f, 0.0f);
+                        {
+                            const uint4 xv = __ldg(xp0 + 0);
+                            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.x, lut256), xv, h0);
+                            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.x, lut256), xv, h1);
+                        }
+                        {
+                            const uint4 xv = __ldg(xp0 + 1);
+                            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.y, lut256), xv, h0);
+                            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.y, lut256), xv, h1);
+                        }
+                        {
+                            const uint4 xv = __ldg(xp0 + 2);
+                            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.z, lut256), xv, h0);
+                            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.z, lut256), xv, h1);
+                        }
+                        {
+                            const uint4 xv = __ldg(xp0 + 3);
+                            h0 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q0.w, lut256), xv, h0);
+                            h1 = mxfp4_hfma2_u4(mxfp4_decode_u4<false>(q1.w, lut256), xv, h1);
+                        }
+                        const float  xs0 = __ldg(xs + xoff0 + b);
+                        const float2 f2  = mxfp4_hsum_pair(h0, h1);
+                        acc0a += ggml_cuda_e8m0_to_fp32(__ldg(e0 + b))            * xs0 * f2.x;
+                        acc1a += ggml_cuda_e8m0_to_fp32(__ldg(e0 + row1_off + b)) * xs0 * f2.y;
+                        xp0 += 32;
+                    }
+                } else {
+                    const int     xoff1 = s_xrow[g0 + 1] * nb_row;
+                    const uint4 * xp0   = xh4 + (((int64_t) (xoff0 + lane_k)) << 2);
+                    const uint4 * xp1   = xh4 + (((int64_t) (xoff1 + lane_k)) << 2);
+#pragma unroll 1
+                    for (int b = lane_k; b < nb_row; b += 8) {
+                        const uint4 q0 = __ldg(qs0 + b);
+                        const uint4 q1 = __ldg(qs0 + row1_off + b);
+                        {
+                            half2 h0a = make_half2(0.0f, 0.0f);
+                            half2 h0b = make_half2(0.0f, 0.0f);
+                            pmx4_step_word_2tok(q0.x, lut256, xp0 + 0, xp1 + 0, h0a, h0b);
+                            pmx4_step_word_2tok(q0.y, lut256, xp0 + 1, xp1 + 1, h0a, h0b);
+                            pmx4_step_word_2tok(q0.z, lut256, xp0 + 2, xp1 + 2, h0a, h0b);
+                            pmx4_step_word_2tok(q0.w, lut256, xp0 + 3, xp1 + 3, h0a, h0b);
+                            const float  dw0 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + b));
+                            const float2 f0  = mxfp4_hsum_pair(h0a, h0b);
+                            acc0a += dw0 * __ldg(xs + xoff0 + b) * f0.x;
+                            acc0b += dw0 * __ldg(xs + xoff1 + b) * f0.y;
+                        }
+                        {
+                            half2 h1a = make_half2(0.0f, 0.0f);
+                            half2 h1b = make_half2(0.0f, 0.0f);
+                            pmx4_step_word_2tok(q1.x, lut256, xp0 + 0, xp1 + 0, h1a, h1b);
+                            pmx4_step_word_2tok(q1.y, lut256, xp0 + 1, xp1 + 1, h1a, h1b);
+                            pmx4_step_word_2tok(q1.z, lut256, xp0 + 2, xp1 + 2, h1a, h1b);
+                            pmx4_step_word_2tok(q1.w, lut256, xp0 + 3, xp1 + 3, h1a, h1b);
+                            const float  dw1 = ggml_cuda_e8m0_to_fp32(__ldg(e0 + row1_off + b));
+                            const float2 f1  = mxfp4_hsum_pair(h1a, h1b);
+                            acc1a += dw1 * __ldg(xs + xoff0 + b) * f1.x;
+                            acc1b += dw1 * __ldg(xs + xoff1 + b) * f1.y;
+                        }
+                        xp0 += 32;
+                        xp1 += 32;
+                    }
+                }
+
+                acc0a = warp_reduce_sum<8>(acc0a);
+                acc1a = warp_reduce_sum<8>(acc1a);
+                if (has2) {
+                    acc0b = warp_reduce_sum<8>(acc0b);
+                    acc1b = warp_reduce_sum<8>(acc1b);
+                }
+                if (lane_k == 0) {
+                    s_out[g0][r0_loc + 0] = ok0 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc0a, inv_limit, limit) : 0.0f;
+                    s_out[g0][r0_loc + 1] = ok1 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc1a, inv_limit, limit) : 0.0f;
+                    if (has2) {
+                        s_out[g0 + 1][r0_loc + 0] = ok0 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc0b, inv_limit, limit) : 0.0f;
+                        s_out[g0 + 1][r0_loc + 1] = ok1 ? mxfp4_epilogue<FUSE_RELU_SQR>(acc1b, inv_limit, limit) : 0.0f;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid < m) {
+            if (!STORE_ACT || !skip_dst) {
+                const int dst_idx = s_dst[wid];
+                const int tok     = dst_idx / n_used;
+                const int slot    = dst_idx - tok * n_used;
+                float * d = dst + (int64_t) tok * sd2 + (int64_t) slot * sd1 + row_base;
+                const float * sc = s_out[wid];
+                if (row_base + lane < ne01) {
+                    d[lane] = sc[lane];
+                }
+                if (row_base + lane + 32 < ne01) {
+                    d[lane + 32] = sc[lane + 32];
+                }
+            }
+            if constexpr (STORE_ACT) {
+                if (m_tile < nkb_down) {
+                    const int64_t act_bo = (int64_t) (c0 + wid) * ((int64_t) nkb_down * 2) + (int64_t) m_tile * 2;
+                    mxfp4_convert_pair_64<false, true>(
+                        s_out[wid],
+                        out_xh + act_bo * 16,
+                        out_xs + act_bo,
+                        lane);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr (!STORE_ACT) {
+        GGML_UNUSED_VARS(out_xh, out_xs, nkb_down, skip_dst);
+    }
+#else
+    GGML_UNUSED_VARS(w, xh, xs, ids_src1, ids_dst, expert_bounds, d_n_tiles, tile_expert, tile_col0,
+                     dst, ne01, n_used, nkb, nb02, sd1, sd2, inv_limit, limit, persist,
+                     out_xh, out_xs, nkb_down, skip_dst);
+    NO_DEVICE_CODE;
+#endif
 }
 
 static __global__ void mmid_mxfp4_scatter(
@@ -2719,7 +4066,7 @@ static __device__ __forceinline__ void mxfp4_compute_kb_tile(
     }
 }
 
-template <int NT, int RPT, int NJ, bool USE_PRMT, bool K64NORM, bool FUSE_RELU_SQR, int TM_VAL = MMID_MXFP4_TM, bool HALF_N_OPT = false, bool INDIRECT_X = false, bool STORE_ACT = false>
+template <int NT, int RPT, int NJ, bool USE_PRMT, bool K64NORM, bool FUSE_RELU_SQR, int TM_VAL = MMID_MXFP4_TM, bool HALF_N_OPT = false, bool INDIRECT_X = false, bool STORE_ACT = false, bool PLANAR = false>
 static __global__ void __launch_bounds__(NT, mmid16_mxfp4_cfg<NT, RPT, NJ, USE_PRMT, K64NORM, TM_VAL>::MINB)
 mmid16_mxfp4_gemm_p(
         const char * __restrict__ w,
@@ -2786,28 +4133,58 @@ mmid16_mxfp4_gemm_p(
             }
         }
 
-        uint32_t rw0[WI], rw1[WI], rw2[WI], rw3[WI], rw4[WI];
+        constexpr int WI_AOS = PLANAR ? 1 : WI;
+        constexpr int WI_PLN = PLANAR ? WI : 1;
+        uint32_t rw0[WI_AOS], rw1[WI_AOS], rw2[WI_AOS], rw3[WI_AOS], rw4[WI_AOS];
+        uint4    rq[WI_PLN];
+        uint8_t  re[WI_PLN];
         uint4    rx[XI];
         float2   rxs = make_float2(0.0f, 0.0f);
 
-        const uint32_t * wp[WI];
-        int              rs0[WI];
+        const uint32_t * wp[WI_AOS];
+        int              rs0[WI_AOS];
+        const uint4 *    wp_q[WI_PLN];
+        const uint8_t *  wp_e[WI_PLN];
         bool             rok[WI];
         const uint4 *    xp[XI];
         bool             xok[XI];
+        if constexpr (PLANAR) {
+            GGML_UNUSED_VARS(nb01, rw0, rw1, rw2, rw3, rw4, wp, rs0);
+            const int       nb_row   = nkb * 2;
+            const size_t    nblk_exp = (size_t) ne01 * (size_t) nb_row;
+            const uint4 *   qs_exp   = (const uint4 *) wexp;
+            const uint8_t * e_exp    = (const uint8_t *) (wexp + nblk_exp * 16);
 #pragma unroll
-        for (int i = 0; i < WI; ++i) {
-            const int widx = i * NT + tid;
-            if (!W_GUARD || widx < TM * 2) {
-                const int lr = widx >> 1;
-                rok[i] = (row0 + lr) < ne01;
-                const uintptr_t row_addr = (uintptr_t) (wexp + (int64_t) (rok[i] ? (row0 + lr) : 0) * nb01) + (uintptr_t) blk * 17u;
-                rs0[i] = (int) (row_addr & 3u);
-                wp[i]  = (const uint32_t *) (row_addr & ~uintptr_t(3));
-            } else {
-                rok[i] = false;
-                rs0[i] = 0;
-                wp[i]  = nullptr;
+            for (int i = 0; i < WI; ++i) {
+                const int widx = i * NT + tid;
+                if (!W_GUARD || widx < TM * 2) {
+                    const int lr = widx >> 1;
+                    rok[i] = (row0 + lr) < ne01;
+                    const size_t blk_off = (size_t) (rok[i] ? (row0 + lr) : 0) * (size_t) nb_row + (size_t) blk;
+                    wp_q[i] = qs_exp + blk_off;
+                    wp_e[i] = e_exp  + blk_off;
+                } else {
+                    rok[i]  = false;
+                    wp_q[i] = nullptr;
+                    wp_e[i] = nullptr;
+                }
+            }
+        } else {
+            GGML_UNUSED_VARS(rq, re, wp_q, wp_e);
+#pragma unroll
+            for (int i = 0; i < WI; ++i) {
+                const int widx = i * NT + tid;
+                if (!W_GUARD || widx < TM * 2) {
+                    const int lr = widx >> 1;
+                    rok[i] = (row0 + lr) < ne01;
+                    const uintptr_t row_addr = (uintptr_t) (wexp + (int64_t) (rok[i] ? (row0 + lr) : 0) * nb01) + (uintptr_t) blk * 17u;
+                    rs0[i] = (int) (row_addr & 3u);
+                    wp[i]  = (const uint32_t *) (row_addr & ~uintptr_t(3));
+                } else {
+                    rok[i] = false;
+                    rs0[i] = 0;
+                    wp[i]  = nullptr;
+                }
             }
         }
 #pragma unroll
@@ -2829,25 +4206,45 @@ mmid16_mxfp4_gemm_p(
         const float * xsp = xs + (int64_t) xsrow * (nkb * 2);
 
         int kb_load = 0;
+        if constexpr (PLANAR) {
+            GGML_UNUSED(kb_load);
+        }
 
 #define MMID_MXFP4_LOAD() do { \
-            _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
-                const int widx = i * NT + tid; \
-                if (!W_GUARD || widx < TM * 2) { \
-                    if (rok[i]) { \
-                        rw0[i] = __ldg(wp[i] + 0); \
-                        rw1[i] = __ldg(wp[i] + 1); \
-                        rw2[i] = __ldg(wp[i] + 2); \
-                        rw3[i] = __ldg(wp[i] + 3); \
-                        rw4[i] = __ldg(wp[i] + 4); \
-                    } else { \
-                        rw0[i] = 0; rw1[i] = 0; rw2[i] = 0; rw3[i] = 0; rw4[i] = 0; \
+            if constexpr (PLANAR) { \
+                _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+                    const int widx = i * NT + tid; \
+                    if (!W_GUARD || widx < TM * 2) { \
+                        if (rok[i]) { \
+                            rq[i] = __ldg(wp_q[i]); \
+                            re[i] = __ldg(wp_e[i]); \
+                        } else { \
+                            rq[i] = make_uint4(0u, 0u, 0u, 0u); \
+                            re[i] = 0u; \
+                        } \
+                        wp_q[i] += 2; \
+                        wp_e[i] += 2; \
                     } \
-                    const int s_ld = (rs0[i] + ((kb_load & 1) << 1)) & 3; \
-                    wp[i] += 8 + ((s_ld + 2) >> 2); \
                 } \
+            } else { \
+                _Pragma("unroll") for (int i = 0; i < WI; ++i) { \
+                    const int widx = i * NT + tid; \
+                    if (!W_GUARD || widx < TM * 2) { \
+                        if (rok[i]) { \
+                            rw0[i] = __ldg(wp[i] + 0); \
+                            rw1[i] = __ldg(wp[i] + 1); \
+                            rw2[i] = __ldg(wp[i] + 2); \
+                            rw3[i] = __ldg(wp[i] + 3); \
+                            rw4[i] = __ldg(wp[i] + 4); \
+                        } else { \
+                            rw0[i] = 0; rw1[i] = 0; rw2[i] = 0; rw3[i] = 0; rw4[i] = 0; \
+                        } \
+                        const int s_ld = (rs0[i] + ((kb_load & 1) << 1)) & 3; \
+                        wp[i] += 8 + ((s_ld + 2) >> 2); \
+                    } \
+                } \
+                kb_load++; \
             } \
-            kb_load++; \
             _Pragma("unroll") for (int i = 0; i < XI; ++i) { \
                 rx[i] = xok[i] ? __ldg(xp[i]) : make_uint4(0, 0, 0, 0); \
                 xp[i] += 8; \
@@ -2865,9 +4262,17 @@ mmid16_mxfp4_gemm_p(
                 const int widx = i * NT + tid; \
                 if (!W_GUARD || widx < TM * 2) { \
                     const int lr = widx >> 1; \
-                    const int s_cur = (rs0[i] + (((KB_CUR) & 1) << 1)) & 3; \
                     uint8_t eb; uint32_t q0, q1, q2, q3; \
-                    mxfp4_extract_block(rw0[i], rw1[i], rw2[i], rw3[i], rw4[i], s_cur, eb, q0, q1, q2, q3); \
+                    if constexpr (PLANAR) { \
+                        eb = re[i]; \
+                        q0 = rq[i].x; \
+                        q1 = rq[i].y; \
+                        q2 = rq[i].z; \
+                        q3 = rq[i].w; \
+                    } else { \
+                        const int s_cur = (rs0[i] + (((KB_CUR) & 1) << 1)) & 3; \
+                        mxfp4_extract_block(rw0[i], rw1[i], rw2[i], rw3[i], rw4[i], s_cur, eb, q0, q1, q2, q3); \
+                    } \
                     uint4 * wsp = (uint4 *) &ws[lr][16 * blk]; \
                     if constexpr (K64NORM) { \
                         const uint32_t eb_u = rok[i] ? (uint32_t) eb : 0u; \
@@ -3114,10 +4519,11 @@ bool ggml_cuda_mmid_mxfp4_sm60_supported(
         dst->type  != GGML_TYPE_F32   || ids->type  != GGML_TYPE_I32) {
         return false;
     }
+    const bool is_planar = ggml_cuda_pmx4_is_planar(src0);
     const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne02 = src0->ne[2];
     const int64_t n_used   = ids->ne[0];
     const int64_t n_tokens = ids->ne[1];
-    if (ne00 <= 0 || ne00 % 64 != 0 || src1->ne[0] != ne00) {
+    if (ne00 <= 0 || (is_planar ? (ne00 % QK_MXFP4 != 0) : (ne00 % 64 != 0)) || src1->ne[0] != ne00) {
         return false;
     }
     if (ne01 <= 0 || dst->ne[0] != ne01) {
@@ -3143,10 +4549,18 @@ bool ggml_cuda_mmid_mxfp4_sm60_supported(
         return false;
     }
     const size_t min_nb01 = (size_t) (ne00 / QK_MXFP4) * sizeof(block_mxfp4);
-    if (src0->nb[0] != sizeof(block_mxfp4) || src0->nb[1] < min_nb01 ||
-        (src0->nb[1] % 2) != 0 || (src0->nb[2] % 2) != 0 ||
-        ((reinterpret_cast<uintptr_t>(src0->data)) % 4) != 0) {
-        return false;
+    if (is_planar) {
+        if (src0->nb[0] != sizeof(block_mxfp4) || src0->nb[1] != min_nb01 ||
+            src0->nb[2] != (size_t) ne01 * min_nb01 || (src0->nb[2] % 16) != 0 ||
+            ((reinterpret_cast<uintptr_t>(src0->data)) % 16) != 0) {
+            return false;
+        }
+    } else {
+        if (src0->nb[0] != sizeof(block_mxfp4) || src0->nb[1] < min_nb01 ||
+            (src0->nb[1] % 2) != 0 || (src0->nb[2] % 2) != 0 ||
+            ((reinterpret_cast<uintptr_t>(src0->data)) % 4) != 0) {
+            return false;
+        }
     }
     if (src1->nb[0] != sizeof(float) || (src1->nb[1] % sizeof(float)) != 0 ||
         (src1->nb[2] % sizeof(float)) != 0 || ((reinterpret_cast<uintptr_t>(src1->data)) % 4) != 0) {
@@ -3159,6 +4573,10 @@ bool ggml_cuda_mmid_mxfp4_sm60_supported(
     if (ids->nb[0] != sizeof(int32_t) || (ids->nb[1] % sizeof(int32_t)) != 0 ||
         ((reinterpret_cast<uintptr_t>(ids->data)) % 4) != 0) {
         return false;
+    }
+    // Planar PMX4 weights MUST never fall back to generic AoS mmid/mmvq kernels (which expect 17 B blocks).
+    if (is_planar) {
+        return true;
     }
     if (dst->ne[2] <= MMID_MXFP4_VEC_MAX_T) {
         static const bool vec_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_VEC_SM60", true);
@@ -3272,6 +4690,7 @@ static void launch_mmvq_mxfp4_sm60(
     if (vec_fused_act_env && dev_ok) {
         mmid_mxfp4_meta_cache & cache = g_mmid_mxfp4_meta_cache[dev];
         vec_lock = std::unique_lock<std::mutex>(cache.mtx);
+        cache.pmx4_dedup_valid = false;
         if (vec_store_elig) {
             cache.vec_act_valid = false;
             const size_t n_blocks_down = (size_t) (ne01 >> 5);
@@ -3366,7 +4785,8 @@ static void launch_mmvq_mxfp4_sm60(
         }
     } else if (dev_ok) {
         std::lock_guard<std::mutex> lock(g_mmid_mxfp4_meta_cache[dev].mtx);
-        g_mmid_mxfp4_meta_cache[dev].vec_act_valid = false;
+        g_mmid_mxfp4_meta_cache[dev].vec_act_valid    = false;
+        g_mmid_mxfp4_meta_cache[dev].pmx4_dedup_valid = false;
     }
 
     const bool use_inline_act = inline_act_enabled && !use_vec_fused_act && !vec_store_act &&
@@ -3608,6 +5028,449 @@ static void launch_mmvq_mxfp4_sm60(
     CUDA_CHECK(cudaGetLastError());
 }
 
+static bool pmx4_extract_probs_strides(
+        const ggml_tensor * probs_node,
+        const int64_t n_used, const int64_t n_tokens,
+        int64_t & p_s_slot, int64_t & p_s_tok) {
+    if (probs_node == nullptr || probs_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (probs_node->nb[0] != sizeof(float) ||
+            (probs_node->nb[1] % sizeof(float)) != 0 ||
+            (probs_node->nb[2] % sizeof(float)) != 0 ||
+            (reinterpret_cast<uintptr_t>(probs_node->data) % 4) != 0) {
+        return false;
+    }
+    if (probs_node->ne[0] == 1 && probs_node->ne[1] == n_used &&
+            probs_node->ne[2] == n_tokens && probs_node->ne[3] == 1) {
+        p_s_slot = n_used   > 1 ? (int64_t) (probs_node->nb[1] / sizeof(float)) : 0;
+        p_s_tok  = n_tokens > 1 ? (int64_t) (probs_node->nb[2] / sizeof(float)) : 0;
+        return true;
+    }
+    if (probs_node->ne[0] == n_used && probs_node->ne[1] == n_tokens &&
+            probs_node->ne[2] == 1 && probs_node->ne[3] == 1) {
+        p_s_slot = n_used   > 1 ? (int64_t) (probs_node->nb[0] / sizeof(float)) : 0;
+        p_s_tok  = n_tokens > 1 ? (int64_t) (probs_node->nb[1] / sizeof(float)) : 0;
+        return true;
+    }
+    return false;
+}
+
+static bool pmx4_extract_wred_dst_stride(
+        const ggml_tensor * dst_node,
+        const int64_t ne01, const int64_t n_tokens,
+        int64_t & dst_stride, size_t & dst_stride_bytes) {
+    if (dst_node == nullptr || dst_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (dst_node->nb[0] != sizeof(float) || (reinterpret_cast<uintptr_t>(dst_node->data) % 4) != 0) {
+        return false;
+    }
+    if (dst_node->ne[0] == ne01 && dst_node->ne[1] == n_tokens &&
+            dst_node->ne[2] == 1 && dst_node->ne[3] == 1) {
+        if (n_tokens == 1) {
+            dst_stride_bytes = (size_t) ne01 * sizeof(float);
+            dst_stride       = ne01;
+            return true;
+        }
+        if ((dst_node->nb[1] % sizeof(float)) != 0 || dst_node->nb[1] < (size_t) ne01 * sizeof(float)) {
+            return false;
+        }
+        dst_stride_bytes = dst_node->nb[1];
+        dst_stride       = (int64_t) (dst_node->nb[1] / sizeof(float));
+        return true;
+    }
+    if (dst_node->ne[0] == ne01 && dst_node->ne[1] == 1 &&
+            dst_node->ne[2] == n_tokens && dst_node->ne[3] == 1) {
+        if (n_tokens == 1) {
+            dst_stride_bytes = (size_t) ne01 * sizeof(float);
+            dst_stride       = ne01;
+            return true;
+        }
+        if ((dst_node->nb[2] % sizeof(float)) != 0 || dst_node->nb[2] < (size_t) ne01 * sizeof(float)) {
+            return false;
+        }
+        dst_stride_bytes = dst_node->nb[2];
+        dst_stride       = (int64_t) (dst_node->nb[2] / sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+static void launch_pmx4_decode(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst,
+        const bool fuse_relu_sqr = false,
+        const float inv_limit = 0.0f,
+        const float limit = 0.0f,
+        const ggml_tensor * probs_node = nullptr) {
+    cudaStream_t stream = ctx.stream();
+    const int ne00      = (int) src0->ne[0];
+    const int ne01      = (int) src0->ne[1];
+    const int ne02      = (int) src0->ne[2];
+    const int ne11      = (int) src1->ne[1];
+    const int n_used    = (int) ids->ne[0];
+    const int n_tokens  = (int) ids->ne[1];
+    const int n_assign  = n_tokens * n_used;
+    const int nb_row    = ne00 / QK_MXFP4;
+    const int n_xrows   = n_tokens * ne11;
+    const int64_t si1   = (int64_t) (ids->nb[1]  / sizeof(int32_t));
+    const int64_t s11   = (int64_t) (src1->nb[1] / sizeof(float));
+    const int64_t s12   = (int64_t) (src1->nb[2] / sizeof(float));
+
+    const bool fuse_wred = (probs_node != nullptr);
+    int64_t p_s_slot = 0, p_s_tok = 0;
+    int64_t sd1 = 0, sd2 = 0;
+    size_t  wred_dst_stride_bytes = 0;
+    if (fuse_wred) {
+        GGML_ASSERT(pmx4_extract_probs_strides(probs_node, n_used, n_tokens, p_s_slot, p_s_tok));
+        GGML_ASSERT(pmx4_extract_wred_dst_stride(dst, ne01, n_tokens, sd2, wred_dst_stride_bytes));
+    } else {
+        sd1 = (int64_t) (dst->nb[1] / sizeof(float));
+        sd2 = (int64_t) (dst->nb[2] / sizeof(float));
+    }
+
+    static const int pmx4_dedup_cfg = []() {
+        const char * v = getenv("GGML_CUDA_PMX4_DEDUP");
+        return v == nullptr ? 0 : atoi(v);
+    }();
+    static const bool fused_act_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_FUSED_UP_DOWN_ACT", true);
+    static const bool skip_up_dst_env   = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_SKIP_UP_DST", true);
+
+    const int  dev    = ggml_cuda_get_device();
+    const bool dev_ok = (dev >= 0 && dev < MMID_MXFP4_META_MAX_DEV);
+
+    const bool dst_contig     = !fuse_wred &&
+                                (dst->nb[1] == (size_t) ne01 * sizeof(float)) &&
+                                (dst->nb[2] == (size_t) n_used * dst->nb[1]);
+    const bool vec_store_elig = fused_act_enabled && dev_ok && !fuse_wred && (n_used > 1) &&
+                                (ne11 == 1) && fuse_relu_sqr && ((ne01 % 32) == 0) && dst_contig;
+    const int  dedup_min_t    = pmx4_dedup_cfg >= 2 ? pmx4_dedup_cfg : 2;
+    const bool want_dedup     = (pmx4_dedup_cfg > 0) && dev_ok && (n_tokens >= dedup_min_t) &&
+                                (n_assign <= MMID_MXFP4_DEDUP_MAX);
+
+    std::unique_lock<std::mutex> cache_lock;
+    bool          vec_store_act     = false;
+    bool          skip_up_dst       = false;
+    half2 *       vec_out_xh        = nullptr;
+    float *       vec_out_xs        = nullptr;
+    bool          use_vec_fused_act = false;
+    const half2 * xh_ptr            = nullptr;
+    const float * xs_ptr            = nullptr;
+
+    bool          use_dedup         = false;
+    bool          dedup_hit         = false;
+    int32_t *     dedup_ptr         = nullptr;
+
+    if (dev_ok) {
+        mmid_mxfp4_meta_cache & cache = g_mmid_mxfp4_meta_cache[dev];
+        cache_lock = std::unique_lock<std::mutex>(cache.mtx);
+
+        bool capturing = false;
+        if (!cache.vec_act_captured || (want_dedup && !cache.pmx4_dedup_captured)) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+            if (cap_err != cudaSuccess) {
+                (void) cudaGetLastError();
+                capturing = true;
+            } else {
+                capturing = (cap_status != cudaStreamCaptureStatusNone);
+            }
+        }
+
+        // 1) Fused up_exps -> down_exps activation cache (vec_act_xh / vec_act_xs)
+        if (vec_store_elig) {
+            cache.vec_act_valid = false;
+            const size_t n_blocks_down = (size_t) (ne01 >> 5);
+            const size_t need_xh       = (size_t) n_assign * n_blocks_down * 16;
+            const size_t need_xs       = (size_t) n_assign * n_blocks_down;
+            const size_t alloc_xh      = std::max(need_xh, (size_t) MMID_MXFP4_VEC_MAX_T * (size_t) std::max(n_used, 16) * std::max(n_blocks_down, (size_t) 32) * 16);
+            const size_t alloc_xs      = std::max(need_xs, (size_t) MMID_MXFP4_VEC_MAX_T * (size_t) std::max(n_used, 16) * std::max(n_blocks_down, (size_t) 32));
+            if (!capturing && !cache.vec_act_captured) {
+                if (cache.vec_act_cap_xh < need_xh) {
+                    if (cache.vec_act_xh != nullptr) {
+                        CUDA_CHECK(cudaFree(cache.vec_act_xh));
+                        cache.vec_act_xh     = nullptr;
+                        cache.vec_act_cap_xh = 0;
+                    }
+                    half2 * new_xh = nullptr;
+                    if (cudaMalloc((void **) &new_xh, alloc_xh * sizeof(half2)) == cudaSuccess) {
+                        cache.vec_act_xh     = new_xh;
+                        cache.vec_act_cap_xh = alloc_xh;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (cache.vec_act_xh != nullptr && cache.vec_act_cap_xs < need_xs) {
+                    if (cache.vec_act_xs != nullptr) {
+                        CUDA_CHECK(cudaFree(cache.vec_act_xs));
+                        cache.vec_act_xs     = nullptr;
+                        cache.vec_act_cap_xs = 0;
+                    }
+                    float * new_xs = nullptr;
+                    if (cudaMalloc((void **) &new_xs, alloc_xs * sizeof(float)) == cudaSuccess) {
+                        cache.vec_act_xs     = new_xs;
+                        cache.vec_act_cap_xs = alloc_xs;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+            if (cache.vec_act_xh != nullptr && cache.vec_act_cap_xh >= need_xh &&
+                    cache.vec_act_xs != nullptr && cache.vec_act_cap_xs >= need_xs) {
+                vec_out_xh            = cache.vec_act_xh;
+                vec_out_xs            = cache.vec_act_xs;
+                vec_store_act         = true;
+                skip_up_dst           = skip_up_dst_env;
+                cache.vec_stream      = stream;
+                cache.vec_ids_data    = ids->data;
+                cache.vec_si1         = si1;
+                cache.vec_ne02        = ne02;
+                cache.vec_n_used      = n_used;
+                cache.vec_n_tokens    = n_tokens;
+                cache.vec_up_dst_data = dst->data;
+                cache.vec_up_ne01     = ne01;
+                cache.vec_up_sd1      = sd1;
+                cache.vec_up_sd2      = sd2;
+                cache.vec_act_valid   = true;
+                if (capturing) {
+                    cache.vec_act_captured = true;
+                }
+            }
+        } else if (fused_act_enabled && n_used > 1 && ne11 == n_used) {
+            const bool vec_act_match = cache.vec_act_valid &&
+                cache.vec_act_xh != nullptr &&
+                cache.vec_act_xs != nullptr &&
+                cache.vec_stream == stream &&
+                cache.vec_ids_data == ids->data &&
+                cache.vec_si1 == si1 &&
+                cache.vec_ne02 == ne02 &&
+                cache.vec_n_used == n_used &&
+                cache.vec_n_tokens == n_tokens &&
+                cache.vec_up_ne01 == ne00 &&
+                cache.vec_up_sd1 == s11 &&
+                cache.vec_up_sd2 == s12 &&
+                src1->data == cache.vec_up_dst_data &&
+                cache.vec_act_cap_xh >= (size_t) n_xrows * (size_t) nb_row * 16 &&
+                cache.vec_act_cap_xs >= (size_t) n_xrows * (size_t) nb_row;
+            cache.vec_act_valid = false;
+            if (vec_act_match) {
+                use_vec_fused_act = true;
+                xh_ptr = cache.vec_act_xh;
+                xs_ptr = cache.vec_act_xs;
+                if (capturing) {
+                    cache.vec_act_captured = true;
+                }
+            }
+        } else {
+            cache.vec_act_valid = false;
+        }
+
+        // 2) Fixed-size capture-safe PMX4 dedup scratch buffer (shared across up_exps -> down_exps)
+        if (want_dedup) {
+            const size_t need_dedup = (size_t) (2 + 5 * n_assign);
+            if (!capturing && !cache.pmx4_dedup_captured &&
+                    (cache.pmx4_dedup_buf == nullptr || cache.pmx4_dedup_cap < need_dedup)) {
+                if (cache.pmx4_dedup_buf != nullptr) {
+                    CUDA_CHECK(cudaFree(cache.pmx4_dedup_buf));
+                    cache.pmx4_dedup_buf = nullptr;
+                    cache.pmx4_dedup_cap = 0;
+                }
+                const size_t alloc_dedup = std::max(need_dedup, (size_t) (2 + 5 * MMID_MXFP4_DEDUP_MAX));
+                int32_t * new_buf = nullptr;
+                if (cudaMalloc((void **) &new_buf, alloc_dedup * sizeof(int32_t)) == cudaSuccess) {
+                    cache.pmx4_dedup_buf = new_buf;
+                    cache.pmx4_dedup_cap = alloc_dedup;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (cache.pmx4_dedup_buf != nullptr && cache.pmx4_dedup_cap >= need_dedup) {
+                use_dedup = true;
+                dedup_ptr = cache.pmx4_dedup_buf;
+                if (ne11 == n_used && n_used > 1) {
+                    dedup_hit = cache.pmx4_dedup_valid &&
+                        cache.pmx4_dedup_stream == stream &&
+                        cache.pmx4_dedup_ids_data == ids->data &&
+                        cache.pmx4_dedup_si1 == si1 &&
+                        cache.pmx4_dedup_ne02 == ne02 &&
+                        cache.pmx4_dedup_n_used == n_used &&
+                        cache.pmx4_dedup_n_tokens == n_tokens;
+                    cache.pmx4_dedup_valid = false;
+                } else if (ne11 == 1 && n_used > 1) {
+                    dedup_hit                 = false;
+                    cache.pmx4_dedup_stream   = stream;
+                    cache.pmx4_dedup_ids_data = ids->data;
+                    cache.pmx4_dedup_si1      = si1;
+                    cache.pmx4_dedup_ne02     = ne02;
+                    cache.pmx4_dedup_n_used   = n_used;
+                    cache.pmx4_dedup_n_tokens = n_tokens;
+                    cache.pmx4_dedup_valid    = true;
+                } else {
+                    dedup_hit              = false;
+                    cache.pmx4_dedup_valid = false;
+                }
+                if (capturing) {
+                    cache.pmx4_dedup_captured = true;
+                }
+            } else {
+                cache.pmx4_dedup_valid = false;
+            }
+        } else {
+            cache.pmx4_dedup_valid = false;
+        }
+
+        if (!vec_store_act && !use_vec_fused_act && !use_dedup) {
+            cache_lock.unlock();
+        }
+    }
+
+    ggml_cuda_pool_alloc<half2> xh_pool(ctx.pool());
+    ggml_cuda_pool_alloc<float> xs_pool(ctx.pool());
+    if (!use_vec_fused_act) {
+        xh_pool.alloc((size_t) n_xrows * nb_row * 16);
+        xs_pool.alloc((size_t) n_xrows * nb_row);
+        xh_ptr = xh_pool.get();
+        xs_ptr = xs_pool.get();
+
+        if ((nb_row & 1) == 0) {
+            const int nkb64 = nb_row >> 1;
+            const bool src1_align8 = (((reinterpret_cast<uintptr_t>(src1->data)) | src1->nb[1] | src1->nb[2]) & 7) == 0;
+            const dim3 cgrid((nkb64 + 3) / 4, n_xrows, 1);
+            if (src1_align8) {
+                mmid_mxfp4_convert_act_rows<true><<<cgrid, 128, 0, stream>>>(
+                    (const float *) src1->data, xh_pool.get(), xs_pool.get(), s11, s12, ne11, nkb64);
+            } else {
+                mmid_mxfp4_convert_act_rows<false><<<cgrid, 128, 0, stream>>>(
+                    (const float *) src1->data, xh_pool.get(), xs_pool.get(), s11, s12, ne11, nkb64);
+            }
+        } else {
+            const dim3 cgrid((nb_row + 3) / 4, n_xrows, 1);
+            mmid_mxfp4_convert_act_blocks32<<<cgrid, 128, 0, stream>>>(
+                (const float *) src1->data, xh_pool.get(), xs_pool.get(), s11, s12, ne11, nb_row);
+        }
+    }
+
+    int32_t * meta = nullptr, * uniq_exp = nullptr, * uniq_off = nullptr, * uniq_cnt = nullptr;
+    int32_t * packed_hits = nullptr, * skip_hits = nullptr;
+    if (use_dedup) {
+        meta        = dedup_ptr;
+        uniq_exp    = meta + 2;
+        uniq_off    = uniq_exp + n_assign;
+        uniq_cnt    = uniq_off + n_assign;
+        packed_hits = uniq_cnt + n_assign;
+        skip_hits   = packed_hits + n_assign;
+        if (!dedup_hit) {
+            mmid_mxfp4_dedup_decode<<<1, 128, 0, stream>>>(
+                (const int32_t *) ids->data, si1, ne02, n_used, n_assign,
+                meta, uniq_exp, uniq_off, uniq_cnt, packed_hits, skip_hits);
+        }
+    }
+
+    if (fuse_wred) {
+        if (wred_dst_stride_bytes == (size_t) ne01 * sizeof(float)) {
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, (size_t) n_tokens * (size_t) ne01 * sizeof(float), stream));
+        } else {
+            CUDA_CHECK(cudaMemset2DAsync(dst->data, wred_dst_stride_bytes, 0,
+                                         (size_t) ne01 * sizeof(float), (size_t) n_tokens, stream));
+        }
+    }
+
+    const dim3 vgrid_dedup((ne01 + 31) / 32, n_assign, 1);
+    const dim3 vgrid_r2((ne01 + 31) / 32, n_used, n_tokens);
+    const dim3 vgrid_r4(ne01 / 64, n_used, n_tokens);
+    const float * probs_ptr = fuse_wred ? (const float *) probs_node->data : nullptr;
+
+    static const bool pmx4_r4_enabled = mxfp4_env_enabled("GGML_CUDA_PMX4_R4", true);
+    const bool use_r4 = !use_dedup && pmx4_r4_enabled &&
+                        (n_assign >= 20) && (ne01 >= 256) && ((ne01 % 64) == 0);
+
+#define LAUNCH_PMX4_DEDUP(FR, SA, FW) \
+    mmvq_pmx4_sm60_dedup_kernel<FR, SA, FW><<<vgrid_dedup, 128, 0, stream>>>( \
+        (const char *) src0->data, xh_ptr, xs_ptr, \
+        meta, uniq_exp, uniq_off, uniq_cnt, packed_hits, skip_hits, \
+        probs_ptr, p_s_slot, p_s_tok, (float *) dst->data, \
+        ne01, nb_row, ne11, n_used, n_assign, src0->nb[2], sd1, sd2, \
+        inv_limit, limit, (SA) ? vec_out_xh : nullptr, (SA) ? vec_out_xs : nullptr, skip_up_dst)
+
+#define LAUNCH_PMX4_DIRECT(FR, SA, FW) \
+    mmvq_pmx4_sm60_kernel<FR, SA, FW><<<vgrid_r2, 128, 0, stream>>>( \
+        (const char *) src0->data, xh_ptr, xs_ptr, (const int32_t *) ids->data, si1, \
+        probs_ptr, p_s_slot, p_s_tok, (float *) dst->data, \
+        ne01, ne02, nb_row, ne11, n_used, src0->nb[2], sd1, sd2, \
+        inv_limit, limit, (SA) ? vec_out_xh : nullptr, (SA) ? vec_out_xs : nullptr, skip_up_dst)
+
+#define LAUNCH_PMX4_R4(FR, SA, FW) \
+    mmvq_pmx4_sm60_r4_kernel<FR, SA, FW><<<vgrid_r4, 128, 0, stream>>>( \
+        (const char *) src0->data, xh_ptr, xs_ptr, (const int32_t *) ids->data, si1, \
+        probs_ptr, p_s_slot, p_s_tok, (float *) dst->data, \
+        ne01, ne02, nb_row, ne11, n_used, src0->nb[2], sd1, sd2, \
+        inv_limit, limit, (SA) ? vec_out_xh : nullptr, (SA) ? vec_out_xs : nullptr, skip_up_dst)
+
+    if (use_dedup) {
+        if (fuse_wred) {
+            LAUNCH_PMX4_DEDUP(false, false, true);
+        } else if (vec_store_act) {
+            LAUNCH_PMX4_DEDUP(true,  true,  false);
+        } else if (fuse_relu_sqr) {
+            LAUNCH_PMX4_DEDUP(true,  false, false);
+        } else {
+            LAUNCH_PMX4_DEDUP(false, false, false);
+        }
+    } else if (use_r4) {
+        if (fuse_wred) {
+            LAUNCH_PMX4_R4(false, false, true);
+        } else if (vec_store_act) {
+            LAUNCH_PMX4_R4(true,  true,  false);
+        } else if (fuse_relu_sqr) {
+            LAUNCH_PMX4_R4(true,  false, false);
+        } else {
+            LAUNCH_PMX4_R4(false, false, false);
+        }
+    } else {
+        if (fuse_wred) {
+            LAUNCH_PMX4_DIRECT(false, false, true);
+        } else if (vec_store_act) {
+            LAUNCH_PMX4_DIRECT(true,  true,  false);
+        } else if (fuse_relu_sqr) {
+            LAUNCH_PMX4_DIRECT(true,  false, false);
+        } else {
+            LAUNCH_PMX4_DIRECT(false, false, false);
+        }
+    }
+
+#undef LAUNCH_PMX4_R4
+#undef LAUNCH_PMX4_DIRECT
+#undef LAUNCH_PMX4_DEDUP
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Fallback for planar PMX4 tensors with odd nb_row (ne00 % 64 == 32) and n_tokens > 8:
+// slices along tokens in chunks of MMID_MXFP4_VEC_MAX_T so planar tensors never fall back to AoS kernels.
+static void launch_pmx4_decode_sliced(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * ids, ggml_tensor * dst,
+        const bool fuse_relu_sqr = false,
+        const float inv_limit = 0.0f,
+        const float limit = 0.0f) {
+    const int64_t n_tokens = ids->ne[1];
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += MMID_MXFP4_VEC_MAX_T) {
+        const int64_t nt = std::min<int64_t>(MMID_MXFP4_VEC_MAX_T, n_tokens - t0);
+        ggml_tensor s1_v  = *src1;
+        ggml_tensor ids_v = *ids;
+        ggml_tensor dst_v = *dst;
+        s1_v.ne[2]  = nt;
+        s1_v.data   = (char *) src1->data + (size_t) t0 * src1->nb[2];
+        ids_v.ne[1] = nt;
+        ids_v.data  = (char *) ids->data  + (size_t) t0 * ids->nb[1];
+        dst_v.ne[2] = nt;
+        dst_v.data  = (char *) dst->data  + (size_t) t0 * dst->nb[2];
+        launch_pmx4_decode(ctx, src0, &s1_v, &ids_v, &dst_v, fuse_relu_sqr, inv_limit, limit);
+    }
+}
+
 static void launch_mmid16_mxfp4_gemm(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1,
@@ -3632,6 +5495,8 @@ static void launch_mmid16_mxfp4_gemm(
     const int64_t sd2   = dst->nb[2]  / sizeof(float);
 
     const bool src1_align8 = (((reinterpret_cast<uintptr_t>(src1->data)) | src1->nb[1] | src1->nb[2]) & 7) == 0;
+    const bool is_planar   = ggml_cuda_pmx4_is_planar(src0);
+    const bool eff_prmt    = is_planar ? false : use_prmt;
 
     static const int  tile_env           = getenv("GGML_CUDA_MMID_MXFP4_TILE") != nullptr ? atoi(getenv("GGML_CUDA_MMID_MXFP4_TILE")) : 0;
     static const bool tn16_enabled       = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TN16", true);
@@ -3639,22 +5504,25 @@ static void launch_mmid16_mxfp4_gemm(
     static const bool tn24_3bkt_enabled  = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TN24_3BKT", false);
     static const bool tn24_tm128_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TN24_TM128", true);
     static const int  tn16_nt_env        = getenv("GGML_CUDA_MMID_MXFP4_TN16_NT") != nullptr ? atoi(getenv("GGML_CUDA_MMID_MXFP4_TN16_NT")) : 128;
-    const bool tn16_use_nt128 = (tn16_nt_env != 64);
+    const bool tn16_use_nt128 = is_planar ? true : (tn16_nt_env != 64);
 
-    const int tile_mode = (tile_env == 16 || tile_env == 24 || tile_env == 32 ||
-                           tile_env == 124 || tile_env == 129 || tile_env == 148 || tile_env == 1324)
+    const int raw_tile_mode = (tile_env == 16 || tile_env == 24 || tile_env == 32 ||
+                               tile_env == 124 || tile_env == 129 || tile_env == 148 || tile_env == 1324)
         ? tile_env
         : (!tn16_enabled ? 32
            : (n_assign < 17 ? 16
               : (tn48_enabled && n_assign >= 36 * ne02 ? 148
                  : (tn24_3bkt_enabled ? 1324 : 129))));
+    const int tile_mode = (is_planar && raw_tile_mode == 24) ? 32
+                        : ((is_planar && raw_tile_mode == 124) ? 129 : raw_tile_mode);
     static const bool tm128_enabled      = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TM128", true);
     static const bool tm128_unaligned    = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TM128_UNALIGNED", false);
     static const bool tm128_hybrid       = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TM128_HYBRID", true);
     static const bool tm128_tn48_enabled   = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TM128_TN48", false);
     static const bool tn16_tm128_enabled   = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_TN16_TM128", false);
     static const bool unified_enabled      = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_UNIFIED", false);
-    static const bool k64norm              = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_K64NORM", true);
+    static const bool k64norm_env          = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_K64NORM", true);
+    const bool k64norm                     = is_planar ? true : k64norm_env;
     static const bool fused_act_enabled       = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_FUSED_UP_DOWN_ACT", true);
     static const bool skip_up_dst_enabled     = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_SKIP_UP_DST", true);
     static const bool coalesced_store_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_COALESCED_STORE", true);
@@ -3662,7 +5530,21 @@ static void launch_mmid16_mxfp4_gemm(
                           (tm128_unaligned ? ((ne01 % 64) == 0) : ((ne01 % 128) == 0));
     const bool tm128_hybrid_ok = tm128_enabled && tm128_hybrid && !tm128_unaligned &&
                                  (ne01 >= 128) && ((ne01 % 64) == 0) && ((ne01 % 128) != 0);
-    const bool unified_ok = unified_enabled && (tile_mode == 129) && (n_assign >= 17) && tm128_ok;
+    const bool unified_ok = !is_planar && unified_enabled && (tile_mode == 129) && (n_assign >= 17) && tm128_ok;
+    static const int pmx4_small_m_cfg = []() {
+        const char * v = getenv("GGML_CUDA_PMX4_PREFILL_SMALL_M");
+        if (v == nullptr) {
+            return 2;
+        }
+        const int x = atoi(v);
+        if (x <= 0) {
+            return 0;
+        }
+        return x == 1 ? 2 : std::min(x, 4);
+    }();
+    const bool pmx4_small_m   = is_planar && (tile_mode == 129) && !unified_ok && (pmx4_small_m_cfg > 0);
+    const int  cache_tile_key = pmx4_small_m ? (1290 + pmx4_small_m_cfg) : tile_mode;
+    const bool has_bkt3       = (tile_mode == 1324) || pmx4_small_m;
     const bool is_mixed = (tile_mode == 124 || tile_mode == 129 || tile_mode == 148 || tile_mode == 1324);
     const int  t_max1   = tile_mode == 16
         ? (n_assign + 15) / 16 + ne02
@@ -3682,7 +5564,7 @@ static void launch_mmid16_mxfp4_gemm(
     const int  t_max2   = tile_mode == 1324
         ? std::max(1, std::min(ne02, n_assign / 17))
         : ((is_mixed && !unified_ok) ? std::max(1, std::min(ne02, n_assign)) : 0);
-    const int  t_max3   = (tile_mode == 1324) ? std::max(1, std::min(ne02, n_assign)) : 0;
+    const int  t_max3   = has_bkt3 ? std::max(1, std::min(ne02, n_assign)) : 0;
 
     static const bool meta_cache_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_META_CACHE", true);
     bool capturing = false;
@@ -3713,7 +5595,7 @@ static void launch_mmid16_mxfp4_gemm(
                                        (ne11 == 1) &&
                                        fuse_relu_sqr &&
                                        k64norm &&
-                                       !use_prmt &&
+                                       !eff_prmt &&
                                        ((ne01 % 64) == 0) &&
                                        tn16_use_nt128 &&
                                        !unified_ok &&
@@ -3732,7 +5614,8 @@ static void launch_mmid16_mxfp4_gemm(
     if (can_cache) {
         mmid_mxfp4_meta_cache & cache = g_mmid_mxfp4_meta_cache[dev];
         meta_lock = std::unique_lock<std::mutex>(cache.mtx);
-        cache.vec_act_valid = false;
+        cache.vec_act_valid    = false;
+        cache.pmx4_dedup_valid = false;
         if (ne11 == 1) {
             cache.valid     = false;
             cache.act_valid = false;
@@ -3759,7 +5642,7 @@ static void launch_mmid16_mxfp4_gemm(
                 cache.ne02      = ne02;
                 cache.n_used    = n_used;
                 cache.n_tokens  = n_tokens;
-                cache.tile_mode = tile_mode;
+                cache.tile_mode = cache_tile_key;
                 cache.unified   = unified_ok;
                 cache.valid     = true;
                 if (fused_act_up_eligible) {
@@ -3821,7 +5704,7 @@ static void launch_mmid16_mxfp4_gemm(
                 cache.ne02 == ne02 &&
                 cache.n_used == n_used &&
                 cache.n_tokens == n_tokens &&
-                cache.tile_mode == tile_mode &&
+                cache.tile_mode == cache_tile_key &&
                 cache.unified == unified_ok;
             const bool act_match = key_match &&
                 fused_act_enabled &&
@@ -3856,9 +5739,10 @@ static void launch_mmid16_mxfp4_gemm(
         }
     } else if (meta_cache_enabled && dev_ok) {
         std::lock_guard<std::mutex> lock(g_mmid_mxfp4_meta_cache[dev].mtx);
-        g_mmid_mxfp4_meta_cache[dev].valid         = false;
-        g_mmid_mxfp4_meta_cache[dev].act_valid     = false;
-        g_mmid_mxfp4_meta_cache[dev].vec_act_valid = false;
+        g_mmid_mxfp4_meta_cache[dev].valid            = false;
+        g_mmid_mxfp4_meta_cache[dev].act_valid        = false;
+        g_mmid_mxfp4_meta_cache[dev].vec_act_valid    = false;
+        g_mmid_mxfp4_meta_cache[dev].pmx4_dedup_valid = false;
     }
     const bool skip_up_dst = store_act && skip_up_dst_enabled;
 
@@ -3878,8 +5762,8 @@ static void launch_mmid16_mxfp4_gemm(
     int32_t * tile_col0    = tile_expert + t_max1;
     int32_t * tile_expert2 = (is_mixed && !unified_ok) ? (tile_col0 + t_max1) : nullptr;
     int32_t * tile_col02   = (is_mixed && !unified_ok) ? (tile_expert2 + t_max2) : nullptr;
-    int32_t * tile_expert3 = (tile_mode == 1324) ? (tile_col02 + t_max2) : nullptr;
-    int32_t * tile_col03   = (tile_mode == 1324) ? (tile_expert3 + t_max3) : nullptr;
+    int32_t * tile_expert3 = has_bkt3 ? (tile_col02 + t_max2) : nullptr;
+    int32_t * tile_col03   = has_bkt3 ? (tile_expert3 + t_max3) : nullptr;
 
     if (!meta_cache_hit) {
         mmid_mxfp4_fill_zero<<<1, 256, 0, stream>>>(counts, (int) n_zero);
@@ -3911,6 +5795,10 @@ static void launch_mmid16_mxfp4_gemm(
             mmid_mxfp4_scan_and_tiles_3bkt<<<1, nthr, 0, stream>>>(
                 counts, bounds, cursor, d_n_tiles,
                 tile_expert, tile_col0, tile_expert2, tile_col02, tile_expert3, tile_col03, ne02);
+        } else if (pmx4_small_m) {
+            mmid_mxfp4_scan_and_tiles_smallm<<<1, nthr, 0, stream>>>(
+                counts, bounds, cursor, d_n_tiles,
+                tile_expert, tile_col0, tile_expert2, tile_col02, tile_expert3, tile_col03, ne02, pmx4_small_m_cfg);
         } else if (unified_ok) {
             mmid_mxfp4_scan_and_tiles<32, true, true><<<1, nthr, 0, stream>>>(
                 counts, bounds, cursor, d_n_tiles, tile_expert, tile_col0, nullptr, nullptr, ne02);
@@ -3932,7 +5820,7 @@ static void launch_mmid16_mxfp4_gemm(
     static const bool unique_act_enabled = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_UNIQUE_ACT", true);
     // Keep INDIRECT_X template instantiations focused on the default non-PRMT, NT128-tail, non-unified paths.
     const bool use_unique_act = unique_act_enabled && (ne11 == 1) && !meta_cache_hit &&
-                                (n_tokens <= 65535) && !unified_ok && !use_prmt &&
+                                (n_tokens <= 65535) && !unified_ok && !eff_prmt &&
                                 tn16_use_nt128 && (tile_mode != 24) && (tile_mode != 124);
 
     ggml_cuda_pool_alloc<half2> xh_pool(ctx.pool());
@@ -4111,7 +5999,214 @@ static void launch_mmid16_mxfp4_gemm(
         } \
     } while (0)
 
-    if (tile_mode == 16) {
+    if (is_planar) {
+#define LAUNCH_PMX4_GEMM(TMV, NT, RPT, NJ, FR, IX, SA, GRID, RBASE, DNT, TE, TC) \
+        mmid16_mxfp4_gemm_p<NT, RPT, NJ, false, true, FR, TMV, false, IX, SA, true><<<GRID, NT, 0, stream>>>( \
+            (const char *) src0->data, xh_ptr, xs_ptr, (IX) ? ids_src1 : nullptr, ids_dst, bounds, DNT, TE, TC, \
+            (float *) dst->data, ne01, n_used, nkb64, src0->nb[1], src0->nb[2], sd1, sd2, inv_limit, limit, \
+            use_persist, RBASE, (SA) ? act_out_xh : nullptr, (SA) ? act_out_xs : nullptr, \
+            (SA) ? nkb_down : 0, (SA) ? skip_up_dst : false, (SA) ? false : coalesced_store_enabled)
+
+#define DISPATCH_PMX4_FR(TMV, NT, RPT, NJ, IX, GRID, RBASE, DNT, TE, TC) do { \
+            if (fuse_relu_sqr) { LAUNCH_PMX4_GEMM(TMV, NT, RPT, NJ, true,  IX, false, GRID, RBASE, DNT, TE, TC); } \
+            else               { LAUNCH_PMX4_GEMM(TMV, NT, RPT, NJ, false, IX, false, GRID, RBASE, DNT, TE, TC); } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN32(IX, GRID, DNT, TE, TC) do { \
+            if (tm128_ok) { \
+                DISPATCH_PMX4_FR(128, 256, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+            } else if (tm128_hybrid_ok) { \
+                DISPATCH_PMX4_FR(128, 256, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+                DISPATCH_PMX4_FR(64,  128, 4, 4, IX, grid1_tail, row_base_tail, DNT, TE, TC); \
+            } else { \
+                DISPATCH_PMX4_FR(64,  128, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN32_SA(IX, GRID, DNT, TE, TC) do { \
+            if (tm128_ok) { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 4, true, IX, true, GRID, 0, DNT, TE, TC); \
+            } else if (tm128_hybrid_ok) { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 4, true, IX, true, GRID, 0, DNT, TE, TC); \
+                LAUNCH_PMX4_GEMM(64,  128, 4, 4, true, IX, true, grid1_tail, row_base_tail, DNT, TE, TC); \
+            } else { \
+                LAUNCH_PMX4_GEMM(64,  128, 4, 4, true, IX, true, GRID, 0, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN48(IX, GRID, DNT, TE, TC) do { \
+            if (tm128_tn48_enabled && tm128_ok) { \
+                DISPATCH_PMX4_FR(128, 384, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+            } else if (tm128_tn48_enabled && tm128_hybrid_ok) { \
+                DISPATCH_PMX4_FR(128, 384, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+                DISPATCH_PMX4_FR(64,  192, 4, 4, IX, grid1_tail, row_base_tail, DNT, TE, TC); \
+            } else { \
+                DISPATCH_PMX4_FR(64,  192, 4, 4, IX, GRID, 0, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN24(IX, GRID, GTAIL, DNT, TE, TC) do { \
+            if (use_tn24_tm128 && tm128_ok) { \
+                DISPATCH_PMX4_FR(128, 256, 4, 3, IX, GRID, 0, DNT, TE, TC); \
+            } else if (use_tn24_tm128 && tm128_hybrid_ok) { \
+                DISPATCH_PMX4_FR(128, 256, 4, 3, IX, GRID, 0, DNT, TE, TC); \
+                DISPATCH_PMX4_FR(64,  128, 4, 3, IX, GTAIL, row_base_tail, DNT, TE, TC); \
+            } else { \
+                DISPATCH_PMX4_FR(64,  128, 4, 3, IX, GRID, 0, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN24_SA(IX, GRID, GTAIL, DNT, TE, TC) do { \
+            if (use_tn24_tm128 && tm128_ok) { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 3, true, IX, true, GRID, 0, DNT, TE, TC); \
+            } else if (use_tn24_tm128 && tm128_hybrid_ok) { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 3, true, IX, true, GRID, 0, DNT, TE, TC); \
+                LAUNCH_PMX4_GEMM(64,  128, 4, 3, true, IX, true, GTAIL, row_base_tail, DNT, TE, TC); \
+            } else { \
+                LAUNCH_PMX4_GEMM(64,  128, 4, 3, true, IX, true, GRID, 0, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN16(IX, GRID, DNT, TE, TC) \
+        DISPATCH_PMX4_FR(64, 128, 4, 2, IX, GRID, 0, DNT, TE, TC)
+
+#define DISPATCH_PMX4_TN16_SA(IX, GRID, DNT, TE, TC) \
+        LAUNCH_PMX4_GEMM(64, 128, 4, 2, true, IX, true, GRID, 0, DNT, TE, TC)
+
+#define DISPATCH_PMX4_TN16_TM128(IX, GRID, GTAIL, DNT, TE, TC) do { \
+            if (tm128_ok) { \
+                DISPATCH_PMX4_FR(128, 256, 4, 2, IX, GRID, 0, DNT, TE, TC); \
+            } else { \
+                DISPATCH_PMX4_FR(128, 256, 4, 2, IX, GRID, 0, DNT, TE, TC); \
+                DISPATCH_PMX4_FR(64,  128, 4, 2, IX, GTAIL, row_base_tail, DNT, TE, TC); \
+            } \
+        } while (0)
+
+#define DISPATCH_PMX4_TN16_TM128_SA(IX, GRID, GTAIL, DNT, TE, TC) do { \
+            if (tm128_ok) { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 2, true, IX, true, GRID, 0, DNT, TE, TC); \
+            } else { \
+                LAUNCH_PMX4_GEMM(128, 256, 4, 2, true, IX, true, GRID, 0, DNT, TE, TC); \
+                LAUNCH_PMX4_GEMM(64,  128, 4, 2, true, IX, true, GTAIL, row_base_tail, DNT, TE, TC); \
+            } \
+        } while (0)
+
+        if (tile_mode == 16) {
+            if (store_act) {
+                if (use_unique_act) { DISPATCH_PMX4_TN16_SA(true,  grid1, d_n_tiles, tile_expert, tile_col0); }
+                else                { DISPATCH_PMX4_TN16_SA(false, grid1, d_n_tiles, tile_expert, tile_col0); }
+            } else if (use_unique_act) { DISPATCH_PMX4_TN16(true,  grid1, d_n_tiles, tile_expert, tile_col0); }
+            else                       { DISPATCH_PMX4_TN16(false, grid1, d_n_tiles, tile_expert, tile_col0); }
+        } else if (tile_mode == 32) {
+            if (store_act) {
+                if (use_unique_act) { DISPATCH_PMX4_TN32_SA(true,  grid1, d_n_tiles, tile_expert, tile_col0); }
+                else                { DISPATCH_PMX4_TN32_SA(false, grid1, d_n_tiles, tile_expert, tile_col0); }
+            } else if (use_unique_act) { DISPATCH_PMX4_TN32(true,  grid1, d_n_tiles, tile_expert, tile_col0); }
+            else                       { DISPATCH_PMX4_TN32(false, grid1, d_n_tiles, tile_expert, tile_col0); }
+        } else if (tile_mode == 148) {
+            const dim3 grid2 = make_grid(t_max2, row_tiles);
+            if (use_unique_act) {
+                if (n_assign >= 17) {
+                    DISPATCH_PMX4_TN48(true, grid1, d_n_tiles + 0, tile_expert, tile_col0);
+                }
+                DISPATCH_PMX4_TN16(true, grid2, d_n_tiles + 1, tile_expert2, tile_col02);
+            } else {
+                if (n_assign >= 17) {
+                    DISPATCH_PMX4_TN48(false, grid1, d_n_tiles + 0, tile_expert, tile_col0);
+                }
+                DISPATCH_PMX4_TN16(false, grid2, d_n_tiles + 1, tile_expert2, tile_col02);
+            }
+        } else if (tile_mode == 1324) {
+            const bool use_tn24_tm128 = tn24_tm128_enabled && (tm128_ok || tm128_hybrid_ok);
+            const int  m_tiles2       = use_tn24_tm128 ? (tm128_ok ? row_tiles128 : row_tiles_head) : row_tiles;
+            const dim3 grid2          = make_grid(t_max2, m_tiles2);
+            const dim3 grid2_tail     = make_grid(t_max2, 1);
+            const bool use_tn16_tm128 = tn16_tm128_enabled && (tm128_ok || tm128_hybrid_ok);
+            const int  m_tiles3       = use_tn16_tm128 ? (tm128_ok ? row_tiles128 : row_tiles_head) : row_tiles;
+            const dim3 grid3          = make_grid(t_max3, m_tiles3);
+            const dim3 grid3_tail     = make_grid(t_max3, 1);
+            if (store_act) {
+                if (use_unique_act) {
+                    if (n_assign >= 25) { DISPATCH_PMX4_TN32_SA(true, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                    if (n_assign >= 17) { DISPATCH_PMX4_TN24_SA(true, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128_SA(true, grid3, grid3_tail, d_n_tiles + 2, tile_expert3, tile_col03); }
+                    else                { DISPATCH_PMX4_TN16_SA(true, grid3, d_n_tiles + 2, tile_expert3, tile_col03); }
+                } else {
+                    if (n_assign >= 25) { DISPATCH_PMX4_TN32_SA(false, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                    if (n_assign >= 17) { DISPATCH_PMX4_TN24_SA(false, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128_SA(false, grid3, grid3_tail, d_n_tiles + 2, tile_expert3, tile_col03); }
+                    else                { DISPATCH_PMX4_TN16_SA(false, grid3, d_n_tiles + 2, tile_expert3, tile_col03); }
+                }
+            } else if (use_unique_act) {
+                if (n_assign >= 25) { DISPATCH_PMX4_TN32(true, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                if (n_assign >= 17) { DISPATCH_PMX4_TN24(true, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128(true, grid3, grid3_tail, d_n_tiles + 2, tile_expert3, tile_col03); }
+                else                { DISPATCH_PMX4_TN16(true, grid3, d_n_tiles + 2, tile_expert3, tile_col03); }
+            } else {
+                if (n_assign >= 25) { DISPATCH_PMX4_TN32(false, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                if (n_assign >= 17) { DISPATCH_PMX4_TN24(false, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128(false, grid3, grid3_tail, d_n_tiles + 2, tile_expert3, tile_col03); }
+                else                { DISPATCH_PMX4_TN16(false, grid3, d_n_tiles + 2, tile_expert3, tile_col03); }
+            }
+        } else {
+            const bool use_tn16_tm128 = tn16_tm128_enabled && (tm128_ok || tm128_hybrid_ok);
+            const int  m_tiles2       = use_tn16_tm128 ? (tm128_ok ? row_tiles128 : row_tiles_head) : row_tiles;
+            const dim3 grid2          = make_grid(t_max2, m_tiles2);
+            const dim3 grid2_tail     = make_grid(t_max2, 1);
+            const dim3 grid3_sm       = pmx4_small_m ? make_grid(t_max3, row_tiles) : dim3(1, 1, 1);
+
+#define LAUNCH_PMX4_SMALLM(FR, IX, SA) \
+            pmx4_prefill_small_m_kernel<FR, IX, SA><<<grid3_sm, 128, 0, stream>>>( \
+                (const char *) src0->data, xh_ptr, xs_ptr, (IX) ? ids_src1 : nullptr, ids_dst, bounds, \
+                d_n_tiles + 2, tile_expert3, tile_col03, (float *) dst->data, \
+                ne01, n_used, nkb64, src0->nb[2], sd1, sd2, inv_limit, limit, use_persist, \
+                (SA) ? act_out_xh : nullptr, (SA) ? act_out_xs : nullptr, \
+                (SA) ? nkb_down : 0, (SA) ? skip_up_dst : false)
+
+            if (store_act) {
+                if (use_unique_act) {
+                    if (n_assign >= 17) { DISPATCH_PMX4_TN32_SA(true, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                    if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128_SA(true, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    else                { DISPATCH_PMX4_TN16_SA(true, grid2, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    if (pmx4_small_m)   { LAUNCH_PMX4_SMALLM(true, true, true); }
+                } else {
+                    if (n_assign >= 17) { DISPATCH_PMX4_TN32_SA(false, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                    if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128_SA(false, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    else                { DISPATCH_PMX4_TN16_SA(false, grid2, d_n_tiles + 1, tile_expert2, tile_col02); }
+                    if (pmx4_small_m)   { LAUNCH_PMX4_SMALLM(true, false, true); }
+                }
+            } else if (use_unique_act) {
+                if (n_assign >= 17) { DISPATCH_PMX4_TN32(true, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128(true, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                else                { DISPATCH_PMX4_TN16(true, grid2, d_n_tiles + 1, tile_expert2, tile_col02); }
+                if (pmx4_small_m) {
+                    if (fuse_relu_sqr) { LAUNCH_PMX4_SMALLM(true,  true, false); }
+                    else               { LAUNCH_PMX4_SMALLM(false, true, false); }
+                }
+            } else {
+                if (n_assign >= 17) { DISPATCH_PMX4_TN32(false, grid1, d_n_tiles + 0, tile_expert, tile_col0); }
+                if (use_tn16_tm128) { DISPATCH_PMX4_TN16_TM128(false, grid2, grid2_tail, d_n_tiles + 1, tile_expert2, tile_col02); }
+                else                { DISPATCH_PMX4_TN16(false, grid2, d_n_tiles + 1, tile_expert2, tile_col02); }
+                if (pmx4_small_m) {
+                    if (fuse_relu_sqr) { LAUNCH_PMX4_SMALLM(true,  false, false); }
+                    else               { LAUNCH_PMX4_SMALLM(false, false, false); }
+                }
+            }
+#undef LAUNCH_PMX4_SMALLM
+        }
+
+#undef DISPATCH_PMX4_TN16_TM128_SA
+#undef DISPATCH_PMX4_TN16_TM128
+#undef DISPATCH_PMX4_TN16_SA
+#undef DISPATCH_PMX4_TN16
+#undef DISPATCH_PMX4_TN24_SA
+#undef DISPATCH_PMX4_TN24
+#undef DISPATCH_PMX4_TN48
+#undef DISPATCH_PMX4_TN32_SA
+#undef DISPATCH_PMX4_TN32
+#undef DISPATCH_PMX4_FR
+#undef LAUNCH_PMX4_GEMM
+    } else if (tile_mode == 16) {
         if (store_act) {
             if (use_unique_act) { DISPATCH_MMID16_TN16_SA(true,  grid1, d_n_tiles, tile_expert, tile_col0); }
             else                { DISPATCH_MMID16_TN16_SA(false, grid1, d_n_tiles, tile_expert, tile_col0); }
@@ -4312,6 +6407,17 @@ void ggml_cuda_mmid_mxfp4_sm60(
     GGML_ASSERT(src0->data != nullptr && src1->data != nullptr && ids->data != nullptr && dst->data != nullptr);
     GGML_ASSERT(ggml_cuda_mmid_mxfp4_sm60_supported(src0, src1, ids, dst));
 
+    if (ggml_cuda_pmx4_is_planar(src0)) {
+        if (dst->ne[2] <= MMID_MXFP4_VEC_MAX_T) {
+            launch_pmx4_decode(ctx, src0, src1, ids, dst);
+        } else if ((src0->ne[0] % 64) != 0) {
+            launch_pmx4_decode_sliced(ctx, src0, src1, ids, dst);
+        } else {
+            launch_mmid16_mxfp4_gemm(ctx, src0, src1, ids, dst, /*use_prmt=*/ false);
+        }
+        return;
+    }
+
     static const bool use_prmt = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_PRMT", false);
     if (dst->ne[2] <= MMID_MXFP4_VEC_MAX_T) {
         launch_mmvq_mxfp4_sm60(ctx, src0, src1, ids, dst, use_prmt);
@@ -4393,10 +6499,186 @@ void ggml_cuda_mmid_mxfp4_sm60_relu_sqr(
     const float inv_limit = scale_in  != nullptr ? ggml_get_op_params_f32(scale_in,  0) : 0.0f;
     const float limit     = scale_out != nullptr ? ggml_get_op_params_f32(scale_out, 0) : 0.0f;
 
+    if (ggml_cuda_pmx4_is_planar(src0)) {
+        if (out->ne[2] <= MMID_MXFP4_VEC_MAX_T) {
+            launch_pmx4_decode(ctx, src0, src1, ids, out, /*fuse_relu_sqr=*/ true, inv_limit, limit);
+        } else if ((src0->ne[0] % 64) != 0) {
+            launch_pmx4_decode_sliced(ctx, src0, src1, ids, out, /*fuse_relu_sqr=*/ true, inv_limit, limit);
+        } else {
+            launch_mmid16_mxfp4_gemm(ctx, src0, src1, ids, out, /*use_prmt=*/ false, /*fuse_relu_sqr=*/ true, inv_limit, limit);
+        }
+        return;
+    }
+
     static const bool use_prmt = mxfp4_env_enabled("GGML_CUDA_MMID_MXFP4_PRMT", false);
     if (out->ne[2] <= MMID_MXFP4_VEC_MAX_T) {
         launch_mmvq_mxfp4_sm60(ctx, src0, src1, ids, out, use_prmt, /*fuse_relu_sqr=*/ true, inv_limit, limit);
     } else {
         launch_mmid16_mxfp4_gemm(ctx, src0, src1, ids, out, use_prmt, /*fuse_relu_sqr=*/ true, inv_limit, limit);
     }
+}
+
+bool ggml_cuda_mul_mat_id_mxfp4_weighted_red_supported(
+        const ggml_tensor * down_node,
+        const ggml_tensor * probs_node,
+        const ggml_tensor * dst_node,
+        const int cc) {
+    static const bool fuse_wred  = mxfp4_env_enabled("GGML_CUDA_PMX4_FUSE_WRED", true);
+    static const bool debug_pmx4 = mxfp4_env_enabled("GGML_CUDA_PMX4_DEBUG", false);
+    static std::atomic<int> wred_reject_logged { 0 };
+    static std::atomic<int> wred_hit_logged    { 0 };
+
+    if (!fuse_wred) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
+        return false;
+    }
+    if (down_node == nullptr || probs_node == nullptr || dst_node == nullptr) {
+        return false;
+    }
+    if (down_node->op != GGML_OP_MUL_MAT_ID || down_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * src0 = down_node->src[0];
+    const ggml_tensor * src1 = down_node->src[1];
+    const ggml_tensor * ids  = down_node->src[2];
+    if (src0 == nullptr || src0->type != GGML_TYPE_MXFP4) {
+        return false;
+    }
+    // Skip prefill silently so GGML_CUDA_PMX4_DEBUG only reports decode-time (T <= 8) rejects.
+    if (ids != nullptr && ids->ne[1] > MMID_MXFP4_VEC_MAX_T) {
+        return false;
+    }
+
+    auto reject = [&](const char * reason) -> bool {
+        if (debug_pmx4 && wred_reject_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            fprintf(stderr,
+                "pmx4-debug: wred_reject reason=%s down=%s[%lld,%lld,%lld,%lld] "
+                "src0[%lld,%lld,%lld] ids[%lld,%lld] "
+                "probs=%s[%lld,%lld,%lld,%lld] nb=(%zu,%zu,%zu) "
+                "dst=%s[%lld,%lld,%lld,%lld] nb=(%zu,%zu,%zu) "
+                "ptrs(src1=%p,ids=%p,probs=%p,dst=%p)\n",
+                reason,
+                down_node->name, (long long) down_node->ne[0], (long long) down_node->ne[1],
+                (long long) down_node->ne[2], (long long) down_node->ne[3],
+                (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2],
+                ids ? (long long) ids->ne[0] : -1LL, ids ? (long long) ids->ne[1] : -1LL,
+                probs_node->name, (long long) probs_node->ne[0], (long long) probs_node->ne[1],
+                (long long) probs_node->ne[2], (long long) probs_node->ne[3],
+                probs_node->nb[0], probs_node->nb[1], probs_node->nb[2],
+                dst_node->name, (long long) dst_node->ne[0], (long long) dst_node->ne[1],
+                (long long) dst_node->ne[2], (long long) dst_node->ne[3],
+                dst_node->nb[0], dst_node->nb[1], dst_node->nb[2],
+                src1 ? src1->data : nullptr, ids ? ids->data : nullptr,
+                probs_node->data, dst_node->data);
+        }
+        return false;
+    };
+
+    if (!ggml_cuda_pmx4_is_planar(src0)) {
+        return reject("not_planar");
+    }
+    if (ggml_get_src_scale(down_node, 0) != nullptr) {
+        return reject("src_scale");
+    }
+    if (src1 == nullptr || ids == nullptr) {
+        return reject("null_src");
+    }
+    if (src1->type != GGML_TYPE_F32 ||
+            ids->type != GGML_TYPE_I32 || probs_node->type != GGML_TYPE_F32 ||
+            dst_node->type != GGML_TYPE_F32) {
+        return reject("types");
+    }
+    const int64_t ne00     = src0->ne[0];
+    const int64_t ne01     = src0->ne[1];
+    const int64_t ne02     = src0->ne[2];
+    const int64_t n_used   = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    if (ne00 <= 0 || (ne00 % QK_MXFP4) != 0 || src1->ne[0] != ne00) {
+        return reject("ne00");
+    }
+    if (ne01 <= 0 || down_node->ne[0] != ne01) {
+        return reject("ne01");
+    }
+    if (ne02 <= 0 || ne02 > MMID_MXFP4_MAX_EXP) {
+        return reject("ne02");
+    }
+    if (n_used <= 0 || n_used > MMID_MXFP4_MAX_USED ||
+            n_tokens <= 0 || n_tokens > MMID_MXFP4_VEC_MAX_T) {
+        return reject("n_used_or_tokens");
+    }
+    if (src1->ne[2] != n_tokens || down_node->ne[2] != n_tokens || down_node->ne[1] != n_used) {
+        return reject("shape_match");
+    }
+    if (src1->ne[1] != 1 && src1->ne[1] != n_used) {
+        return reject("src1_ne1");
+    }
+    if (src0->ne[3] != 1 || src1->ne[3] != 1 || down_node->ne[3] != 1 ||
+            ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return reject("ne3");
+    }
+    const size_t min_nb01 = (size_t) (ne00 / QK_MXFP4) * sizeof(block_mxfp4);
+    if (src0->nb[0] != sizeof(block_mxfp4) || src0->nb[1] != min_nb01 ||
+            src0->nb[2] != (size_t) ne01 * min_nb01 || (src0->nb[2] % 16) != 0 ||
+            (reinterpret_cast<uintptr_t>(src0->data) % 16) != 0) {
+        return reject("src0_layout");
+    }
+    if (src1->nb[0] != sizeof(float) || (src1->nb[1] % sizeof(float)) != 0 ||
+            (src1->nb[2] % sizeof(float)) != 0 || (reinterpret_cast<uintptr_t>(src1->data) % 4) != 0) {
+        return reject("src1_layout");
+    }
+    if (ids->nb[0] != sizeof(int32_t) || (ids->nb[1] % sizeof(int32_t)) != 0 ||
+            (reinterpret_cast<uintptr_t>(ids->data) % 4) != 0) {
+        return reject("ids_layout");
+    }
+    int64_t p_s_slot = 0, p_s_tok = 0;
+    if (!pmx4_extract_probs_strides(probs_node, n_used, n_tokens, p_s_slot, p_s_tok)) {
+        return reject("probs_strides");
+    }
+    int64_t dst_stride = 0;
+    size_t  dst_stride_bytes = 0;
+    if (!pmx4_extract_wred_dst_stride(dst_node, ne01, n_tokens, dst_stride, dst_stride_bytes)) {
+        return reject("dst_stride");
+    }
+    if (dst_node->data != nullptr) {
+        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+            if (a == nullptr || a->data == nullptr || b == nullptr || b->data == nullptr) {
+                return false;
+            }
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+            const uintptr_t a1 = a0 + ggml_nbytes(a);
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+            const uintptr_t b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        if (overlaps(dst_node, src0))       { return reject("overlap_src0"); }
+        if (overlaps(dst_node, src1))       { return reject("overlap_src1"); }
+        if (overlaps(dst_node, ids))        { return reject("overlap_ids"); }
+        if (overlaps(dst_node, probs_node)) { return reject("overlap_probs"); }
+    }
+    if (debug_pmx4 && wred_hit_logged.fetch_add(1, std::memory_order_relaxed) < 2) {
+        fprintf(stderr,
+            "pmx4-debug: wred_hit down=%s[%lld,%lld,%lld] src0[%lld,%lld,%lld] dst=%s[%lld,%lld]\n",
+            down_node->name, (long long) down_node->ne[0], (long long) down_node->ne[1], (long long) down_node->ne[2],
+            (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2],
+            dst_node->name, (long long) dst_node->ne[0], (long long) dst_node->ne[1]);
+    }
+    return true;
+}
+
+void ggml_cuda_mul_mat_id_mxfp4_weighted_red(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * down_node,
+        const ggml_tensor * probs_node,
+        ggml_tensor * dst_node) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    GGML_ASSERT(ggml_cuda_mul_mat_id_mxfp4_weighted_red_supported(down_node, probs_node, dst_node, cc));
+    const ggml_tensor * src0 = down_node->src[0];
+    const ggml_tensor * src1 = down_node->src[1];
+    const ggml_tensor * ids  = down_node->src[2];
+    GGML_ASSERT(src0->data != nullptr && src1->data != nullptr && ids->data != nullptr &&
+                probs_node->data != nullptr && dst_node->data != nullptr);
+
+    launch_pmx4_decode(ctx, src0, src1, ids, dst_node, /*fuse_relu_sqr=*/ false, 0.0f, 0.0f, probs_node);
 }

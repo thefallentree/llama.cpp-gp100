@@ -1931,24 +1931,41 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 }
 
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
-    // set the inputs only for the active samplers in the current ubatch
-    std::unordered_set<llama_seq_id> active_samplers;
-    for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
-        if (ubatch->output[i]) {
-            llama_seq_id seq_id = ubatch->seq_id[i][0];
-            active_samplers.insert(seq_id);
-        }
+    if (samplers.empty()) {
+        return;
     }
 
-    for (auto seq_id : active_samplers) {
-        if (samplers.find(seq_id) == samplers.end()) {
+    // Fast path for single-sampler contexts (e.g. MTP draft): zero heap allocation.
+    if (samplers.size() == 1) {
+        const auto & [target_seq, sampler] = *samplers.begin();
+        if (!sampler->iface->backend_set_input) {
+            return;
+        }
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            if (ubatch->output[i] && ubatch->seq_id[i][0] == target_seq) {
+                sampler->iface->backend_set_input(sampler);
+                return;
+            }
+        }
+        return;
+    }
+
+    // General path: stack bitset over LLAMA_MAX_SEQ avoids per-step unordered_set heap allocs.
+    std::array<bool, LLAMA_MAX_SEQ> seen = {};
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        if (!ubatch->output[i]) {
             continue;
         }
-
-        auto & sampler = samplers[seq_id];
-
-        if (sampler->iface->backend_set_input) {
-            sampler->iface->backend_set_input(sampler);
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        if (seq_id >= 0 && seq_id < (llama_seq_id) LLAMA_MAX_SEQ) {
+            if (seen[seq_id]) {
+                continue;
+            }
+            seen[seq_id] = true;
+        }
+        const auto it = samplers.find(seq_id);
+        if (it != samplers.end() && it->second->iface->backend_set_input) {
+            it->second->iface->backend_set_input(it->second);
         }
     }
 }

@@ -1290,6 +1290,8 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    // backends with deferred async H2D host-input copies that must sync before buffer overwrite/reset/free
+    bool host_copy_pending[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2254,6 +2256,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched, ggml_sch
         const int64_t t_sync0 = prof ? ggml_time_us() : 0;
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_backend_synchronize(sched->backends[i]);
+            sched->host_copy_pending[i] = false;
         }
         if (prof) {
             prof->sync_us = ggml_time_us() - t_sync0;
@@ -2537,11 +2540,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
-            if (cork_guard.active) {
-                ggml_backend_meta_uncork(split_backend);
-                cork_guard.active = false;
+            static const bool defer_host_sync = []() {
+                const char * env = getenv("GGML_SCHED_DEFER_HOST_SYNC");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            if (defer_host_sync && sched->n_splits == 1 && !sched->callback_eval && sched->n_copies == 1) {
+                sched->host_copy_pending[split_backend_id] = true;
+            } else {
+                if (cork_guard.active) {
+                    ggml_backend_meta_uncork(split_backend);
+                    cork_guard.active = false;
+                }
+                ggml_backend_synchronize(split_backend);
             }
-            ggml_backend_synchronize(split_backend);
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -2688,6 +2699,7 @@ static void ggml_backend_sched_fit_graph(ggml_backend_sched_t sched, const struc
     // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
+        sched->host_copy_pending[i] = false;
     }
     // twice the size keeps the hash table at most half full, as the hash table of a graph
     ggml_backend_sched_set_graph_size(sched, 2*n);
@@ -2773,6 +2785,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->host_copy_pending[b]) {
+            ggml_backend_synchronize(sched->backends[b]);
+            sched->host_copy_pending[b] = false;
+        }
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
@@ -2801,6 +2817,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->host_copy_pending[b]) {
+            ggml_backend_synchronize(sched->backends[b]);
+            sched->host_copy_pending[b] = false;
+        }
+    }
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2937,6 +2959,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
+        sched->host_copy_pending[i] = false;
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization

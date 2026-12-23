@@ -6,6 +6,7 @@
 #include "ggml-cuda/common-fastdiv.cuh"
 #include "ggml-cuda/convert.cuh"
 #include "ggml-cuda/norm.cuh"
+#include "fn-nemochonk.cuh"
 #include "mmvq-f16-sm60.cuh"
 
 #include <algorithm>
@@ -132,10 +133,12 @@ bool ggml_cuda_gdn_post_norm_enabled() {
     return enabled;
 }
 
-// Per-(seq, head) completion counters for cross-CTA GDN+POST_NORM epilogue.
-// Zero-initialized at module load and reset to 0 by the last finishing CTA of each head.
+// Per-(seq, head) completion counters for cross-CTA GDN+POST_NORM epilogue,
+// plus per-seq counter for cross-head fn_act finalization.
+// Zero-initialized at module load and reset to 0 by the last finishing CTA.
 static constexpr int GDN_POST_MAX_SLOTS = 1024;
 static __device__ unsigned int g_gdn_post_cnt[GDN_POST_MAX_SLOTS];
+static __device__ unsigned int g_gdn_fn_cnt[GDN_POST_MAX_SLOTS];
 
 static __device__ __forceinline__ void gdn_post_store_u(
         const ggml_cuda_gdn_post_norm & post,
@@ -148,9 +151,16 @@ static __device__ __forceinline__ void gdn_post_store_u(
     post.dst[(int64_t) t_out * post.dst_s1 + h_idx * 64 + col] = u_v;
 }
 
+// Output quantization mode for fused GDN post-norm epilogue (compile-time specialized on hot decode paths):
+//   0 = F32 post.dst only (zero A16 / FN_ACT registers, branches, or atomics)
+//   1 = F32 post.dst + A16 Q8_0 activation cache (zero FN_ACT overhead)
+//   2 = F32 post.dst + FN_ACT FP16 activation cache (zero A16 overhead)
+//   3 = runtime dispatch (used only for cold/non-R3 fallback instantiations)
+template <int POST_OUT_MODE>
 static __device__ __forceinline__ void gdn_post_finish(
         const ggml_cuda_gdn_post_norm & post,
         const ggml_cuda_a16_dst &       a16_out,
+        const ggml_cuda_fn_act_dst &    fn_out,
         const int h_idx,
         const int sequence,
         const int H,
@@ -180,50 +190,150 @@ static __device__ __forceinline__ void gdn_post_finish(
     }
     __syncthreads();
 
-    if (s_is_last && threadIdx.y < (unsigned int) n_tout) {
-        const int lane = threadIdx.x;
-        const float * n_row = post.ssm_norm + (int64_t) h_idx * post.norm_sh;
-        const float n0 = __ldg(n_row + lane);
-        const float n1 = __ldg(n_row + lane + 32);
-        for (int t_out = threadIdx.y; t_out < n_tout; t_out += blockDim.y) {
-            float * y_row = post.dst + (int64_t) t_out * post.dst_s1 + h_idx * 64;
-            const float u0 = __ldcg(y_row + lane);
-            const float u1 = __ldcg(y_row + lane + 32);
-            float sum_sq = u0 * u0 + u1 * u1;
-            sum_sq = warp_reduce_sum<32>(sum_sq);
-            const float inv_rms = rsqrtf(sum_sq / 64.0f + post.eps);
-            const float y0 = u0 * inv_rms * n0;
-            const float y1 = u1 * inv_rms * n1;
-            y_row[lane]      = y0;
-            y_row[lane + 32] = y1;
+    constexpr bool MAY_A16 = (POST_OUT_MODE == 1 || POST_OUT_MODE == 3);
+    constexpr bool MAY_FN  = (POST_OUT_MODE == 2 || POST_OUT_MODE == 3);
+
+    if (s_is_last) {
+        if (threadIdx.y < (unsigned int) n_tout) {
+            const int lane = threadIdx.x;
+            const float * n_row = post.ssm_norm + (int64_t) h_idx * post.norm_sh;
+            const float n0 = __ldg(n_row + lane);
+            const float n1 = __ldg(n_row + lane + 32);
+            for (int t_out = threadIdx.y; t_out < n_tout; t_out += blockDim.y) {
+                float * y_row = post.dst + (int64_t) t_out * post.dst_s1 + h_idx * 64;
+                const float u0 = __ldcg(y_row + lane);
+                const float u1 = __ldcg(y_row + lane + 32);
+                float sum_sq = u0 * u0 + u1 * u1;
+                sum_sq = warp_reduce_sum<32>(sum_sq);
+                const float inv_rms = rsqrtf(sum_sq / 64.0f + post.eps);
+                const float y0 = u0 * inv_rms * n0;
+                const float y1 = u1 * inv_rms * n1;
+                y_row[lane]      = y0;
+                y_row[lane + 32] = y1;
 #if defined(FP16_AVAILABLE)
-            if (a16_out.aq != nullptr) {
-                const int   l        = lane & 7;
-                const int   src_base = l * 4;
-                float q0 = __shfl_sync(0xffffffffu, y0, src_base + 0);
-                float q1 = __shfl_sync(0xffffffffu, y0, src_base + 1);
-                float q2 = __shfl_sync(0xffffffffu, y0, src_base + 2);
-                float q3 = __shfl_sync(0xffffffffu, y0, src_base + 3);
-                const float z0 = __shfl_sync(0xffffffffu, y1, src_base + 0);
-                const float z1 = __shfl_sync(0xffffffffu, y1, src_base + 1);
-                const float z2 = __shfl_sync(0xffffffffu, y1, src_base + 2);
-                const float z3 = __shfl_sync(0xffffffffu, y1, src_base + 3);
-                if (lane & 8) {
-                    q0 = z0; q1 = z1; q2 = z2; q3 = z3;
+                if constexpr (MAY_A16) {
+                    if (POST_OUT_MODE == 1 || a16_out.aq != nullptr) {
+                        const int   l        = lane & 7;
+                        const int   src_base = l * 4;
+                        float q0 = __shfl_sync(0xffffffffu, y0, src_base + 0);
+                        float q1 = __shfl_sync(0xffffffffu, y0, src_base + 1);
+                        float q2 = __shfl_sync(0xffffffffu, y0, src_base + 2);
+                        float q3 = __shfl_sync(0xffffffffu, y0, src_base + 3);
+                        const float z0 = __shfl_sync(0xffffffffu, y1, src_base + 0);
+                        const float z1 = __shfl_sync(0xffffffffu, y1, src_base + 1);
+                        const float z2 = __shfl_sync(0xffffffffu, y1, src_base + 2);
+                        const float z3 = __shfl_sync(0xffffffffu, y1, src_base + 3);
+                        if (lane & 8) {
+                            q0 = z0; q1 = z1; q2 = z2; q3 = z3;
+                        }
+                        if (lane < 16) {
+                            const unsigned int gmask = 0xFFu << (lane & ~7);
+                            ggml_cuda_a16_quantize_reg4(
+                                    q0, q1, q2, q3,
+                                    a16_out.aq  + (int64_t) t_out * (H * 32),
+                                    a16_out.ads + (int64_t) t_out * (H * 2),
+                                    h_idx * 2 + (lane >> 3), l, gmask);
+                        }
+                    }
                 }
-                if (lane < 16) {
-                    const unsigned int gmask = 0xFFu << (lane & ~7);
-                    ggml_cuda_a16_quantize_reg4(
-                            q0, q1, q2, q3,
-                            a16_out.aq  + (int64_t) t_out * (H * 32),
-                            a16_out.ads + (int64_t) t_out * (H * 2),
-                            h_idx * 2 + (lane >> 3), l, gmask);
+#endif
+            }
+#if defined(FP16_AVAILABLE)
+            if constexpr (MAY_FN) {
+                if (POST_OUT_MODE == 2 || fn_out.X != nullptr) {
+                    __threadfence();
                 }
             }
-#else
-            GGML_UNUSED(a16_out);
 #endif
         }
+#if defined(FP16_AVAILABLE)
+        if constexpr (MAY_FN) {
+            if (POST_OUT_MODE == 2 || fn_out.X != nullptr) {
+                __syncthreads();
+                __shared__ int s_is_fn_last;
+                if (threadIdx.x == 0 && threadIdx.y == 0) {
+                    if (H == 1) {
+                        s_is_fn_last = 1;
+                    } else {
+                        const unsigned int old = atomicAdd(&g_gdn_fn_cnt[sequence], 1u);
+                        if (old == (unsigned int) H - 1u) {
+                            __threadfence();
+                            g_gdn_fn_cnt[sequence] = 0u;
+                            s_is_fn_last = 1;
+                        } else {
+                            s_is_fn_last = 0;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (s_is_fn_last && threadIdx.y < (unsigned int) n_tout) {
+                    const int   lane   = threadIdx.x;
+                    const int   n_cols = H * 64;
+                    const float gain   = ggml_cuda_fn_gain(n_cols);
+                    auto pack_h4 = [](const float4 v, const float s) -> uint2 {
+                        union {
+                            uint2 u;
+                            half2 h[2];
+                        } out;
+                        out.h[0] = __float22half2_rn(make_float2(v.x * s, v.y * s));
+                        out.h[1] = __float22half2_rn(make_float2(v.z * s, v.w * s));
+                        return out.u;
+                    };
+                    for (int t_out = threadIdx.y; t_out < n_tout; t_out += blockDim.y) {
+                        const float * row = post.dst + (int64_t) t_out * post.dst_s1;
+                        half *        Xt  = fn_out.X + (int64_t) t_out * n_cols;
+                        const bool vec_ok = (((reinterpret_cast<uintptr_t>(row) | reinterpret_cast<uintptr_t>(Xt)) & 15u) == 0);
+                        float amax = 0.0f;
+                        if (vec_ok && n_cols == 256) {
+                            // Single-pass vectorized path for H=4 (256 cols = 2 float4/lane, zero 2nd L2 read).
+                            const float4 * row4 = reinterpret_cast<const float4 *>(row);
+                            const float4 v0 = __ldcg(row4 + lane);
+                            const float4 v1 = __ldcg(row4 + lane + 32);
+                            amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+                            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                            amax = warp_reduce_max<32>(amax);
+                            const float inv_s = amax > 0.0f ? gain / amax : 0.0f;
+                            uint2 * Xt4 = reinterpret_cast<uint2 *>(Xt);
+                            Xt4[lane]      = pack_h4(v0, inv_s);
+                            Xt4[lane + 32] = pack_h4(v1, inv_s);
+                        } else if (vec_ok) {
+                            const float4 * row4 = reinterpret_cast<const float4 *>(row);
+                            const int n_f4 = n_cols >> 2;
+                            for (int c4 = lane; c4 < n_f4; c4 += 32) {
+                                const float4 v = __ldcg(row4 + c4);
+                                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                            }
+                            amax = warp_reduce_max<32>(amax);
+                            const float inv_s = amax > 0.0f ? gain / amax : 0.0f;
+                            uint2 * Xt4 = reinterpret_cast<uint2 *>(Xt);
+                            for (int c4 = lane; c4 < n_f4; c4 += 32) {
+                                const float4 v = __ldcg(row4 + c4);
+                                Xt4[c4] = pack_h4(v, inv_s);
+                            }
+                        } else {
+                            for (int c = lane; c < n_cols; c += 32) {
+                                amax = fmaxf(amax, fabsf(__ldcg(row + c)));
+                            }
+                            amax = warp_reduce_max<32>(amax);
+                            const float inv_s = amax > 0.0f ? gain / amax : 0.0f;
+                            for (int c = lane; c < n_cols; c += 32) {
+                                Xt[c] = __float2half_rn(__ldcg(row + c) * inv_s);
+                            }
+                        }
+                        if (lane == 0) {
+                            fn_out.xs[t_out] = amax > 0.0f ? amax / gain : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+    }
+    if constexpr (!MAY_A16) {
+        GGML_UNUSED(a16_out);
+    }
+    if constexpr (!MAY_FN) {
+        GGML_UNUSED(fn_out);
     }
 }
 
@@ -299,7 +409,7 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const 
 
 // T: type of q, k and v
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <typename T, int S_k, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool R3 = false, bool B11Opt = false, bool HAS_POST = false>
+template <typename T, int S_k, int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false, bool R3 = false, bool B11Opt = false, bool HAS_POST = false, int POST_OUT_MODE = 0>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_k ? ggml_cuda_get_physical_warp_size() : S_k) * 4, 2)
 gated_delta_net_cuda(const T *     q,
                                      const T *     k,
@@ -334,7 +444,8 @@ gated_delta_net_cuda(const T *     q,
                                      const float *   s_base,
                                      const int32_t * s_rows,
                                      int64_t         s_row_stride,
-                                     float *         s_gather_dst) {
+                                     float *         s_gather_dst,
+                                     const ggml_cuda_fn_act_dst fn_out) {
     static_assert(!prologue || (!KDA && !keep_rs_t && S_k == 128 && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, 128x128 without KDA");
     static_assert(!KDA || S_k == S_v, "KDA requires square state S_k == S_v");
     static_assert(!HAS_POST || (!KDA && !keep_rs_t && !prologue && std::is_same_v<T, float> && S_k == 128 && S_v == 64), "HAS_POST is for F32, 128x64 without KDA/keep_rs/prologue");
@@ -444,14 +555,22 @@ gated_delta_net_cuda(const T *     q,
                                 g_nxt  = __ldg(pgb + (t + 1) * rep.sg2);
                                 b_nxt  = __ldg(pb  + (t + 1) * rep.sg2);
                             }
-                            const float g_val    = expf(g_cur);
                             const float kv_shard = s4.x * k4_cur.x + s4.y * k4_cur.y + s4.z * k4_cur.z + s4.w * k4_cur.w;
                             const float kv_col   = warp_reduce_sum<32>(kv_shard);
-                            const float delta    = (v_cur - g_val * kv_col) * b_cur;
-                            s4.x = g_val * s4.x + k4_cur.x * delta;
-                            s4.y = g_val * s4.y + k4_cur.y * delta;
-                            s4.z = g_val * s4.z + k4_cur.z * delta;
-                            s4.w = g_val * s4.w + k4_cur.w * delta;
+                            if (g_cur == 0.0f) {
+                                const float delta = (v_cur - kv_col) * b_cur;
+                                s4.x = fmaf(k4_cur.x, delta, s4.x);
+                                s4.y = fmaf(k4_cur.y, delta, s4.y);
+                                s4.z = fmaf(k4_cur.z, delta, s4.z);
+                                s4.w = fmaf(k4_cur.w, delta, s4.w);
+                            } else {
+                                const float g_val = expf(g_cur);
+                                const float delta = (v_cur - g_val * kv_col) * b_cur;
+                                s4.x = g_val * s4.x + k4_cur.x * delta;
+                                s4.y = g_val * s4.y + k4_cur.y * delta;
+                                s4.z = g_val * s4.z + k4_cur.z * delta;
+                                s4.w = g_val * s4.w + k4_cur.w * delta;
+                            }
                             if (t + 1 < n_r) {
                                 k4_cur = k4_nxt;
                                 v_cur  = v_nxt;
@@ -503,15 +622,22 @@ gated_delta_net_cuda(const T *     q,
             }
 
             if constexpr (B11Opt) {
-                for (int t = 0; t < n_tokens; t += 3) {
-                    // Issue all read-only loads for the 3-substep R3 group up front to hide memory latency.
+                const float * post_wg_col  = nullptr;
+                float *       post_dst_col = nullptr;
+                if constexpr (HAS_POST) {
+                    post_wg_col  = post.wg  + (int64_t) h_idx * 64 + col;
+                    post_dst_col = post.dst + (int64_t) h_idx * 64 + col;
+                }
+                int t_out = 0;
+                for (int t = 0; t < n_tokens; t += 3, ++t_out) {
+                    // Issue read-only loads for the 3-substep R3 group up front to hide memory latency;
+                    // defer q2 load until after sr == 0 to trim live register pressure during sr == 0 + store_rep.
                     const int64_t gb0    = (t + 0) * sb2;
                     const int64_t gb1    = (t + 1) * sb2;
                     const int64_t gb2    = (t + 2) * sb2;
                     const float4  k0     = __ldg(reinterpret_cast<const float4 *>(k_base + (t + 0) * sq2));
                     const float4  k1     = __ldg(reinterpret_cast<const float4 *>(k_base + (t + 1) * sq2));
                     const float4  k2     = __ldg(reinterpret_cast<const float4 *>(k_base + (t + 2) * sq2));
-                    const float4  q2     = __ldg(reinterpret_cast<const float4 *>(q_base + (t + 2) * sq2));
                     const float   v0     = __ldg(v_base + (t + 0) * sv2);
                     const float   v1     = __ldg(v_base + (t + 1) * sv2);
                     const float   v2     = __ldg(v_base + (t + 2) * sv2);
@@ -553,6 +679,7 @@ gated_delta_net_cuda(const T *     q,
                         s4.z = g0_val * s4.z + k0.z * delta_col;
                         s4.w = g0_val * s4.w + k0.w * delta_col;
                     }
+                    const float4 q2 = __ldg(reinterpret_cast<const float4 *>(q_base + (t + 2) * sq2));
                     // sr == 1
                     {
                         const float kv_col    = warp_reduce_sum<32>(s4.x * k1.x + s4.y * k1.y + s4.z * k1.z + s4.w * k1.w);
@@ -574,13 +701,16 @@ gated_delta_net_cuda(const T *     q,
                         const float attn_col     = warp_reduce_sum<32, true>(attn_partial);
                         if (lane == 0) {
                             if constexpr (HAS_POST) {
-                                gdn_post_store_u(post, (int) h_idx, col, t / 3, attn_col * scale);
+                                const float g_v = __ldg(post_wg_col + (int64_t) t_out * post.wg_s1);
+                                post_dst_col[(int64_t) t_out * post.dst_s1] = (attn_col * scale) * (g_v / (1.0f + expf(-g_v)));
                             } else {
                                 attn_data[2 * S_v * H + col] = attn_col * scale;
                             }
                         }
                     }
-                    attn_data += 3 * S_v * H;
+                    if constexpr (!HAS_POST) {
+                        attn_data += 3 * S_v * H;
+                    }
                 }
             } else {
                 for (int t = 0; t < n_tokens; t += 3) {
@@ -1130,9 +1260,9 @@ gated_delta_net_cuda(const T *     q,
     }
 
     if constexpr (HAS_POST && S_k == 128 && S_v == 64 && ggml_cuda_get_physical_warp_size() == 32) {
-        gdn_post_finish(post, a16_out, (int) h_idx, (int) sequence, (int) H, (int) (n_tokens / post.r), lane_in_col);
+        gdn_post_finish<POST_OUT_MODE>(post, a16_out, fn_out, (int) h_idx, (int) sequence, (int) H, (int) (n_tokens / post.r), lane_in_col);
     } else {
-        GGML_UNUSED(a16_out);
+        GGML_UNUSED_VARS(a16_out, fn_out);
     }
 }
 
@@ -3989,7 +4119,8 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
     const ggml_cuda_gdn_post_norm post_val = post ? *post : ggml_cuda_gdn_post_norm{};
     const bool has_post = post != nullptr && post->dst != nullptr;
-    ggml_cuda_a16_dst a16_out = {};
+    ggml_cuda_a16_dst    a16_out = {};
+    ggml_cuda_fn_act_dst fn_out  = {};
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     if constexpr (!KDA && !keep_rs_t) {
@@ -4000,19 +4131,19 @@ static void launch_gated_delta_net(
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
             } else if (cols_per_warp == 2) {
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, 2, true>, launch_params,
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
             } else {
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
             }
             return;
         }
@@ -4026,28 +4157,28 @@ static void launch_gated_delta_net(
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 break;
             case 32:
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 32, 32, KDA, keep_rs_t, replay>, launch_params,
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 break;
             case 64:
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 64, 64, KDA, keep_rs_t, replay>, launch_params,
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 break;
             case 128:
                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, KDA, keep_rs_t, replay>, launch_params,
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 break;
             default:
                 GGML_ABORT("unsupported square gated_delta_net S_v=%lld", (long long) S_v);
@@ -4065,9 +4196,15 @@ static void launch_gated_delta_net(
                                 post_val.dst_s1 >= H * S_v) {
                             const int64_t n_tout = n_tokens / post_val.r;
                             if (n_tout >= 1 && n_tout <= 8) {
-                                ggml_cuda_a16_cache_try_reserve(
-                                        *ctx_a16, nullptr, post_val.dst, H * S_v, n_tout,
-                                        post_val.dst_s1, a16_out.aq, a16_out.ads);
+                                if (ggml_cuda_fn_act_producer_fuse_enabled()) {
+                                    ggml_cuda_fn_act_try_reserve(
+                                            *ctx_a16, nullptr, post_val.dst, H * S_v, n_tout,
+                                            post_val.dst_s1, fn_out.X, fn_out.xs);
+                                } else {
+                                    ggml_cuda_a16_cache_try_reserve(
+                                            *ctx_a16, nullptr, post_val.dst, H * S_v, n_tout,
+                                            post_val.dst_s1, a16_out.aq, a16_out.ads);
+                                }
                             }
                         }
                     }
@@ -4090,32 +4227,32 @@ static void launch_gated_delta_net(
                                 ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1, false, true, true, HAS_POST>, launch_params,
                                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                             } else {
-                                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1, false, true, false, HAS_POST>, launch_params,
+                                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1, false, true, false, HAS_POST, HAS_POST ? 3 : 0>, launch_params,
                                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                                     n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                             }
                             return;
                         }
-                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, gdn_cols_per_warp, false, true, false, HAS_POST>, launch_params,
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, gdn_cols_per_warp, false, true, false, HAS_POST, HAS_POST ? 3 : 0>, launch_params,
                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                             n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                         return;
                     }
                     if (use_cpw1) {
-                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1, false, false, false, HAS_POST>, launch_params,
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1, false, false, false, HAS_POST, HAS_POST ? 3 : 0>, launch_params,
                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                             n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                         return;
                     }
-                    ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, gdn_cols_per_warp, false, false, false, HAS_POST>, launch_params,
+                    ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, gdn_cols_per_warp, false, false, false, HAS_POST, HAS_POST ? 3 : 0>, launch_params,
                         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                         n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 };
                 if (has_post) {
                     launch_rect_post(std::true_type{});
@@ -4130,14 +4267,14 @@ static void launch_gated_delta_net(
                     ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, false, replay, 1>, launch_params,
                         q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                         n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                     return;
                 }
             }
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 64, false, keep_rs_t, replay>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d);
+                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out, beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
             return;
         }
     }

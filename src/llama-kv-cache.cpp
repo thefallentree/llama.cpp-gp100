@@ -1007,6 +1007,14 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    if (ubatches.size() == 1) {
+        const auto sinfo_new = find_slot(ubatches[0], false);
+        if (sinfo_new.empty()) {
+            return {};
+        }
+        return { sinfo_new };
+    }
+
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {

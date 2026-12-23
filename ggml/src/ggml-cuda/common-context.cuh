@@ -271,8 +271,10 @@ struct ggml_cuda_cold_kq {
 };
 
 
-// Lazy prefill-only dequantized Q5_0 -> F16 weight cache for cuBLAS GEMMs (mm.cu).
+// Lazy dequantized Q5_0 / small Q8_0 -> F16 weight cache for cuBLAS prefill GEMMs and multi-MM decode (mm.cu).
 // Declared outside ggml_backend_cuda_context so live instances can be registered/released for on-demand vision.
+// Entries with pinned=true (small Q8_0 <= 128 rows used by captured decode CUDA graphs) are allocated outside
+// the releasable prefill slab and are only freed on context teardown (after cuda_graphs destruction).
 struct ggml_cuda_q5_0_f16_cache_entry {
     char *                ptr       = nullptr;
     size_t                cap       = 0;
@@ -282,6 +284,7 @@ struct ggml_cuda_q5_0_f16_cache_entry {
     cudaStream_t          stream    = nullptr;
     uint64_t              last_use  = 0;
     bool                  from_slab = false;
+    bool                  pinned    = false;
 };
 
 struct ggml_cuda_q5_0_f16_cache_state;
@@ -773,6 +776,94 @@ struct ggml_backend_cuda_context {
     int32_t * get_d_kv_valid_hint();
     void      sync_kv_valid_hint_async(cudaStream_t s);
     void      kv_valid_hint_free();
+
+    // Native Planar Dense Engine activation cache (fn-nemochonk.cuh).
+    // Pre-allocated once in ggml_cuda_fn_planes_optimize() before CUDA graph capture so
+    // graph_compute / capture never calls cudaMalloc.
+    struct fn_act_slot {
+        const ggml_tensor * key       = nullptr;
+        const void *        data      = nullptr;
+        size_t              src_bytes = 0;
+        int64_t             stride_t  = 0;
+        int                 n         = 0;
+        int                 nt        = 0;
+        bool                full      = false;
+        uint64_t            last_use  = 0;
+        char *              mem       = nullptr;
+        size_t              cap       = 0;
+    };
+    fn_act_slot fn_act[8];
+    uint64_t    fn_act_clock      = 0;
+    int         fn_act_prealloc_n = 0;
+
+    std::unordered_set<uint64_t> fn_planes_uids;
+    bool fn_planes_seen(const uint64_t uid) {
+        if (fn_planes_uids.size() > 4096) {
+            fn_planes_uids.clear();
+        }
+        return fn_planes_uids.insert(uid).second;
+    }
+
+    void fn_act_clear() {
+        for (auto & s : fn_act) {
+            s.key       = nullptr;
+            s.data      = nullptr;
+            s.src_bytes = 0;
+            s.stride_t  = 0;
+            s.full      = false;
+        }
+    }
+
+    void fn_act_invalidate_overlap(const void * dst_data, const size_t dst_bytes) {
+        if (dst_data == nullptr || dst_bytes == 0) {
+            return;
+        }
+        const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst_data);
+        const uintptr_t d1 = d0 + dst_bytes;
+        for (auto & s : fn_act) {
+            if (s.key == nullptr || s.data == nullptr || s.src_bytes == 0) {
+                continue;
+            }
+            const uintptr_t s0 = reinterpret_cast<uintptr_t>(s.data);
+            const uintptr_t s1 = s0 + s.src_bytes;
+            if (d0 < s1 && s0 < d1) {
+                s.key       = nullptr;
+                s.data      = nullptr;
+                s.src_bytes = 0;
+                s.stride_t  = 0;
+                s.full      = false;
+            }
+        }
+    }
+
+    void fn_act_free() {
+        for (auto & s : fn_act) {
+            if (s.mem != nullptr) {
+                cudaFree(s.mem);
+                s.mem = nullptr;
+            }
+            s.cap = 0;
+        }
+        fn_act_prealloc_n = 0;
+        fn_act_clear();
+    }
+
+    // Declared before cuda_graphs so CUDA graph instances are destroyed before fn_act buffers are freed.
+    struct fn_act_raii_cleanup {
+        ggml_backend_cuda_context * owner = nullptr;
+        explicit fn_act_raii_cleanup(ggml_backend_cuda_context * o) : owner(o) {}
+        fn_act_raii_cleanup(const fn_act_raii_cleanup &) = delete;
+        fn_act_raii_cleanup & operator=(const fn_act_raii_cleanup &) = delete;
+        ~fn_act_raii_cleanup() {
+            if (owner != nullptr) {
+                if (owner->device >= 0) {
+                    cudaSetDevice(owner->device);
+                }
+                owner->fn_act_free();
+            }
+        }
+    };
+    fn_act_raii_cleanup fn_act_cleanup { this };
 
     // Lazy prefill-only dequantized Q5_0 -> F16 weight cache for cuBLAS GEMMs (mm.cu).
     // Declared before cuda_graphs so CUDA graph instances are destroyed before cached allocations.

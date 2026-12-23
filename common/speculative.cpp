@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <condition_variable>
 #include <deque>
@@ -66,6 +67,35 @@ static int32_t spec_mtp_top_k() {
         return std::max<int32_t>(10, std::min<int32_t>(64, atoi(v)));
     }();
     return k;
+}
+
+static bool spec_mtp_tp6_enabled() {
+    static const bool enabled = []() -> bool {
+        const char * k3_env = getenv("GGML_CUDA_K3_RANK");
+        if (k3_env == nullptr || k3_env[0] == '\0') {
+            return false;
+        }
+        const int r = atoi(k3_env);
+        if (r < 0 || r >= 3) {
+            return false;
+        }
+        const char * v = getenv("LLAMA_MTP_TP6");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+static common_speculative_spmd_dft_hooks g_spmd_dft_hooks{};
+static std::atomic<bool>                 g_spmd_dft_hooks_set{false};
+
+void common_speculative_set_spmd_dft_hooks(const common_speculative_spmd_dft_hooks * hooks) {
+    if (hooks != nullptr) {
+        g_spmd_dft_hooks = *hooks;
+        g_spmd_dft_hooks_set.store(true, std::memory_order_release);
+    } else {
+        g_spmd_dft_hooks_set.store(false, std::memory_order_release);
+        g_spmd_dft_hooks = {};
+    }
 }
 
 static bool spec_mtp_ctx_copy_enabled() {
@@ -332,6 +362,12 @@ struct common_speculative_impl {
 
     // positive when an all-SWA drafter only needs the trailing window of target features
     virtual int32_t get_swa_bound() const { return 0; }
+
+    // (optional) TP=6 SPMD MTP draft config query & post-activation warmup.
+    virtual bool get_mtp_tp6_config(
+            bool * /*out_dev_h_chain*/, int32_t * /*out_top_k*/, bool * /*out_host_embd*/,
+            bool * /*out_mtp_3tap*/, int32_t * /*out_tap0*/, int32_t * /*out_tap1*/) const { return false; }
+    virtual void warm_dft() {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2466,14 +2502,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_pos   pos;
     };
     struct deferred_proc_state {
-        bool                        active      = false;
-        bool                        accepted    = false;
-        int32_t                     n_committed = 0; // accepted prefix tokens already in tokens[0..n_committed-1]
-        int32_t                     n_rows_orig = 0; // rows from the latest verify batch
-        std::vector<float>          old_pending_h;
-        std::vector<deferred_token> tokens;
-        std::vector<float>          h_rows;   // [tokens.size() * n_embd]
-        std::vector<float>          h_packed; // [(m + 1) * n_embd] kept alive during llama_process(ctx_dft)
+        bool                                       active      = false;
+        bool                                       accepted    = false;
+        int32_t                                    n_committed = 0; // accepted prefix tokens already in tokens[0..n_committed-1]
+        int32_t                                    n_rows_orig = 0; // rows from the latest verify batch
+        std::vector<float>                         old_pending_h;
+        common_speculative_spmd_h_tag              old_pending_h_tag;
+        std::vector<float>                         old_pending_taps3;
+        std::vector<deferred_token>                tokens;
+        std::vector<float>                         h_rows;   // [tokens.size() * n_embd]
+        std::vector<common_speculative_spmd_h_tag> h_row_tags;
+        std::vector<float>                         h_packed; // [(m + 1) * n_embd] kept alive during llama_process(ctx_dft)
+        std::vector<float>                         taps3_rows;   // [tokens.size() * 3 * n_embd] (mtp_3tap)
+        std::vector<float>                         taps3_packed; // [(m + 1) * 3 * n_embd] kept alive during llama_process(ctx_dft)
     };
     std::vector<deferred_proc_state> deferred_proc;
 
@@ -2901,6 +2942,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<double>       cum_p_buf;
 
     bool dft_dev_h_chain = false;
+    bool mtp_tp6         = false;
+    bool mtp_3tap        = false;
+    int32_t mtp_3tap_ids[2] = { -1, -1 }; // target layer_inp IDs {3, 21} (tap 2 is h_nextn = L40)
+    int32_t active_tp_topk = 0;
+    std::vector<common_speculative_spmd_h_tag> pending_h_tag;
+    std::vector<common_speculative_spmd_h_tag> verify_h_tag;
+    std::vector<std::vector<float>>            pending_taps3;   // [n_seq][3 * n_embd]
+    std::vector<std::vector<float>>            verify_taps3;    // [n_seq][h_rows * 3 * n_embd]
+    std::vector<float>                         step0_taps3_buf; // scratch for llama_set_hc_input(ctx_dft, ...)
+    std::vector<llama_token>                   spmd_tok_ids_buf;
+    std::vector<common_speculative_spmd_h_tag> spmd_h_tags_buf;
+
+    void pack_3tap_row(float * dst, const float * t0, const float * t1, const float * h2) const {
+        const size_t rb = (size_t) n_embd * sizeof(float);
+        std::memcpy(dst,                t0, rb);
+        std::memcpy(dst + n_embd,       t1, rb);
+        std::memcpy(dst + 2 * n_embd,   h2, rb);
+    }
+
+    bool spmd_dft_active() const {
+        return mtp_tp6 && g_spmd_dft_hooks_set.load(std::memory_order_acquire);
+    }
+
+    bool get_mtp_tp6_config(
+            bool * out_dev_h_chain, int32_t * out_top_k, bool * out_host_embd,
+            bool * out_mtp_3tap, int32_t * out_tap0, int32_t * out_tap1) const override {
+        if (out_dev_h_chain) {
+            *out_dev_h_chain = dft_dev_h_chain;
+        }
+        if (out_top_k) {
+            *out_top_k = active_tp_topk;
+        }
+        if (out_host_embd) {
+            *out_host_embd = host_embd_lookup;
+        }
+        if (out_mtp_3tap) {
+            *out_mtp_3tap = mtp_3tap;
+        }
+        if (out_tap0) {
+            *out_tap0 = mtp_3tap_ids[0];
+        }
+        if (out_tap1) {
+            *out_tap1 = mtp_3tap_ids[1];
+        }
+        return true;
+    }
+
+    void warm_dft() override {
+        if (!is_mem_shared && !chain_heads && n_mtp_layers == 1) {
+            warm_dft_fast();
+        }
+    }
 
     bool    fast_step     = false;
     int32_t mtp_top_k_val = 16;
@@ -2966,6 +3059,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t reps = 3; // rep 0 eager, rep 1 CUDA graph capture, rep 2 replay
         const int64_t t0   = ggml_time_us();
         std::vector<float> zero_state((size_t) n_embd, 0.0f);
+        std::vector<float> zero_taps3;
+        if (mtp_3tap) {
+            zero_taps3.assign((size_t) k_max * 3 * (size_t) n_embd, 0.0f);
+        }
 
         if (host_embd_lookup) {
             if (host_embd_buf.size() < (size_t) k_max * (size_t) n_embd) {
@@ -2992,6 +3089,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (int hi = 0; hi < n_hints; ++hi) {
             const uint32_t kv_hint = kv_hints[hi];
             llama_set_kv_pad_hint(ctx_dft, kv_hint);
+            if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                g_spmd_dft_hooks.mem_seq_rm(0, -1, -1);
+            }
             llama_memory_seq_rm(mem_dft, 0, -1, -1);
 
             for (int32_t tok = 1; tok <= k_max; ++tok) {
@@ -3001,14 +3101,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 bool ok = true;
                 for (int32_t rep = 0; rep < reps; ++rep) {
                     batch.clear();
+                    spmd_tok_ids_buf.clear();
+                    spmd_h_tags_buf.clear();
                     const llama_pos pos0 = (llama_pos) (rep * tok);
                     for (int32_t i = 0; i < tok; ++i) {
                         const int32_t idx = host_embd_lookup
                             ? add_dft_embd_slot((size_t) i, pos0 + (llama_pos) i, 0, i == tok - 1)
                             : batch.add(warm_tok, pos0 + (llama_pos) i, 0, i == tok - 1);
                         batch.set_embd_state(idx, { zero_state.data(), 1, (size_t) n_embd });
+                        if (spmd_dft_active()) {
+                            spmd_tok_ids_buf.push_back(warm_tok);
+                            spmd_h_tags_buf.push_back({ 0, -1, 1 });
+                        }
+                    }
+                    if (spmd_dft_active() && g_spmd_dft_hooks.process) {
+                        if (!g_spmd_dft_hooks.process(
+                                ctx_dft, batch,
+                                host_embd_lookup ? spmd_tok_ids_buf.data() : nullptr,
+                                spmd_h_tags_buf.data(),
+                                active_tp_topk, kv_hint,
+                                mtp_3tap ? zero_taps3.data() : nullptr)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (mtp_3tap) {
+                        llama_set_hc_input(ctx_dft, zero_taps3.data(), 0, tok);
                     }
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (mtp_3tap) {
+                        llama_set_hc_input(ctx_dft, nullptr, 0, 0);
+                    }
                     llama_synchronize(ctx_dft);
                     if (rc != 0) {
                         SPC_WRN("[MTP_WARM_DFT_FAST] kv_hint=%u host-state tok=%d rep=%d/%d failed rc=%d\n",
@@ -3016,6 +3139,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         ok = false;
                         break;
                     }
+                }
+                if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                    g_spmd_dft_hooks.mem_seq_rm(0, -1, -1);
                 }
                 llama_memory_seq_rm(mem_dft, 0, -1, -1);
                 if (!ok) {
@@ -3029,20 +3155,56 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dft_dev_h_chain && n_ctx_dft >= (uint32_t) (reps + 2)) {
                 // Seed row 0 of h_nextn_dev via a host-state decode at pos 0.
                 batch.clear();
+                spmd_tok_ids_buf.clear();
+                spmd_h_tags_buf.clear();
                 const int32_t idx_seed = host_embd_lookup
                     ? add_dft_embd_slot(0, 0, 0, true)
                     : batch.add(warm_tok, 0, 0, true);
                 batch.set_embd_state(idx_seed, { zero_state.data(), 1, (size_t) n_embd });
-                int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                bool seed_ok = true;
+                if (spmd_dft_active() && g_spmd_dft_hooks.process) {
+                    spmd_tok_ids_buf.push_back(warm_tok);
+                    spmd_h_tags_buf.push_back({ 0, -1, 1 });
+                    seed_ok = g_spmd_dft_hooks.process(
+                        ctx_dft, batch,
+                        host_embd_lookup ? spmd_tok_ids_buf.data() : nullptr,
+                        spmd_h_tags_buf.data(),
+                        active_tp_topk, kv_hint,
+                        mtp_3tap ? zero_taps3.data() : nullptr);
+                }
+                if (mtp_3tap) {
+                    llama_set_hc_input(ctx_dft, zero_taps3.data(), 0, 1);
+                }
+                int32_t rc = seed_ok ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) : -1;
+                if (mtp_3tap) {
+                    llama_set_hc_input(ctx_dft, nullptr, 0, 0);
+                }
                 llama_synchronize(ctx_dft);
                 if (rc == 0) {
                     bool ok_dev = true;
                     for (int32_t rep = 0; rep < reps; ++rep) {
                         batch.clear();
+                        const llama_pos pos_rep = (llama_pos) (rep + 1);
                         const int32_t idx = host_embd_lookup
-                            ? add_dft_embd_slot(0, (llama_pos) (rep + 1), 0, true)
-                            : batch.add(warm_tok, (llama_pos) (rep + 1), 0, true);
+                            ? add_dft_embd_slot(0, pos_rep, 0, true)
+                            : batch.add(warm_tok, pos_rep, 0, true);
                         batch.set_embd_state_row(idx, 0);
+                        if (spmd_dft_active()) {
+                            bool bcast_ok = false;
+                            if (kv_hint == 0 && g_spmd_dft_hooks.step1) {
+                                bcast_ok = g_spmd_dft_hooks.step1(warm_tok, pos_rep, 0, 0, active_tp_topk, host_embd_lookup);
+                            } else if (g_spmd_dft_hooks.process) {
+                                spmd_tok_ids_buf.assign(1, warm_tok);
+                                bcast_ok = g_spmd_dft_hooks.process(
+                                    ctx_dft, batch,
+                                    host_embd_lookup ? spmd_tok_ids_buf.data() : nullptr,
+                                    nullptr, active_tp_topk, kv_hint, nullptr);
+                            }
+                            if (!bcast_ok) {
+                                ok_dev = false;
+                                break;
+                            }
+                        }
                         rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                         llama_synchronize(ctx_dft);
                         if (rc != 0) {
@@ -3055,6 +3217,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     if (hi == 0) {
                         warmed_dev = ok_dev;
                     }
+                }
+                if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                    g_spmd_dft_hooks.mem_seq_rm(0, -1, -1);
                 }
                 llama_memory_seq_rm(mem_dft, 0, -1, -1);
             }
@@ -3804,12 +3969,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void clear_deferred(llama_seq_id seq_id) {
         if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
-            deferred_proc[seq_id].active      = false;
-            deferred_proc[seq_id].accepted    = false;
-            deferred_proc[seq_id].n_committed = 0;
-            deferred_proc[seq_id].n_rows_orig = 0;
+            deferred_proc[seq_id].active            = false;
+            deferred_proc[seq_id].accepted          = false;
+            deferred_proc[seq_id].n_committed       = 0;
+            deferred_proc[seq_id].n_rows_orig       = 0;
+            deferred_proc[seq_id].old_pending_h_tag = {};
             deferred_proc[seq_id].tokens.clear();
             deferred_proc[seq_id].h_rows.clear();
+            deferred_proc[seq_id].h_row_tags.clear();
+            deferred_proc[seq_id].taps3_rows.clear();
         }
     }
 
@@ -3822,12 +3990,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         const int32_t n_batch_dft = (int32_t) llama_n_batch(ctx_dft);
 
+        bool use_host_embd = false;
         auto submit_batch = [&]() -> bool {
             if (batch.size() == 0) {
                 return true;
             }
+            if (spmd_dft_active() && g_spmd_dft_hooks.process) {
+                if (!g_spmd_dft_hooks.process(
+                        ctx_dft, batch,
+                        use_host_embd ? spmd_tok_ids_buf.data() : nullptr,
+                        spmd_h_tags_buf.size() == (size_t) batch.size() ? spmd_h_tags_buf.data() : nullptr,
+                        active_tp_topk, 0,
+                        mtp_3tap ? step0_taps3_buf.data() : nullptr)) {
+                    batch.clear();
+                    spmd_tok_ids_buf.clear();
+                    spmd_h_tags_buf.clear();
+                    return false;
+                }
+            }
+            if (mtp_3tap) {
+                llama_set_hc_input(ctx_dft, step0_taps3_buf.data(), 0, batch.size());
+            }
             const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (mtp_3tap) {
+                llama_set_hc_input(ctx_dft, nullptr, 0, 0);
+            }
             batch.clear();
+            spmd_tok_ids_buf.clear();
+            spmd_h_tags_buf.clear();
+            step0_taps3_buf.clear();
             if (rc != 0) {
                 SPC_ERR("flush_deferred llama_process(ctx_dft) failed rc=%d\n", (int) rc);
                 return false;
@@ -3835,7 +4026,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         };
 
-        bool use_host_embd = false;
         size_t host_embd_slot = 0;
         if (host_embd_lookup) {
             int32_t total_m = 0;
@@ -3882,6 +4072,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         batch.clear();
+        spmd_tok_ids_buf.clear();
+        spmd_h_tags_buf.clear();
+        step0_taps3_buf.clear();
         for (llama_seq_id seq_id : seqs) {
             auto & d = deferred_proc[seq_id];
             if (!d.active || d.tokens.empty()) {
@@ -3902,18 +4095,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (m > 1) {
                 std::memcpy(d.h_packed.data() + n_embd, d.h_rows.data(), (size_t) (m - 1) * row_bytes);
             }
+            if (mtp_3tap) {
+                const size_t t3_bytes = 3 * row_bytes;
+                const size_t cur_off  = step0_taps3_buf.size();
+                step0_taps3_buf.resize(cur_off + (size_t) m * 3 * (size_t) n_embd);
+                std::memcpy(step0_taps3_buf.data() + cur_off, d.old_pending_taps3.data(), t3_bytes);
+                if (m > 1) {
+                    std::memcpy(step0_taps3_buf.data() + cur_off + 3 * (size_t) n_embd, d.taps3_rows.data(), (size_t) (m - 1) * t3_bytes);
+                }
+            }
             for (int32_t k = 0; k < m; ++k) {
                 const int32_t idx = use_host_embd
                     ? add_dft_embd_slot(host_embd_slot++, d.tokens[k].pos, seq_id, false)
                     : batch.add(d.tokens[k].id, d.tokens[k].pos, seq_id, false);
                 batch.set_embd_state(idx, { d.h_packed.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                if (mtp_tp6) {
+                    spmd_tok_ids_buf.push_back(d.tokens[k].id);
+                    const common_speculative_spmd_h_tag tag = (k == 0)
+                        ? d.old_pending_h_tag
+                        : ((size_t) (k - 1) < d.h_row_tags.size() ? d.h_row_tags[(size_t) (k - 1)] : common_speculative_spmd_h_tag{});
+                    spmd_h_tags_buf.push_back(tag);
+                }
             }
-            d.active      = false;
-            d.accepted    = false;
-            d.n_committed = 0;
-            d.n_rows_orig = 0;
+            d.active            = false;
+            d.accepted          = false;
+            d.n_committed       = 0;
+            d.n_rows_orig       = 0;
+            d.old_pending_h_tag = {};
             d.tokens.clear();
             d.h_rows.clear();
+            d.h_row_tags.clear();
+            d.taps3_rows.clear();
         }
         return submit_batch();
     }
@@ -3964,9 +4176,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
-        // offload draft sampling to the backend
+        mtp_tp6 = spec_mtp_tp6_enabled();
+
+        // offload draft sampling to the backend (disabled in TP=6 SPMD so k3_gather_topk runs in lockstep)
         backend_chains.assign(n_seq, nullptr);
-        if (this->params.backend_sampling) {
+        if (this->params.backend_sampling && !mtp_tp6) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                 // greedy drafting that looks at no probability needs the argmax only: no candidates to bring back,
@@ -4009,20 +4223,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         // Check partial seq_rm support BEFORE configuring tp_topk / dev_rows / masked nextn so
-        // ctx_dft's probe runs cleanly. If ctx_dft requires FULL checkpoints (server-context.cpp
-        // restores ckpt.load_dft after draft()), deferred-process merge must stay off.
+        // ctx_dft's probe runs cleanly. In TP=6 SPMD mode we must NOT run llama_process(ctx_dft)
+        // during load_model() before workers enter spmd_serve().
         const bool merge_proc_env = getenv("LLAMA_MTP_MERGE_PROC") == nullptr || atoi(getenv("LLAMA_MTP_MERGE_PROC")) != 0;
         if (merge_proc_env && !is_mem_shared && !chain_heads && n_mtp_layers == 1) {
-            const auto seq_rm_type = common_context_can_seq_rm(ctx_dft);
-            merge_proc = (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
-            if (!merge_proc) {
-                SPC_WRN("disabling LLAMA_MTP_MERGE_PROC: ctx_dft seq_rm_type=%d != PART\n", (int) seq_rm_type);
+            if (mtp_tp6) {
+                merge_proc = (llama_get_memory(ctx_dft) != nullptr && llama_n_rs_seq(ctx_dft) == 0);
+            } else {
+                const auto seq_rm_type = common_context_can_seq_rm(ctx_dft);
+                merge_proc = (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+                if (!merge_proc) {
+                    SPC_WRN("disabling LLAMA_MTP_MERGE_PROC: ctx_dft seq_rm_type=%d != PART\n", (int) seq_rm_type);
+                }
             }
         }
 
         static const bool tp_topk_dft_env = getenv("LLAMA_TP_GPU_TOPK_DFT") == nullptr || atoi(getenv("LLAMA_TP_GPU_TOPK_DFT")) != 0;
-        if (tp_topk_dft_env) {
-            llama_set_tp_gpu_topk(ctx_dft, mtp_top_k, 0.0f);
+        active_tp_topk = tp_topk_dft_env ? mtp_top_k : 0;
+        if (active_tp_topk > 0) {
+            llama_set_tp_gpu_topk(ctx_dft, active_tp_topk, 0.0f);
         }
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -4040,6 +4259,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                        llama_draft_chain_supported(ctx_dft) &&
                        (getenv("LLAMA_SPEC_CHAIN") == nullptr || atoi(getenv("LLAMA_SPEC_CHAIN")) != 0);
             SPC_TRC("- draft chain: %s\n", chain_ok ? "on" : "off");
+        }
+
+        static const bool mtp_3tap_env = getenv("LLAMA_MTP_3TAP") == nullptr || atoi(getenv("LLAMA_MTP_3TAP")) != 0;
+        if (mtp_3tap_env && !is_mem_shared && !chain_heads && n_mtp_layers == 1) {
+            char tap_buf[64] = {0};
+            const int32_t nt = llama_model_meta_val_str(llama_get_model(ctx_dft), "nemochonk.mtp_3tap_layers", tap_buf, sizeof(tap_buf));
+            int l0 = -1, l1 = -1, l2 = -1;
+            if (nt > 0 && sscanf(tap_buf, "%d,%d,%d", &l0, &l1, &l2) == 3 && l0 >= 0 && l1 >= 0) {
+                mtp_3tap = true;
+                mtp_3tap_ids[0] = l0;
+                mtp_3tap_ids[1] = l1;
+                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) l0, true);
+                llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) l1, true);
+                pending_taps3.assign(n_seq, std::vector<float>((size_t) 3 * n_embd, 0.0f));
+                verify_taps3.assign(n_seq, {});
+                SPC_INF("MTP 3-Tap EAGLE-3 enabled: target layer_inp taps={%d,%d} + h_nextn(%d)\n", l0, l1, l2);
+            }
         }
 
         if (chain_heads) {
@@ -4084,14 +4320,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = std::max(this->params.n_max, ctx_copy ? ctx_copy_max_draft : 0);
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        pending_h_tag.assign(n_seq, {});
+        verify_h_tag.assign(n_seq, {});
 
         deferred_proc.resize(n_seq);
         if (merge_proc) {
             const size_t max_rows = (size_t) std::max<int32_t>(this->params.n_max + 2, 34);
             for (auto & d : deferred_proc) {
                 d.old_pending_h.resize(n_embd, 0.0f);
+                if (mtp_3tap) {
+                    d.old_pending_taps3.resize((size_t) 3 * n_embd, 0.0f);
+                    d.taps3_rows.reserve(max_rows * 3 * n_embd);
+                    d.taps3_packed.reserve((max_rows + 1) * 3 * n_embd);
+                }
                 d.tokens.reserve(max_rows);
                 d.h_rows.reserve(max_rows * n_embd);
+                d.h_row_tags.reserve(max_rows);
                 d.h_packed.reserve((max_rows + 1) * n_embd);
             }
         }
@@ -4117,7 +4361,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // shared memory, chained heads, and K3 SPMD (6-way target vs 2-way draft) keep the host rows
         const char * k3_env = getenv("GGML_CUDA_K3_RANK");
         const bool k3_spmd = k3_env && k3_env[0] != '\0' && atoi(k3_env) >= 0 && atoi(k3_env) < 3;
-        if (!is_mem_shared && !chain_heads && !k3_spmd) {
+        if (!is_mem_shared && !chain_heads && !k3_spmd && !mtp_3tap) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
             if (!dev_rows) {
                 llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -4169,7 +4413,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         fast_step = getenv("LLAMA_MTP_FAST_STEP") == nullptr || atoi(getenv("LLAMA_MTP_FAST_STEP")) != 0;
 
-        SPC_INF("MTP fast path: host_embd_lookup=%s dev_h_chain=%s fast_step=%s ctx_copy=%s(max_draft=%d,min_ngram=%d,t2_ngram=%d,t2_max=%d)\n",
+        SPC_INF("MTP fast path: mtp_tp6=%s host_embd_lookup=%s dev_h_chain=%s fast_step=%s ctx_copy=%s(max_draft=%d,min_ngram=%d,t2_ngram=%d,t2_max=%d)\n",
+                mtp_tp6          ? "yes" : "no",
                 host_embd_lookup ? "yes" : "no",
                 dft_dev_h_chain  ? "yes" : "no",
                 fast_step        ? "yes" : "no",
@@ -4181,7 +4426,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const bool warm_dft_env = getenv("LLAMA_MTP_WARM_DFT") != nullptr && atoi(getenv("LLAMA_MTP_WARM_DFT")) != 0;
         const bool is_k3_worker = k3_env && k3_env[0] != '\0' && atoi(k3_env) > 0;
-        if (warm_dft_env && !is_k3_worker && (host_embd_lookup || dft_dev_h_chain) &&
+        if (warm_dft_env && !is_k3_worker && !mtp_tp6 && (host_embd_lookup || dft_dev_h_chain) &&
             !is_mem_shared && !chain_heads && n_mtp_layers == 1) {
             warm_dft_fast();
         }
@@ -4462,6 +4707,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const uint64_t cur_tgt_gen = (spmd_dft_active() && g_spmd_dft_hooks.get_tgt_gen)
+            ? g_spmd_dft_hooks.get_tgt_gen()
+            : 0;
+
         if (can_defer) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_end[seq_id] < 0) {
@@ -4478,13 +4727,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 } else {
                     d.old_pending_h.resize(n_embd);
                     std::memcpy(d.old_pending_h.data(), pending_h[seq_id].data(), row_bytes);
+                    d.old_pending_h_tag = pending_h_tag[seq_id];
+                    if (mtp_3tap) {
+                        d.old_pending_taps3.resize((size_t) 3 * n_embd);
+                        std::memcpy(d.old_pending_taps3.data(), pending_taps3[seq_id].data(), 3 * row_bytes);
+                    }
                     d.n_committed = 0;
                 }
 
                 d.tokens.resize((size_t) (base_m + n_rows));
+                d.h_row_tags.resize((size_t) (base_m + n_rows));
                 for (int32_t i = 0; i < n_rows; ++i) {
                     const auto & t = batch_in.tokens[h_offset + i];
-                    d.tokens[(size_t) (base_m + i)] = { t.id, t.pos[0] };
+                    d.tokens[(size_t) (base_m + i)]     = { t.id, t.pos[0] };
+                    d.h_row_tags[(size_t) (base_m + i)] = { cur_tgt_gen, h_offset + i, 0 };
                 }
 
                 d.h_rows.resize((size_t) (base_m + n_rows) * (size_t) n_embd);
@@ -4504,8 +4760,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::memcpy(dst_h, h0, (size_t) n_rows * row_bytes);
                 }
 
+                if (mtp_3tap) {
+                    const float * tap0_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[0]);
+                    const float * tap1_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[1]);
+                    d.taps3_rows.resize((size_t) (base_m + n_rows) * 3 * (size_t) n_embd);
+                    float * dst_t3 = d.taps3_rows.data() + (size_t) base_m * 3 * (size_t) n_embd;
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        pack_3tap_row(
+                                dst_t3 + (size_t) i * 3 * (size_t) n_embd,
+                                tap0_all + (size_t) (h_offset + i) * (size_t) n_embd,
+                                tap1_all + (size_t) (h_offset + i) * (size_t) n_embd,
+                                dst_h    + (size_t) i * (size_t) n_embd);
+                    }
+                    std::memcpy(pending_taps3[seq_id].data(),
+                            dst_t3 + (size_t) (n_rows - 1) * 3 * (size_t) n_embd, 3 * row_bytes);
+                }
+
                 std::memcpy(pending_h[seq_id].data(),
                         dst_h + (size_t) (n_rows - 1) * n_embd, row_bytes);
+                pending_h_tag[seq_id] = { cur_tgt_gen, h_offset + n_rows - 1, 0 };
                 verify_h_rows[seq_id] = n_rows;
                 d.n_rows_orig = n_rows;
                 d.accepted    = false;
@@ -4600,7 +4873,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
-            const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+            const float * h_tgt    = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+            const float * tap0_all = mtp_3tap ? llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[0]) : nullptr;
+            const float * tap1_all = mtp_3tap ? llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[1]) : nullptr;
 
             bool use_host_embd = false;
             size_t host_embd_slot = 0;
@@ -4641,6 +4916,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            spmd_tok_ids_buf.clear();
+            spmd_h_tags_buf.clear();
+            step0_taps3_buf.clear();
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
@@ -4655,6 +4933,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     : (t.id != LLAMA_TOKEN_NULL
                         ? batch.add(t.id, t.pos[0], seq_id, false)
                         : batch.add_embd(t.embd, t.pos.data(), seq_id, false));
+
+                if (mtp_tp6) {
+                    spmd_tok_ids_buf.push_back(t.id);
+                    const common_speculative_spmd_h_tag tag = (k == i_batch_beg[seq_id])
+                        ? pending_h_tag[seq_id]
+                        : common_speculative_spmd_h_tag{ cur_tgt_gen, k - 1, 0 };
+                    spmd_h_tags_buf.push_back(tag);
+                }
 
                 if (dev_rows) {
                     batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
@@ -4705,6 +4991,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 } else {
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
                 }
+                if (mtp_3tap) {
+                    const size_t off = step0_taps3_buf.size();
+                    step0_taps3_buf.resize(off + (size_t) 3 * n_embd);
+                    if (k == i_batch_beg[seq_id]) {
+                        std::memcpy(step0_taps3_buf.data() + off, pending_taps3[seq_id].data(), 3 * row_bytes);
+                    } else {
+                        pack_3tap_row(
+                                step0_taps3_buf.data() + off,
+                                tap0_all + (size_t) (k - 1) * (size_t) n_embd,
+                                tap1_all + (size_t) (k - 1) * (size_t) n_embd,
+                                h_tgt    + (size_t) (k - 1) * (size_t) n_embd);
+                    }
+                }
             }
 
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -4713,6 +5012,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 const llama_pos dft_pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
                 if (dft_pos_max >= 0 && batch_in.tokens[submit_beg[seq_id]].pos[0] > dft_pos_max + 1) {
+                    if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                        g_spmd_dft_hooks.mem_seq_rm(seq_id, -1, -1);
+                    }
                     llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
                 }
             }
@@ -4781,13 +5083,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         if (i_batch_beg[seq_id] < 0) {
                             continue;
                         }
+                        if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                            g_spmd_dft_hooks.mem_seq_rm(seq_id, batch_in.tokens[submit_beg[seq_id]].pos[0], -1);
+                        }
                         llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[submit_beg[seq_id]].pos[0], -1);
                     }
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
+                if (spmd_dft_active() && g_spmd_dft_hooks.process) {
+                    if (!g_spmd_dft_hooks.process(
+                            ctx_dft, batch,
+                            use_host_embd ? spmd_tok_ids_buf.data() : nullptr,
+                            spmd_h_tags_buf.size() == (size_t) batch.size() ? spmd_h_tags_buf.data() : nullptr,
+                            active_tp_topk, 0,
+                            mtp_3tap ? step0_taps3_buf.data() : nullptr)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (mtp_3tap && batch.size() > 0) {
+                    llama_set_hc_input(ctx_dft, step0_taps3_buf.data(), 0, batch.size());
+                }
                 const int64_t t_d0 = timing ? ggml_time_us() : 0;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if (mtp_3tap) {
+                    llama_set_hc_input(ctx_dft, nullptr, 0, 0);
+                }
                 if (timing) { t_phase_us[1] += ggml_time_us() - t_d0; }
                 if (rc != 0) {
                     const llama_pos err_pos = batch.size() > 0 ? batch.tokens[0].pos[0] : batch_in.tokens[0].pos[0];
@@ -4834,6 +5156,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t h_offset  = last_only ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             verify_h_rows[seq_id] = h_rows;
+            verify_h_tag[seq_id]  = { cur_tgt_gen, h_offset, 0 };
+            pending_h_tag[seq_id] = { cur_tgt_gen, h_offset + h_rows - 1, 0 };
 
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
@@ -4859,6 +5183,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const float * h = h_tgt_rows != nullptr ? h_tgt_rows + (size_t) (h_offset + i) * n_embd
                                                         : llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+            }
+
+            if (mtp_3tap) {
+                const float * tap0_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[0]);
+                const float * tap1_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[1]);
+                verify_taps3[seq_id].resize((size_t) h_rows * 3 * (size_t) n_embd);
+                for (int32_t i = 0; i < h_rows; ++i) {
+                    pack_3tap_row(
+                            verify_taps3[seq_id].data() + (size_t) i * 3 * (size_t) n_embd,
+                            tap0_all + (size_t) (h_offset + i) * (size_t) n_embd,
+                            tap1_all + (size_t) (h_offset + i) * (size_t) n_embd,
+                            verify_h[seq_id].data() + (size_t) i * (size_t) n_embd);
+                }
+                std::memcpy(pending_taps3[seq_id].data(),
+                        verify_taps3[seq_id].data() + (size_t) (h_rows - 1) * 3 * (size_t) n_embd, 3 * row_bytes);
             }
 
             if (tree_sim && seq_id == 0 && all_rows_output && !is_mem_shared && !chain_heads &&
@@ -4904,6 +5243,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         auto * ctx_tgt = this->params.ctx_tgt;
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        const uint64_t cur_tgt_gen = (spmd_dft_active() && g_spmd_dft_hooks.get_tgt_gen)
+            ? g_spmd_dft_hooks.get_tgt_gen()
+            : 0;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
@@ -4912,6 +5254,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             verify_h_rows[seq_id] = 0;
             verify_row0[seq_id]   = -1;
+            verify_h_tag[seq_id]  = {};
             clear_deferred(seq_id);
 
             if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
@@ -4929,7 +5272,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     return false;
                 }
                 std::memcpy(pending_h[seq_id].data(), h, row_bytes);
+                if (mtp_3tap) {
+                    const float * tap0_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[0]);
+                    const float * tap1_all = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) mtp_3tap_ids[1]);
+                    pack_3tap_row(
+                            pending_taps3[seq_id].data(),
+                            tap0_all + (size_t) h_offset * (size_t) n_embd,
+                            tap1_all + (size_t) h_offset * (size_t) n_embd,
+                            h);
+                }
             }
+            pending_h_tag[seq_id] = { cur_tgt_gen, h_offset, 0 };
+        }
 
             const float * h_last = h_tgt_rows != nullptr ? h_tgt_rows + (size_t) i_batch_end[seq_id] * n_embd
                                                          : llama_get_embeddings_nextn_ith(ctx_tgt, i_batch_end[seq_id]);
@@ -5126,6 +5480,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        spmd_tok_ids_buf.clear();
+        spmd_h_tags_buf.clear();
+        step0_taps3_buf.clear();
+        bool batch_use_host_embd = step0_host_embd;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -5183,6 +5542,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         std::memcpy(d.h_packed.data() + n_embd, d.h_rows.data(), (size_t) (m - 1) * row_bytes_draft);
                     }
                     std::memcpy(d.h_packed.data() + (size_t) m * n_embd, pending_h[seq_id].data(), row_bytes_draft);
+                    if (mtp_3tap) {
+                        const size_t t3_bytes = 3 * row_bytes_draft;
+                        const size_t cur_off  = step0_taps3_buf.size();
+                        step0_taps3_buf.resize(cur_off + (size_t) (m + 1) * 3 * (size_t) n_embd);
+                        std::memcpy(step0_taps3_buf.data() + cur_off, d.old_pending_taps3.data(), t3_bytes);
+                        if (m > 1) {
+                            std::memcpy(step0_taps3_buf.data() + cur_off + 3 * (size_t) n_embd, d.taps3_rows.data(), (size_t) (m - 1) * t3_bytes);
+                        }
+                        std::memcpy(step0_taps3_buf.data() + cur_off + (size_t) m * 3 * (size_t) n_embd, pending_taps3[seq_id].data(), t3_bytes);
+                    }
 
                     for (int32_t k = 0; k < m; ++k) {
                         int32_t idx_def = -1;
@@ -5196,6 +5565,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             idx_def = batch.add(d.tokens[k].id, d.tokens[k].pos, seq_id, false);
                         }
                         batch.set_embd_state(idx_def, { d.h_packed.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                        if (mtp_tp6) {
+                            spmd_tok_ids_buf.push_back(d.tokens[k].id);
+                            const common_speculative_spmd_h_tag tag = (k == 0)
+                                ? d.old_pending_h_tag
+                                : ((size_t) (k - 1) < d.h_row_tags.size() ? d.h_row_tags[(size_t) (k - 1)] : common_speculative_spmd_h_tag{});
+                            spmd_h_tags_buf.push_back(tag);
+                        }
                     }
                     int32_t idx = -1;
                     if (step0_host_embd) {
@@ -5208,6 +5584,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
                     }
                     batch.set_embd_state(idx, { d.h_packed.data() + (size_t) m * n_embd, 1, (size_t) n_embd });
+                    if (mtp_tp6) {
+                        spmd_tok_ids_buf.push_back(dp.id_last);
+                        spmd_h_tags_buf.push_back(pending_h_tag[seq_id]);
+                    }
                     i_last[seq_id] = idx;
                     used_deferred = true;
                 } else {
@@ -5232,6 +5612,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
                 }
                 batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+                if (mtp_3tap) {
+                    const size_t cur_off = step0_taps3_buf.size();
+                    step0_taps3_buf.resize(cur_off + (size_t) 3 * n_embd);
+                    std::memcpy(step0_taps3_buf.data() + cur_off, pending_taps3[seq_id].data(), (size_t) 3 * n_embd * sizeof(float));
+                }
+                if (mtp_tp6) {
+                    spmd_tok_ids_buf.push_back(dp.id_last);
+                    spmd_h_tags_buf.push_back(pending_h_tag[seq_id]);
+                }
 
                 i_last[seq_id] = idx;
             }
@@ -5279,6 +5668,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         };
 
         int i = 0;
+        llama_token step1_tok           = LLAMA_TOKEN_NULL;
+        bool        step1_use_host_embd = false;
 
         while (n_drafting > 0) {
             // each step decodes under a different head, i.e. a different decoder layer, and
@@ -5291,6 +5682,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * mem_dft = llama_get_memory(ctx_dft);
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (drafting[seq_id]) {
+                        if (spmd_dft_active() && g_spmd_dft_hooks.mem_seq_rm) {
+                            g_spmd_dft_hooks.mem_seq_rm(seq_id, dparams[seq_id].pos0, -1);
+                        }
                         llama_memory_seq_rm(mem_dft, seq_id, dparams[seq_id].pos0, -1);
                     }
                 }
@@ -5302,8 +5696,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 call_tok0 = (uint64_t) batch.size();
             }
             const int64_t t_proc0 = mtp_prof ? ggml_time_us() : 0;
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            bool spmd_ok = true;
+            if (spmd_dft_active()) {
+                if (i >= 1 && batch.size() == 1 && dft_dev_h_chain &&
+                    batch.tokens[0].state_row >= 0 && !chain_heads && !is_mem_shared &&
+                    step1_tok != LLAMA_TOKEN_NULL && g_spmd_dft_hooks.step1) {
+                    spmd_ok = g_spmd_dft_hooks.step1(
+                        step1_tok, batch.tokens[0].pos[0], batch.tokens[0].seq_id,
+                        batch.tokens[0].state_row, active_tp_topk, step1_use_host_embd);
+                } else if (g_spmd_dft_hooks.process) {
+                    spmd_ok = g_spmd_dft_hooks.process(
+                        ctx_dft, batch,
+                        (batch_use_host_embd && spmd_tok_ids_buf.size() == (size_t) batch.size())
+                            ? spmd_tok_ids_buf.data() : nullptr,
+                        spmd_h_tags_buf.size() == (size_t) batch.size()
+                            ? spmd_h_tags_buf.data() : nullptr,
+                        active_tp_topk, 0,
+                        (i == 0 && mtp_3tap && batch.size() > 0) ? step0_taps3_buf.data() : nullptr);
+                }
+            }
+            if (i == 0 && mtp_3tap && batch.size() > 0) {
+                llama_set_hc_input(ctx_dft, step0_taps3_buf.data(), 0, batch.size());
+            }
+            int ret = spmd_ok ? llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) : -1;
             if (timing) { t_phase_us[4] += ggml_time_us() - t_d0; }
+            if (i == 0 && mtp_3tap) {
+                llama_set_hc_input(ctx_dft, nullptr, 0, 0);
+                step0_taps3_buf.clear();
+            }
             if (mtp_prof) {
                 const int64_t dt = ggml_time_us() - t_proc0;
                 call_steps++;
@@ -5343,6 +5763,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // new token (the KV already holds the prefix), while chained heads re-add the
             // whole prefix at the next head. dropped sequences are simply not re-added.
             batch.clear();
+            spmd_tok_ids_buf.clear();
+            spmd_h_tags_buf.clear();
+            batch_use_host_embd = true;
+            step1_tok           = LLAMA_TOKEN_NULL;
+            step1_use_host_embd = false;
 
             size_t next_embd_slot = 0;
 
@@ -5705,8 +6130,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                                     model_dft, tok, host_embd_buf.data() + slot_t * (size_t) n_embd);
                             GGML_ASSERT(ok_row);
                             idx = add_dft_embd_slot(slot_t, dp.pos0 + t, seq_id, t == n_rows - 1);
+                            if (mtp_tp6) {
+                                spmd_tok_ids_buf.push_back(tok);
+                            }
                         } else {
                             idx = batch.add(tok, dp.pos0 + t, seq_id, t == n_rows - 1);
+                            batch_use_host_embd = false;
+                            if (mtp_tp6) {
+                                spmd_tok_ids_buf.push_back(LLAMA_TOKEN_NULL);
+                            }
                         }
                         batch.set_embd_state(idx, { chain_h[seq_id].data() + (size_t) t * n_embd, 1, (size_t) n_embd });
                         i_last[seq_id] = idx;
@@ -5716,18 +6148,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     // ref: https://github.com/huggingface/transformers/blob/effde20942e3f82a1b97449f60b3a48c5ff96145/docs/source/en/model_doc/gemma4_assistant.md?plain=1#L36-L37
                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                    batch_use_host_embd = false;
                     i_last[seq_id] = idx;
                 } else {
                     const int32_t prev_row = i_last[seq_id];
                     int32_t idx = -1;
+                    bool used_host = false;
                     if (host_embd_lookup && next_embd_slot * (size_t) n_embd + (size_t) n_embd <= host_embd_buf.size()) {
                         const size_t slot_n = next_embd_slot++;
                         const bool ok_row = lookup_host_embd_row(
                                 model_dft, id, host_embd_buf.data() + slot_n * (size_t) n_embd);
                         GGML_ASSERT(ok_row);
                         idx = add_dft_embd_slot(slot_n, dp.pos0 + i + 1, seq_id, true);
+                        used_host = true;
                     } else {
                         idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                        batch_use_host_embd = false;
+                    }
+                    if (mtp_tp6) {
+                        step1_tok           = id;
+                        step1_use_host_embd = used_host;
+                        spmd_tok_ids_buf.push_back(used_host ? id : LLAMA_TOKEN_NULL);
                     }
                     if (dft_dev_h_chain) {
                         batch.set_embd_state_row(idx, prev_row);
@@ -5892,13 +6333,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if ((size_t) keep_m <= d.tokens.size()) {
                 d.tokens.resize((size_t) keep_m);
             }
+            if ((size_t) keep_m <= d.h_row_tags.size()) {
+                d.h_row_tags.resize((size_t) keep_m);
+            }
             if ((size_t) keep_m * (size_t) n_embd <= d.h_rows.size()) {
                 d.h_rows.resize((size_t) keep_m * (size_t) n_embd);
+            }
+            if (mtp_3tap && (size_t) keep_m * 3 * (size_t) n_embd <= d.taps3_rows.size()) {
+                d.taps3_rows.resize((size_t) keep_m * 3 * (size_t) n_embd);
+                std::memcpy(pending_taps3[seq_id].data(), d.taps3_rows.data() + (size_t) (keep_m - 1) * 3 * (size_t) n_embd, 3 * row_bytes);
             }
             d.n_committed = keep_m;
             d.n_rows_orig = 0;
             d.accepted    = true;
             std::memcpy(pending_h[seq_id].data(), d.h_rows.data() + (size_t) (keep_m - 1) * n_embd, row_bytes);
+            pending_h_tag[seq_id] = (keep_m > 0 && (size_t) (keep_m - 1) < d.h_row_tags.size())
+                ? d.h_row_tags[(size_t) (keep_m - 1)]
+                : common_speculative_spmd_h_tag{};
             if (tree_sim && !is_other && seq_id == 0 && !is_mem_shared && !chain_heads) {
                 append_sim_trace(d.tokens, d.old_pending_h.data(), d.h_rows.data(), keep_m);
             }
@@ -5920,9 +6371,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
+            pending_h_tag[seq_id] = {};
             return;
         }
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+        if (mtp_3tap && (size_t) (i_h + 1) * 3 * (size_t) n_embd <= verify_taps3[seq_id].size()) {
+            std::memcpy(pending_taps3[seq_id].data(), verify_taps3[seq_id].data() + (size_t) i_h * 3 * (size_t) n_embd, 3 * row_bytes);
+        }
+        pending_h_tag[seq_id] = (verify_h_tag[seq_id].tgt_gen > 0)
+            ? common_speculative_spmd_h_tag{ verify_h_tag[seq_id].tgt_gen, verify_h_tag[seq_id].tgt_row + i_h, 0 }
+            : common_speculative_spmd_h_tag{};
     }
 
     // The per-sequence state that the draft context's memory does not hold: the embedding of the next first row and
@@ -5939,6 +6397,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             n_rows += r.seq_id == seq_id;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (mtp_3tap) {
+            data.resize(4 * row_bytes);
+            std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
+            std::memcpy(data.data() + row_bytes, pending_taps3[seq_id].data(), 3 * row_bytes);
+            return true;
+        }
         data.resize(sizeof(int32_t) + sizeof(llama_pos) + row_bytes + (size_t) n_rows * (sizeof(llama_token) + sizeof(llama_pos) + row_bytes));
         uint8_t * p = data.data();
         std::memcpy(p, &n_rows,                 sizeof(int32_t));   p += sizeof(int32_t);
@@ -5964,6 +6428,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         deferred_drop(seq_id, std::numeric_limits<llama_pos>::min());
         deferred_first[seq_id] = -1;
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        if (mtp_3tap) {
+            if (data.size() != 4 * row_bytes) {
+                return;
+            }
+            clear_deferred(seq_id);
+            pending_h_tag[seq_id] = {};
+            verify_h_tag[seq_id]  = {};
+            if (ctx_copy && seq_id < (llama_seq_id) ctx_copy_seq.size()) {
+                ctx_copy_seq[seq_id].indexed_len = 0;
+                ctx_copy_seq[seq_id].last_tier   = 0;
+                ctx_copy_seq[seq_id].last_prop   = 0;
+            }
+            std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+            std::memcpy(pending_taps3[seq_id].data(), data.data() + row_bytes, 3 * row_bytes);
+            return;
+        }
         if (data.size() < sizeof(int32_t) + sizeof(llama_pos) + row_bytes) {
             return;
         }
@@ -5984,6 +6464,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             deferred.push_back(r);
             deferred_h.insert(deferred_h.end(), (const float *) p, (const float *) p + n_embd); p += row_bytes;
         }
+        pending_h_tag[seq_id] = {};
+        verify_h_tag[seq_id]  = {};
         if (ctx_copy && seq_id < (llama_seq_id) ctx_copy_seq.size()) {
             ctx_copy_seq[seq_id].indexed_len = 0;
             ctx_copy_seq[seq_id].last_tier   = 0;
@@ -7061,76 +7543,88 @@ common_speculative_init_result::common_speculative_init_result(
 
         std::vector<ggml_backend_dev_t> local_devs;
         std::vector<llama_model_tensor_buft_override> dft_tbo;
+        auto apply_mtp_cpu_embd_override = [&]() {
+            const char * cpu_embd_env = getenv("LLAMA_MTP_CPU_EMBD");
+            const bool mtp_cpu_embd = cpu_embd_env == nullptr || strcmp(cpu_embd_env, "0") != 0;
+            if (!mtp_cpu_embd) {
+                return;
+            }
+            bool has_tok_embd_override = false;
+            if (mparams.tensor_buft_overrides != nullptr) {
+                for (const auto * ov = mparams.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
+                    dft_tbo.push_back(*ov);
+                    if (!has_tok_embd_override) {
+                        try {
+                            std::regex re(ov->pattern);
+                            if (std::regex_search(std::string("token_embd.weight"), re)) {
+                                has_tok_embd_override = true;
+                            }
+                        } catch (const std::regex_error &) {
+                            if (strstr(ov->pattern, "token_embd") != nullptr) {
+                                has_tok_embd_override = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!has_tok_embd_override) {
+                dft_tbo.push_back({ "token_embd\\.weight", ggml_backend_cpu_buffer_type() });
+                dft_tbo.push_back({ nullptr, nullptr });
+                mparams.tensor_buft_overrides = dft_tbo.data();
+                LOG_INF("%s: K3 SPMD MTP auto-override token_embd\\.weight=CPU (LLAMA_MTP_CPU_EMBD!=0)\n", __func__);
+            }
+        };
         if (params.devices.empty()) {
             if (const char * k3_env = getenv("GGML_CUDA_K3_RANK"); k3_env && k3_env[0] != '\0') {
                 const int k3_r = atoi(k3_env);
                 if (k3_r >= 0 && k3_r < 3) {
-                    static const int mtp_single_gpu = []() {
-                        const char * v = getenv("LLAMA_MTP_SINGLE_GPU");
-                        if (v == nullptr || v[0] == '\0') {
-                            return 0;
-                        }
-                        const int x = atoi(v);
-                        if (x <= 0) {
-                            return 0;
-                        }
-                        return x == 2 ? 2 : 1;
-                    }();
-                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-                        if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
-                            local_devs.push_back(dev);
-                        }
-                    }
-                    if (!local_devs.empty()) {
-                        if (spec_single_gpu_ok && mtp_single_gpu > 0) {
-                            const int req_gpu = mtp_single_gpu == 2 ? 1 : 0;
-                            const int gpu_idx = req_gpu < (int) local_devs.size() ? req_gpu : 0;
-                            if (gpu_idx != req_gpu) {
-                                LOG_WRN("%s: LLAMA_MTP_SINGLE_GPU=%d requested device index %d, only %zu GPU(s) available; falling back to %s (main_gpu=0)\n",
-                                        __func__, mtp_single_gpu, req_gpu, local_devs.size(), ggml_backend_dev_name(local_devs[gpu_idx]));
+                    if (spec_mtp && spec_mtp_tp6_enabled()) {
+                        // Leave mparams.devices == nullptr so llama_prepare_model_devices() builds
+                        // the 6-device K3 SPMD Phantom Meta device sharing the singleton K3 engine.
+                        mparams.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                        LOG_INF("%s: K3 SPMD MTP TP=6 active (rank=%d), split_mode=TENSOR (Phantom Meta)\n",
+                                __func__, k3_r);
+                        apply_mtp_cpu_embd_override();
+                    } else {
+                        static const int mtp_single_gpu = []() {
+                            const char * v = getenv("LLAMA_MTP_SINGLE_GPU");
+                            if (v == nullptr || v[0] == '\0') {
+                                return 0;
                             }
-                            mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
-                            mparams.main_gpu   = gpu_idx;
-                            LOG_INF("%s: K3 SPMD draft (%s) pinned to single GPU (%s, main_gpu=%d), split_mode=NONE\n",
-                                    __func__, spec_dflash2 ? "DFlash2" : "MTP",
-                                    ggml_backend_dev_name(local_devs[gpu_idx]), gpu_idx);
-
-                            const char * cpu_embd_env = getenv("LLAMA_MTP_CPU_EMBD");
-                            const bool mtp_cpu_embd = cpu_embd_env == nullptr || strcmp(cpu_embd_env, "0") != 0;
-                            if (mtp_cpu_embd) {
-                                bool has_tok_embd_override = false;
-                                if (mparams.tensor_buft_overrides != nullptr) {
-                                    for (const auto * ov = mparams.tensor_buft_overrides; ov->pattern != nullptr; ++ov) {
-                                        dft_tbo.push_back(*ov);
-                                        if (!has_tok_embd_override) {
-                                            try {
-                                                std::regex re(ov->pattern);
-                                                if (std::regex_search(std::string("token_embd.weight"), re)) {
-                                                    has_tok_embd_override = true;
-                                                }
-                                            } catch (const std::regex_error &) {
-                                                if (strstr(ov->pattern, "token_embd") != nullptr) {
-                                                    has_tok_embd_override = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!has_tok_embd_override) {
-                                    dft_tbo.push_back({ "token_embd\\.weight", ggml_backend_cpu_buffer_type() });
-                                    dft_tbo.push_back({ nullptr, nullptr });
-                                    mparams.tensor_buft_overrides = dft_tbo.data();
-                                    LOG_INF("%s: K3 SPMD MTP auto-override token_embd\\.weight=CPU (LLAMA_MTP_CPU_EMBD!=0)\n", __func__);
-                                }
+                            const int x = atoi(v);
+                            if (x <= 0) {
+                                return 0;
                             }
-                        } else if (spec_mtp && mtp_single_gpu == 0 && local_devs.size() >= 2) {
-                            mparams.split_mode = LLAMA_SPLIT_MODE_TENSOR;
-                            LOG_INF("%s: K3 SPMD MTP local TP=2 across %zu GPUs, split_mode=TENSOR\n",
-                                    __func__, local_devs.size());
+                            return x == 2 ? 2 : 1;
+                        }();
+                        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                            if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                                local_devs.push_back(dev);
+                            }
                         }
-                        local_devs.push_back(nullptr);
-                        mparams.devices = local_devs.data();
+                        if (!local_devs.empty()) {
+                            if (spec_single_gpu_ok && mtp_single_gpu > 0) {
+                                const int req_gpu = mtp_single_gpu == 2 ? 1 : 0;
+                                const int gpu_idx = req_gpu < (int) local_devs.size() ? req_gpu : 0;
+                                if (gpu_idx != req_gpu) {
+                                    LOG_WRN("%s: LLAMA_MTP_SINGLE_GPU=%d requested device index %d, only %zu GPU(s) available; falling back to %s (main_gpu=0)\n",
+                                            __func__, mtp_single_gpu, req_gpu, local_devs.size(), ggml_backend_dev_name(local_devs[gpu_idx]));
+                                }
+                                mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+                                mparams.main_gpu   = gpu_idx;
+                                LOG_INF("%s: K3 SPMD draft (%s) pinned to single GPU (%s, main_gpu=%d), split_mode=NONE\n",
+                                        __func__, spec_dflash2 ? "DFlash2" : "MTP",
+                                        ggml_backend_dev_name(local_devs[gpu_idx]), gpu_idx);
+                                apply_mtp_cpu_embd_override();
+                            } else if (spec_mtp && mtp_single_gpu == 0 && local_devs.size() >= 2) {
+                                mparams.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+                                LOG_INF("%s: K3 SPMD MTP local TP=2 across %zu GPUs, split_mode=TENSOR\n",
+                                        __func__, local_devs.size());
+                            }
+                            local_devs.push_back(nullptr);
+                            mparams.devices = local_devs.data();
+                        }
                     }
                 }
             }
@@ -7661,6 +8155,37 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+bool common_speculative_get_mtp_tp6_config(
+        const common_speculative * spec,
+        bool * out_dev_h_chain,
+        int32_t * out_top_k,
+        bool * out_host_embd,
+        bool * out_mtp_3tap,
+        int32_t * out_tap0,
+        int32_t * out_tap1) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->get_mtp_tp6_config(out_dev_h_chain, out_top_k, out_host_embd, out_mtp_3tap, out_tap0, out_tap1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void common_speculative_warm_dft(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->warm_dft();
     }
 }
 

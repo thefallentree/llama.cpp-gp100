@@ -4,6 +4,95 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+
+namespace {
+
+// 3-Tap Zero-Init Residual EAGLE-3 input for NemoChonk MTP (spark.cu v7):
+// reads packed F32 rows [tap0(L3_inp), tap1(L21_inp), h2(L40_out)] of width 3 * n_embd
+// passed via llama_set_hc_input(ctx_dft, data, pos0, n_rows) on trunk-fed calls only.
+class llm_graph_input_nemochonk_3tap : public llm_graph_input_i {
+public:
+    llm_graph_input_nemochonk_3tap(int64_t n_embd, const llama_hc_input * src) :
+        src(src), n_embd(n_embd) {}
+    virtual ~llm_graph_input_nemochonk_3tap() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        ASSERT_EMBD_OR_TOKEN(*ubatch);
+        GGML_ASSERT(src != nullptr && taps != nullptr);
+        GGML_ASSERT(src->data != nullptr && src->n_rows > 0 && src->width == 3 * n_embd);
+
+        const int64_t n_tokens = ubatch->n_tokens;
+        const int64_t width    = 3 * n_embd;
+
+        if (ubatch->token) {
+            GGML_ASSERT(tokens != nullptr);
+            ggml_backend_tensor_set(tokens, ubatch->token, 0, (size_t) n_tokens * ggml_element_size(tokens));
+        } else {
+            GGML_ASSERT(ubatch->has_embd() && embd != nullptr && n_embd == embd->ne[0]);
+            ubatch->set_input_embd(embd);
+        }
+
+        const bool by_idx = ubatch->data && ubatch->data->batch_idxs.size() == (size_t) n_tokens;
+        const auto row_of = [&](int64_t i) -> int64_t {
+            return by_idx ? (int64_t) ubatch->data->batch_idxs[i] : (int64_t) ubatch->pos[i] - src->pos0;
+        };
+
+        const int64_t r0 = row_of(0);
+        bool contiguous = r0 >= 0 && r0 + n_tokens <= src->n_rows;
+        for (int64_t i = 1; contiguous && i < n_tokens; ++i) {
+            contiguous = row_of(i) == r0 + i;
+        }
+        if (contiguous) {
+            ggml_backend_tensor_set(taps, src->data + r0 * width, 0, (size_t) n_tokens * (size_t) width * sizeof(float));
+            return;
+        }
+
+        buf.resize((size_t) n_tokens * (size_t) width);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int64_t r = row_of(i);
+            GGML_ASSERT(r >= 0 && r < src->n_rows && "llama_set_hc_input holds no 3-tap row for this batch entry");
+            std::memcpy(buf.data() + (size_t) i * (size_t) width, src->data + (size_t) r * (size_t) width, (size_t) width * sizeof(float));
+        }
+        ggml_backend_tensor_set(taps, buf.data(), 0, buf.size() * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const bool want_3tap = params.hc_in == src && params.hc_in != nullptr &&
+                               params.hc_in->data != nullptr && params.hc_in->n_rows > 0;
+        if (!want_3tap) {
+            return false;
+        }
+        bool res = true;
+        res &= (params.ubatch.token != nullptr) == (tokens != nullptr);
+        res &= params.ubatch.has_embd()         == (embd   != nullptr);
+        res &= (!params.ubatch.token)      || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+        res &= (!params.ubatch.has_embd()) || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
+        res &= (taps && taps->ne[1] == params.ubatch.n_tokens);
+        return res;
+    }
+
+    const llama_hc_input * src    = nullptr;
+    ggml_tensor *          tokens = nullptr; // I32 [n_tokens]
+    ggml_tensor *          embd   = nullptr; // F32 [n_embd, n_tokens]
+    ggml_tensor *          taps   = nullptr; // F32 [3 * n_embd, n_tokens]
+    std::vector<float>     buf;
+    const int64_t          n_embd = 0;
+};
+
+// Ensures a cached 1-tap (step 1+ self-fed) MTP graph is never reused for a 3-tap trunk-fed call.
+class llm_graph_input_nemochonk_3tap_guard : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return !(params.hc_in != nullptr && params.hc_in->data != nullptr && params.hc_in->n_rows > 0);
+    }
+};
+
+} // namespace
 
 static int nemochonk_trim_l39_mode() {
     static const int mode = []() {
@@ -152,6 +241,7 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             l.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, flags);
             l.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, flags);
             l.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, flags);
+            nextn_proj_pre           = create_tensor(tn(LLM_TENSOR_NEXTN_PROJ_PRE,         "weight", i), {3*n_embd, n_embd}, flags | TENSOR_NOT_REQUIRED);
         } else {
             l.hc_attn_read  = create_tensor(tn(LLM_TENSOR_HC_ATTN_READ,  "weight", i), {n_stream}, 0);
             l.hc_attn_write = create_tensor(tn(LLM_TENSOR_HC_ATTN_WRITE, "weight", i), {n_stream}, 0);
@@ -1032,18 +1122,56 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
 
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    auto input = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
-    if (ubatch.token) {
-        input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
-        ggml_set_input(input->tokens);
+    const bool has_3tap = model.nextn_proj_pre != nullptr;
+    const bool use_3tap = has_3tap && hc_in != nullptr && hc_in->data != nullptr && hc_in->n_rows > 0;
+
+    ggml_tensor * e = nullptr;
+    ggml_tensor * h = nullptr;
+    if (use_3tap) {
+        auto input = std::make_unique<llm_graph_input_nemochonk_3tap>(n_embd, hc_in);
+        if (ubatch.token) {
+            input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(input->tokens);
+        } else {
+            input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(input->embd);
+        }
+        input->taps = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 3 * n_embd, n_tokens);
+        ggml_set_input(input->taps);
+        ggml_set_name(input->taps, "mtp_3tap_input");
+        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+
+        // Exact spark.cu v7 3-Tap Zero-Init Residual EAGLE-3 fusion (step 0 / trunk-fed only):
+        //   taps = [tap0(L3_inp), tap1(L21_inp), h2(L40_out)]  ([3 * n_embd, n_tokens])
+        //   h_cat = concat(rms_norm_unit(tap0), rms_norm_unit(tap1), rms_norm_unit(h2))
+        //   h_fused = h2 + nextn_proj_pre @ h_cat
+        auto * taps_3d   = ggml_reshape_3d(ctx0, input->taps, n_embd, 3, n_tokens);
+        auto * taps_unit = ggml_rms_norm(ctx0, taps_3d, hparams.f_norm_rms_eps);
+        auto * h_cat     = ggml_reshape_2d(ctx0, taps_unit, 3 * n_embd, n_tokens);
+        auto * delta     = build_lora_mm(model.nextn_proj_pre, h_cat);
+        auto * h2        = ggml_cont_2d(ctx0,
+                ggml_view_2d(ctx0, input->taps, n_embd, n_tokens, input->taps->nb[1], (size_t) (2 * n_embd) * input->taps->nb[0]),
+                n_embd, n_tokens);
+        h = ggml_add(ctx0, h2, delta);
+        cb(h, "mtp_h_3tap", il);
+        res->add_input(std::move(input));
     } else {
-        input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_input(input->embd);
+        auto input = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
+        if (ubatch.token) {
+            input->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+            ggml_set_input(input->tokens);
+        } else {
+            input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_input(input->embd);
+        }
+        input->h = build_inp_embd_state(input.get(), n_embd);
+        e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+        h = input->h;
+        res->add_input(std::move(input));
+        if (has_3tap) {
+            res->add_input(std::make_unique<llm_graph_input_nemochonk_3tap_guard>());
+        }
     }
-    input->h = build_inp_embd_state(input.get(), n_embd);
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
-    auto * h = input->h;
-    res->add_input(std::move(input));
 
     e = build_norm(e, l.nextn.enorm, nullptr, LLM_NORM_RMS, il);
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);

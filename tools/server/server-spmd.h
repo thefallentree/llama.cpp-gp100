@@ -9,6 +9,7 @@
 // Ranks 1 & 2 (GGML_CUDA_K3_RANK=1|2): Headless lockstep workers running only ctx_tgt.
 
 #include "llama.h"
+#include "speculative.h"
 
 #include <atomic>
 #include <cstdint>
@@ -18,6 +19,7 @@ struct common_batch;
 int  spmd_rank_from_env();
 bool spmd_is_leader_env();
 bool spmd_is_worker_env();
+bool spmd_mtp_tp6_env();
 
 // Enable leader broadcasts only after load_model() completes (when workers enter spmd_serve).
 void spmd_leader_set_active(bool active);
@@ -36,5 +38,19 @@ void spmd_leader_ckpt_save(const void * key, llama_seq_id seq_id, llama_state_se
 void spmd_leader_ckpt_load(const void * key, llama_seq_id seq_id, llama_state_seq_flags flags);
 void spmd_leader_ckpt_erase(const void * key); // nullptr clears all worker checkpoints
 
-// Blocking worker loop for Ranks 1 & 2.
-void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop = nullptr);
+// TP=6 sharded MTP draft lockstep broadcast (active when LLAMA_MTP_TP6=1).
+bool     spmd_leader_dft_configure(bool dev_h_chain, int32_t top_k, bool host_embd, int32_t n_embd,
+                                   bool mtp_3tap = false, int32_t tap0 = -1, int32_t tap1 = -1);
+bool     spmd_leader_dft_step1(llama_token tok, llama_pos pos, llama_seq_id seq_id,
+                               int32_t state_row, int32_t top_k, bool use_host_embd);
+bool     spmd_leader_dft_process(llama_context * ctx_dft, const common_batch & view,
+                                 const llama_token * tok_ids_for_host_embd,
+                                 const common_speculative_spmd_h_tag * h_tags,
+                                 int32_t top_k, uint32_t kv_hint,
+                                 const float * taps3_rows = nullptr);
+void     spmd_leader_dft_mem_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+void     spmd_leader_dft_mem_clear(bool data);
+uint64_t spmd_leader_get_tgt_gen();
+
+// Blocking worker loop for Ranks 1 & 2 (ctx_dft non-null when LLAMA_MTP_TP6=1).
+void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop = nullptr, llama_context * ctx_dft = nullptr);

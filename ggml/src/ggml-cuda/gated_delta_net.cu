@@ -133,6 +133,12 @@ bool ggml_cuda_gdn_post_norm_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_gdn_mega_r3_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_FN_GDN_MEGA_R3") == nullptr ||
+                                atoi(getenv("GGML_CUDA_FN_GDN_MEGA_R3")) != 0;
+    return enabled;
+}
+
 // Per-(seq, head) completion counters for cross-CTA GDN+POST_NORM epilogue,
 // plus per-seq counter for cross-head fn_act finalization.
 // Zero-initialized at module load and reset to 0 by the last finishing CTA.
@@ -157,7 +163,7 @@ static __device__ __forceinline__ void gdn_post_store_u(
 //   2 = F32 post.dst + FN_ACT FP16 activation cache (zero A16 overhead)
 //   3 = runtime dispatch (used only for cold/non-R3 fallback instantiations)
 template <int POST_OUT_MODE>
-static __device__ __forceinline__ void gdn_post_finish(
+static __device__ __forceinline__ bool gdn_post_finish(
         const ggml_cuda_gdn_post_norm & post,
         const ggml_cuda_a16_dst &       a16_out,
         const ggml_cuda_fn_act_dst &    fn_out,
@@ -335,6 +341,7 @@ static __device__ __forceinline__ void gdn_post_finish(
     if constexpr (!MAY_FN) {
         GGML_UNUSED(fn_out);
     }
+    return s_is_last != 0;
 }
 
 static __global__ void __launch_bounds__(32)
@@ -4701,4 +4708,492 @@ void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_te
                                         bool                                           fuse_beta_sigmoid,
                                         const ggml_cuda_gated_delta_net_fused_gather * gather) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, nullptr, fuse_beta_sigmoid, gather);
+}
+
+// ============================================================================
+// FUSED_GDN_MEGA_R3: single-launch NemoChonk decode mega-kernel (S_k=128, S_v=64, r=3, d_conv=4, 1<=T<=8)
+// Fuses: [concat3] + ssm_conv_state/hist (SiLU) + gdp_prep_r3 (L2 norm q/k, g, beta) +
+//        gated_delta_net_ext (optional rs_replay + direct spk/spv/spgb read + pending stores) +
+//        state cache write + post-norm (silu(wg)*y -> RMSNorm(64)*ssm_norm + optional A16/FN_ACT).
+// Grid: (H, 1, 16), Block: (32, 4, 1) = 128 threads (4 warps/CTA, 1 col/warp, 4 cols/CTA, 64 CTAs for H=4).
+// ============================================================================
+
+static __device__ __forceinline__ float gdn_mega_eval_conv4_silu(
+        const float a, const float b, const float cv, const float d, const float4 & w) {
+    float sumf = 0.0f;
+    sumf += a  * w.x;
+    sumf += b  * w.y;
+    sumf += cv * w.z;
+    sumf += d  * w.w;
+    return sumf / (1.0f + expf(-sumf));
+}
+
+template <bool REPLAY, int POST_OUT_MODE>
+static __global__ void __launch_bounds__(128, 3)
+gated_delta_net_mega_r3_cuda(
+        const ggml_cuda_gdn_mega_r3_args args,
+        const ggml_cuda_a16_dst          a16_out,
+        const ggml_cuda_fn_act_dst       fn_out) {
+    constexpr int MAX_T = 8;
+    constexpr int S_k   = 128;
+    constexpr int S_v   = 64;
+
+    const int h_idx = (int) blockIdx.x;
+    const int warp  = (int) threadIdx.y; // 0..3
+    const int lane  = (int) threadIdx.x; // 0..31
+    const int lane4 = lane * 4;
+    const int col0  = (int) blockIdx.z * 4;
+    const int col   = col0 + warp;
+    const int T     = (int) args.n_tokens;
+
+    __shared__ __align__(16) float s_q[MAX_T][S_k];
+    __shared__ __align__(16) float s_k[MAX_T][3][S_k];
+    __shared__ float               s_v[MAX_T][3][4];
+    __shared__ float               s_g[MAX_T];
+    __shared__ float               s_g_log[MAX_T];
+    __shared__ float               s_b[MAX_T][3];
+    __shared__ int64_t             s_jc[3];
+
+    if (warp == 0 && lane < 3) {
+        s_jc[lane] = (args.conv_cols != nullptr) ? (int64_t) __ldg(args.conv_cols + lane) : (int64_t) lane;
+    }
+    __syncthreads();
+
+    const int64_t jc0 = s_jc[0];
+    const int64_t jc1 = s_jc[1];
+    const int64_t jc2 = s_jc[2];
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Conv1d + SiLU + L2-norm(q, k) + v[col0..col0+3] + alpha/beta
+    // Warp 0 -> q (128 ch), Warp 1..3 -> k[0..2] (128 ch each), 4 ch/lane.
+    // ------------------------------------------------------------------------
+    {
+        const int64_t seg_off   = (warp == 0) ? args.q_off : args.k_off[warp - 1];
+        const float * x_base    = (warp == 0) ? args.x_q   : args.x_k[warp - 1];
+        const int64_t x_st      = (warp == 0) ? args.x_q_st : args.x_k_st[warp - 1];
+        const float   eps       = (warp == 0) ? args.eps_q   : args.eps_k;
+        const float   norm_sc   = (warp == 0) ? args.q_scale : args.k_scale;
+        const int64_t ch0       = seg_off + (int64_t) h_idx * S_k + lane4;
+
+        auto load_w4 = [&](const int64_t c) -> float4 {
+            const float * wp = args.conv_w + c * args.conv_w_sc;
+            if (args.conv_w_sc == 4 && (reinterpret_cast<uintptr_t>(wp) & 15u) == 0u) {
+                return __ldg(reinterpret_cast<const float4 *>(wp));
+            }
+            return make_float4(__ldg(wp + 0), __ldg(wp + 1), __ldg(wp + 2), __ldg(wp + 3));
+        };
+        const float4 w0 = load_w4(ch0 + 0);
+        const float4 w1 = load_w4(ch0 + 1);
+        const float4 w2 = load_w4(ch0 + 2);
+        const float4 w3 = load_w4(ch0 + 3);
+
+        const bool state_f4_ok = (args.state_sc == 1) &&
+                                 ((reinterpret_cast<uintptr_t>(args.conv_state) & 15u) == 0u) &&
+                                 ((args.state_sj & 3) == 0) && ((ch0 & 3) == 0);
+        float4 a, b, cv;
+        if (state_f4_ok) {
+            a  = *reinterpret_cast<const float4 *>(args.conv_state + jc0 * args.state_sj + ch0);
+            b  = *reinterpret_cast<const float4 *>(args.conv_state + jc1 * args.state_sj + ch0);
+            cv = *reinterpret_cast<const float4 *>(args.conv_state + jc2 * args.state_sj + ch0);
+        } else {
+            auto load_win = [&](const int64_t jc) -> float4 {
+                const float * sp = args.conv_state + jc * args.state_sj + ch0 * args.state_sc;
+                return make_float4(sp[0 * args.state_sc], sp[1 * args.state_sc],
+                                   sp[2 * args.state_sc], sp[3 * args.state_sc]);
+            };
+            a  = load_win(jc0);
+            b  = load_win(jc1);
+            cv = load_win(jc2);
+        }
+
+        const float * x_h = x_base + (int64_t) h_idx * S_k + lane4;
+        const bool    x_f4_ok = ((reinterpret_cast<uintptr_t>(x_h) & 15u) == 0u) && ((x_st & 3) == 0);
+
+        for (int t = 0; t < T; ++t) {
+            const float * xt = x_h + (int64_t) t * x_st;
+            const float4  d  = x_f4_ok
+                ? __ldg(reinterpret_cast<const float4 *>(xt))
+                : make_float4(__ldg(xt + 0), __ldg(xt + 1), __ldg(xt + 2), __ldg(xt + 3));
+
+            const float f0 = gdn_mega_eval_conv4_silu(a.x, b.x, cv.x, d.x, w0);
+            const float f1 = gdn_mega_eval_conv4_silu(a.y, b.y, cv.y, d.y, w1);
+            const float f2 = gdn_mega_eval_conv4_silu(a.z, b.z, cv.z, d.z, w2);
+            const float f3 = gdn_mega_eval_conv4_silu(a.w, b.w, cv.w, d.w, w3);
+            a  = b;
+            b  = cv;
+            cv = d;
+
+            float sq = f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3;
+            sq = warp_reduce_sum<32>(sq);
+            const float  rms = rsqrtf(sq / 128.0f + eps);
+            const float4 out = make_float4((rms * f0) * norm_sc, (rms * f1) * norm_sc,
+                                           (rms * f2) * norm_sc, (rms * f3) * norm_sc);
+            if (warp == 0) {
+                reinterpret_cast<float4 *>(s_q[t])[lane] = out;
+            } else {
+                reinterpret_cast<float4 *>(s_k[t][warp - 1])[lane] = out;
+            }
+        }
+    }
+
+    // V channels for THIS CTA's 4 columns (warp = col - col0, lane 0..2 = ri 0..2)
+    // plus alpha/g (warp 0, lanes 3..3+T-1) and beta (warp 1, lanes 3..3+3*T-1).
+    if (lane < 3) {
+        const int     ri  = lane;
+        const int64_t vc  = args.v_off[ri] + (int64_t) h_idx * S_v + col;
+        const float * wp  = args.conv_w + vc * args.conv_w_sc;
+        const float4  wv  = (args.conv_w_sc == 4 && (reinterpret_cast<uintptr_t>(wp) & 15u) == 0u)
+            ? __ldg(reinterpret_cast<const float4 *>(wp))
+            : make_float4(__ldg(wp + 0), __ldg(wp + 1), __ldg(wp + 2), __ldg(wp + 3));
+        const float * vs  = args.conv_state + vc * args.state_sc;
+        float         va  = vs[jc0 * args.state_sj];
+        float         vb  = vs[jc1 * args.state_sj];
+        float         vcv = vs[jc2 * args.state_sj];
+        const float * vx  = args.x_v[ri] + (int64_t) h_idx * S_v + col;
+        const int64_t vst = args.x_v_st[ri];
+        for (int t = 0; t < T; ++t) {
+            const float vd = __ldg(vx + (int64_t) t * vst);
+            s_v[t][ri][warp] = gdn_mega_eval_conv4_silu(va, vb, vcv, vd, wv);
+            va  = vb;
+            vb  = vcv;
+            vcv = vd;
+        }
+    } else if (warp == 0 && lane < 3 + T) {
+        const int   t  = lane - 3;
+        const float av = __ldg(args.alpha_mm + (int64_t) t * args.alpha_s1 + h_idx) + __ldg(args.dt_b + h_idx);
+        const float sp = (av > 20.0f) ? av : log1pf(expf(av));
+        float       gv = sp * __ldg(args.ssm_a + h_idx);
+        if (args.has_clamp) {
+            gv = fminf(fmaxf(gv, args.clamp_min), args.clamp_max);
+        }
+        s_g_log[t] = gv;
+        s_g[t]     = (gv == 0.0f) ? 1.0f : expf(gv);
+    } else if (warp == 1 && lane < 3 + 3 * T) {
+        const int   idx = lane - 3;
+        const int   t   = idx / 3;
+        const int   ri  = idx - t * 3;
+        const float bv  = __ldg(args.beta_mm + (int64_t) t * args.beta_s1 + args.b_off[ri] + h_idx);
+        s_b[t][ri] = 1.0f / (1.0f + expf(-bv));
+    }
+    __syncthreads();
+
+    // ------------------------------------------------------------------------
+    // Phase 2: GDN State Load + Optional Replay + R3 Recurrence + State Store
+    // ------------------------------------------------------------------------
+    const int64_t state_col_off = ((int64_t) h_idx * S_v + col) * S_k + lane4;
+    float4 s4 = *reinterpret_cast<const float4 *>(args.gdn_state_in + state_col_off);
+
+    if constexpr (REPLAY) {
+        const int n_r = __ldg(args.n_rep);
+        if (n_r > 0) {
+            const float * pk_base = (args.rep_rows[0] != nullptr)
+                ? (args.rep_src[0] + (int64_t) __ldg(args.rep_rows[0]) * args.rep_src_s1[0])
+                : args.rep_pk;
+            const float * pv_base = (args.rep_rows[1] != nullptr)
+                ? (args.rep_src[1] + (int64_t) __ldg(args.rep_rows[1]) * args.rep_src_s1[1])
+                : args.rep_pv;
+            const float * pg_base = (args.rep_rows[2] != nullptr)
+                ? (args.rep_src[2] + (int64_t) __ldg(args.rep_rows[2]) * args.rep_src_s1[2])
+                : args.rep_pgb;
+
+            const float * pk  = pk_base + (int64_t) h_idx * args.rep_sk1 + lane4;
+            const float * pv  = pv_base + (int64_t) h_idx * args.rep_sv1 + col;
+            const float * pgb = pg_base + (int64_t) h_idx * args.rep_sg1;
+            const float * pb  = pgb + (int64_t) args.n_pend * args.rep_sg2;
+
+            // Plain global loads (L2-cached) keep direct spk/spv/spgb reads strictly PTX-compliant.
+            float4 k4_cur = *reinterpret_cast<const float4 *>(pk);
+            float  v_cur  = *pv;
+            float  g_cur  = *pgb;
+            float  b_cur  = *pb;
+            for (int t = 0; t < n_r; ++t) {
+                float4 k4_nxt = {};
+                float  v_nxt = 0.0f, g_nxt = 0.0f, b_nxt = 0.0f;
+                if (t + 1 < n_r) {
+                    k4_nxt = *reinterpret_cast<const float4 *>(pk + (int64_t) (t + 1) * args.rep_sk2);
+                    v_nxt  = pv[(int64_t) (t + 1) * args.rep_sv2];
+                    g_nxt  = pgb[(int64_t) (t + 1) * args.rep_sg2];
+                    b_nxt  = pb[(int64_t) (t + 1) * args.rep_sg2];
+                }
+                const float kv_shard = s4.x * k4_cur.x + s4.y * k4_cur.y + s4.z * k4_cur.z + s4.w * k4_cur.w;
+                const float kv_col   = warp_reduce_sum<32>(kv_shard);
+                if (g_cur == 0.0f) {
+                    const float delta = (v_cur - kv_col) * b_cur;
+                    s4.x = fmaf(k4_cur.x, delta, s4.x);
+                    s4.y = fmaf(k4_cur.y, delta, s4.y);
+                    s4.z = fmaf(k4_cur.z, delta, s4.z);
+                    s4.w = fmaf(k4_cur.w, delta, s4.w);
+                } else {
+                    const float g_val = expf(g_cur);
+                    const float delta = (v_cur - g_val * kv_col) * b_cur;
+                    s4.x = g_val * s4.x + k4_cur.x * delta;
+                    s4.y = g_val * s4.y + k4_cur.y * delta;
+                    s4.z = g_val * s4.z + k4_cur.z * delta;
+                    s4.w = g_val * s4.w + k4_cur.w * delta;
+                }
+                if (t + 1 < n_r) {
+                    k4_cur = k4_nxt;
+                    v_cur  = v_nxt;
+                    g_cur  = g_nxt;
+                    b_cur  = b_nxt;
+                }
+            }
+        }
+        if (args.keep) {
+            *reinterpret_cast<float4 *>(args.gdn_state_out + state_col_off) = s4;
+        }
+    }
+
+    const float * post_wg_col  = args.post.wg  + (int64_t) h_idx * S_v + col;
+    float *       post_dst_col = args.post.dst + (int64_t) h_idx * S_v + col;
+
+    for (int t = 0; t < T; ++t) {
+        const float g0_val = s_g[t];
+        // sr == 0
+        {
+            const float4 k0        = reinterpret_cast<const float4 *>(s_k[t][0])[lane];
+            const float  v0        = s_v[t][0][warp];
+            const float  b0        = s_b[t][0];
+            const float  kv_col    = warp_reduce_sum<32>(s4.x * k0.x + s4.y * k0.y + s4.z * k0.z + s4.w * k0.w);
+            const float  delta_col = (v0 - g0_val * kv_col) * b0;
+            s4.x = g0_val * s4.x + k0.x * delta_col;
+            s4.y = g0_val * s4.y + k0.y * delta_col;
+            s4.z = g0_val * s4.z + k0.z * delta_col;
+            s4.w = g0_val * s4.w + k0.w * delta_col;
+        }
+        // sr == 1
+        {
+            const float4 k1        = reinterpret_cast<const float4 *>(s_k[t][1])[lane];
+            const float  v1        = s_v[t][1][warp];
+            const float  b1        = s_b[t][1];
+            const float  kv_col    = warp_reduce_sum<32>(s4.x * k1.x + s4.y * k1.y + s4.z * k1.z + s4.w * k1.w);
+            const float  delta_col = (v1 - kv_col) * b1;
+            s4.x = fmaf(k1.x, delta_col, s4.x);
+            s4.y = fmaf(k1.y, delta_col, s4.y);
+            s4.z = fmaf(k1.z, delta_col, s4.z);
+            s4.w = fmaf(k1.w, delta_col, s4.w);
+        }
+        // sr == 2
+        {
+            const float4 k2        = reinterpret_cast<const float4 *>(s_k[t][2])[lane];
+            const float4 q2        = reinterpret_cast<const float4 *>(s_q[t])[lane];
+            const float  v2        = s_v[t][2][warp];
+            const float  b2        = s_b[t][2];
+            const float  kv_col    = warp_reduce_sum<32>(s4.x * k2.x + s4.y * k2.y + s4.z * k2.z + s4.w * k2.w);
+            const float  delta_col = (v2 - kv_col) * b2;
+            s4.x = fmaf(k2.x, delta_col, s4.x);
+            s4.y = fmaf(k2.y, delta_col, s4.y);
+            s4.z = fmaf(k2.z, delta_col, s4.z);
+            s4.w = fmaf(k2.w, delta_col, s4.w);
+            const float attn_partial = s4.x * q2.x + s4.y * q2.y + s4.z * q2.z + s4.w * q2.w;
+            const float attn_col     = warp_reduce_sum<32, true>(attn_partial);
+            if (lane == 0) {
+                const float g_v = __ldg(post_wg_col + (int64_t) t * args.post.wg_s1);
+                post_dst_col[(int64_t) t * args.post.dst_s1] = (attn_col * args.gdn_scale) * (g_v / (1.0f + expf(-g_v)));
+            }
+        }
+        // Disjoint per-(h_idx, col) v pending store: safe immediately after this warp's replay loop.
+        if constexpr (REPLAY) {
+            if (args.rep_st[1] != nullptr && lane == 0) {
+                float * st1_base = args.rep_st[1] + (int64_t) h_idx * S_v + col;
+                st1_base[(int64_t) (t * 3 + 0) * args.rep_st2[1]] = s_v[t][0][warp];
+                st1_base[(int64_t) (t * 3 + 1) * args.rep_st2[1]] = s_v[t][1][warp];
+                st1_base[(int64_t) (t * 3 + 2) * args.rep_st2[1]] = s_v[t][2][warp];
+            }
+        }
+    }
+
+    if constexpr (REPLAY) {
+        if (!args.keep) {
+            *reinterpret_cast<float4 *>(args.gdn_state_out + state_col_off) = s4;
+        }
+    } else {
+        *reinterpret_cast<float4 *>(args.gdn_state_out + state_col_off) = s4;
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 3: Cross-CTA fence + post_norm + A16/FN_ACT + (last CTA only)
+    //          pending k/g/b stores & full 704-channel conv_state store.
+    // ------------------------------------------------------------------------
+    const bool is_last = gdn_post_finish<POST_OUT_MODE>(
+            args.post, a16_out, fn_out, h_idx, 0, (int) args.H, T, lane);
+    if (!is_last) {
+        return;
+    }
+
+    // Job 3B: pending replay stores st[0] (k), st[2] (g), st[3] (beta) from SMEM.
+    // All 16 CTAs for head h_idx have completed replay reads before g_gdn_post_cnt reached gridDim.z - 1.
+    if constexpr (REPLAY) {
+        if (args.rep_st[0] != nullptr) {
+            const int n_steps = T * 3;
+            float * st0_h = args.rep_st[0] + (int64_t) h_idx * S_k + lane4;
+            float * st2_h = args.rep_st[2] + (int64_t) h_idx;
+            float * st3_h = args.rep_st[3] + (int64_t) h_idx;
+            for (int idx = warp; idx < n_steps; idx += 4) {
+                const int t  = idx / 3;
+                const int ri = idx - t * 3;
+                *reinterpret_cast<float4 *>(st0_h + (int64_t) idx * args.rep_st2[0]) =
+                    reinterpret_cast<const float4 *>(s_k[t][ri])[lane];
+                if (lane == 0) {
+                    st2_h[(int64_t) idx * args.rep_st2[2]] = (ri == 0) ? s_g_log[t] : 0.0f;
+                    st3_h[(int64_t) idx * args.rep_st2[3]] = s_b[t][ri];
+                }
+            }
+        }
+    }
+
+    // Job 3C: update conv_store for all 704 channels of head h_idx (in-place safe: load win before store).
+    const int64_t n_dst = args.conv_n_dst;
+    const int64_t first = 3 + (int64_t) T - n_dst;
+
+    // Pass 1: 512 Q+K channels (4 warps x 32 lanes x 4 channels = 512 channels)
+    {
+        const int64_t seg_off = (warp == 0) ? args.q_off : args.k_off[warp - 1];
+        const float * x_base  = (warp == 0) ? args.x_q   : args.x_k[warp - 1];
+        const int64_t x_st    = (warp == 0) ? args.x_q_st : args.x_k_st[warp - 1];
+        const int64_t ch0     = seg_off + (int64_t) h_idx * S_k + lane4;
+        const float * x_h     = x_base + (int64_t) h_idx * S_k + lane4;
+
+        const bool st_rd_f4 = (args.state_sc == 1) &&
+                              ((reinterpret_cast<uintptr_t>(args.conv_state) & 15u) == 0u) &&
+                              ((args.state_sj & 3) == 0) && ((ch0 & 3) == 0);
+        const bool st_wr_f4 = (args.store_sc == 1) &&
+                              ((reinterpret_cast<uintptr_t>(args.conv_store) & 15u) == 0u) &&
+                              ((args.store_sj & 3) == 0) && ((ch0 & 3) == 0);
+        const bool x_f4_ok  = ((reinterpret_cast<uintptr_t>(x_h) & 15u) == 0u) && ((x_st & 3) == 0);
+
+        float4 win0 = {}, win1 = {}, win2 = {};
+        if (first < 3) {
+            auto load_w = [&](const int64_t jc) -> float4 {
+                if (st_rd_f4) {
+                    return *reinterpret_cast<const float4 *>(args.conv_state + jc * args.state_sj + ch0);
+                }
+                const float * sp = args.conv_state + jc * args.state_sj + ch0 * args.state_sc;
+                return make_float4(sp[0 * args.state_sc], sp[1 * args.state_sc],
+                                   sp[2 * args.state_sc], sp[3 * args.state_sc]);
+            };
+            if (first <= 0) win0 = load_w(jc0);
+            if (first <= 1) win1 = load_w(jc1);
+            win2 = load_w(jc2);
+        }
+
+        for (int64_t k = 0; k < n_dst; ++k) {
+            const int64_t idx = first + k;
+            float4 val;
+            if (idx < 3) {
+                val = (idx == 0) ? win0 : (idx == 1 ? win1 : win2);
+            } else {
+                const float * xp = x_h + (idx - 3) * x_st;
+                val = x_f4_ok
+                    ? __ldg(reinterpret_cast<const float4 *>(xp))
+                    : make_float4(__ldg(xp + 0), __ldg(xp + 1), __ldg(xp + 2), __ldg(xp + 3));
+            }
+            if (st_wr_f4) {
+                *reinterpret_cast<float4 *>(args.conv_store + k * args.store_sj + ch0) = val;
+            } else {
+                float * dp = args.conv_store + k * args.store_sj + ch0 * args.store_sc;
+                dp[0 * args.store_sc] = val.x;
+                dp[1 * args.store_sc] = val.y;
+                dp[2 * args.store_sc] = val.z;
+                dp[3 * args.store_sc] = val.w;
+            }
+        }
+    }
+
+    // Pass 2: 192 V channels (warps 0..2 x 32 lanes x 2 channels = 192 channels)
+    if (warp < 3) {
+        const int     ri   = warp;
+        const int64_t ch0  = args.v_off[ri] + (int64_t) h_idx * S_v + lane * 2;
+        const float * x_h  = args.x_v[ri]   + (int64_t) h_idx * S_v + lane * 2;
+        const int64_t x_st = args.x_v_st[ri];
+
+        const bool st_rd_f2 = (args.state_sc == 1) &&
+                              ((reinterpret_cast<uintptr_t>(args.conv_state) & 7u) == 0u) &&
+                              ((args.state_sj & 1) == 0) && ((ch0 & 1) == 0);
+        const bool st_wr_f2 = (args.store_sc == 1) &&
+                              ((reinterpret_cast<uintptr_t>(args.conv_store) & 7u) == 0u) &&
+                              ((args.store_sj & 1) == 0) && ((ch0 & 1) == 0);
+        const bool x_f2_ok  = ((reinterpret_cast<uintptr_t>(x_h) & 7u) == 0u) && ((x_st & 1) == 0);
+
+        float2 win0 = {}, win1 = {}, win2 = {};
+        if (first < 3) {
+            auto load_w2 = [&](const int64_t jc) -> float2 {
+                if (st_rd_f2) {
+                    return *reinterpret_cast<const float2 *>(args.conv_state + jc * args.state_sj + ch0);
+                }
+                const float * sp = args.conv_state + jc * args.state_sj + ch0 * args.state_sc;
+                return make_float2(sp[0 * args.state_sc], sp[1 * args.state_sc]);
+            };
+            if (first <= 0) win0 = load_w2(jc0);
+            if (first <= 1) win1 = load_w2(jc1);
+            win2 = load_w2(jc2);
+        }
+
+        for (int64_t k = 0; k < n_dst; ++k) {
+            const int64_t idx = first + k;
+            float2 val;
+            if (idx < 3) {
+                val = (idx == 0) ? win0 : (idx == 1 ? win1 : win2);
+            } else {
+                const float * xp = x_h + (idx - 3) * x_st;
+                val = x_f2_ok
+                    ? __ldg(reinterpret_cast<const float2 *>(xp))
+                    : make_float2(__ldg(xp + 0), __ldg(xp + 1));
+            }
+            if (st_wr_f2) {
+                *reinterpret_cast<float2 *>(args.conv_store + k * args.store_sj + ch0) = val;
+            } else {
+                float * dp = args.conv_store + k * args.store_sj + ch0 * args.store_sc;
+                dp[0 * args.store_sc] = val.x;
+                dp[1 * args.store_sc] = val.y;
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_gdn_mega_r3(
+        ggml_backend_cuda_context & ctx,
+        const ggml_cuda_gdn_mega_r3_args & args) {
+    GGML_ASSERT(args.H >= 1 && args.H <= GDN_POST_MAX_SLOTS);
+    GGML_ASSERT(args.n_tokens >= 1 && args.n_tokens <= 8);
+    GGML_ASSERT(args.conv_n_dst >= 1 && args.conv_n_dst <= 3 + args.n_tokens);
+    GGML_ASSERT(args.post.dst != nullptr && args.post.wg != nullptr && args.post.ssm_norm != nullptr);
+    GGML_ASSERT(((reinterpret_cast<uintptr_t>(args.gdn_state_in) |
+                  reinterpret_cast<uintptr_t>(args.gdn_state_out)) & 15u) == 0u);
+    GGML_ASSERT(ggml_cuda_info().devices[ctx.device].warp_size == 32);
+
+    ggml_cuda_a16_dst    a16_out = {};
+    ggml_cuda_fn_act_dst fn_out  = {};
+    if (args.post.dst_s1 >= args.H * 64) {
+        if (ggml_cuda_fn_act_producer_fuse_enabled()) {
+            ggml_cuda_fn_act_try_reserve(
+                    ctx, nullptr, args.post.dst, args.H * 64, args.n_tokens,
+                    args.post.dst_s1, fn_out.X, fn_out.xs);
+        } else {
+            ggml_cuda_a16_cache_try_reserve(
+                    ctx, nullptr, args.post.dst, args.H * 64, args.n_tokens,
+                    args.post.dst_s1, a16_out.aq, a16_out.ads);
+        }
+    }
+
+    const dim3 grid_dims((unsigned int) args.H, 1u, 16u);
+    const dim3 block_dims(32u, 4u, 1u);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    auto launch_mode = [&](auto replay_tag) {
+        constexpr bool REPLAY = decltype(replay_tag)::value;
+        if (fn_out.X != nullptr) {
+            ggml_cuda_kernel_launch(gated_delta_net_mega_r3_cuda<REPLAY, 2>, launch_params, args, a16_out, fn_out);
+        } else if (a16_out.aq != nullptr) {
+            ggml_cuda_kernel_launch(gated_delta_net_mega_r3_cuda<REPLAY, 1>, launch_params, args, a16_out, fn_out);
+        } else {
+            ggml_cuda_kernel_launch(gated_delta_net_mega_r3_cuda<REPLAY, 0>, launch_params, args, a16_out, fn_out);
+        }
+    };
+
+    if (args.has_replay) {
+        launch_mode(std::true_type{});
+    } else {
+        launch_mode(std::false_type{});
+    }
 }

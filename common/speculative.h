@@ -142,6 +142,40 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
+// SPMD TP=6 sharded MTP draft hooks (registered by llama-server when LLAMA_MTP_TP6=1).
+// Kept behind a callback table so libcommon has no link dependency on tools/server.
+struct common_speculative_spmd_h_tag {
+    uint64_t tgt_gen = 0; // 0 = inline/zero; >0 = target process generation id
+    int32_t  tgt_row = -1;
+    uint8_t  is_zero = 0; // 1 = all-zeros (warmup)
+};
+
+struct common_speculative_spmd_dft_hooks {
+    bool     (*step1)(llama_token tok, llama_pos pos, llama_seq_id seq_id,
+                      int32_t state_row, int32_t top_k, bool use_host_embd) = nullptr;
+    bool     (*process)(llama_context * ctx_dft, const common_batch & batch,
+                        const llama_token * tok_ids_for_host_embd,
+                        const common_speculative_spmd_h_tag * h_tags,
+                        int32_t top_k, uint32_t kv_hint,
+                        const float * taps3_rows) = nullptr;
+    void     (*mem_seq_rm)(llama_seq_id seq_id, llama_pos p0, llama_pos p1) = nullptr;
+    void     (*mem_clear)(bool data) = nullptr;
+    uint64_t (*get_tgt_gen)() = nullptr;
+};
+
+void common_speculative_set_spmd_dft_hooks(const common_speculative_spmd_dft_hooks * hooks);
+
+bool common_speculative_get_mtp_tp6_config(
+        const common_speculative * spec,
+        bool * out_dev_h_chain,
+        int32_t * out_top_k,
+        bool * out_host_embd,
+        bool * out_mtp_3tap = nullptr,
+        int32_t * out_tap0 = nullptr,
+        int32_t * out_tap1 = nullptr);
+
+void common_speculative_warm_dft(common_speculative * spec);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 

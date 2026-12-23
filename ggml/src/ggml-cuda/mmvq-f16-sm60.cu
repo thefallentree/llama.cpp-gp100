@@ -13,11 +13,16 @@
 
 #include "mmvq-f16-sm60.cuh"
 #include "common-reduce.cuh"
+#include "topk-moe.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <cfloat>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #define A16_QK     32 // elements per block
 #define A16_NWARPS  4
@@ -4700,6 +4705,779 @@ void ggml_cuda_mul_mat_vec_q5_0_a16_multi(
 #undef A16_Q5_MULTI_CASE
             default:
                 GGML_ABORT("unsupported width for the sm_60 multi Q5_0 mat-vec");
+        }
+    }
+    if (use_cache && any_dst_overlaps_src1) {
+        ctx.a16_cache_clear();
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ============================================================================
+// A3: Fused RMS_NORM(K=768) + MUL(w_norm) + MUL_MAT(Q5_0, [768, M]) for sm_60 (1 <= T <= 8).
+// Eliminates both FUSED_RMS_NORM_MUL and quantize_a16 launches on NemoChonk MoE latent_up
+// while keeping latent_up output intact so FUSED_ADD_HC_WRITE_READ[_DUAL] still fires 28/28x.
+// Env kill-switch: GGML_CUDA_FN_NORM768_LATENT_UP (default 1, 0 disables).
+// ============================================================================
+
+static bool a16_norm768_latent_up_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_FN_NORM768_LATENT_UP") == nullptr ||
+        atoi(getenv("GGML_CUDA_FN_NORM768_LATENT_UP")) != 0;
+    return enabled;
+}
+
+bool ggml_cuda_rms_norm_mul_mm_q5_0_a16_supported(
+        const ggml_tensor * x, const ggml_tensor * w_norm,
+        const ggml_tensor * w_mm, const ggml_tensor * dst, int cc, bool check_ptrs);
+
+void ggml_cuda_rms_norm_mul_mm_q5_0_a16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * w_norm,
+        float eps, const ggml_tensor * w_mm, ggml_tensor * dst);
+
+template <int ncols_dst>
+static __global__ void __launch_bounds__(192, (ncols_dst >= 5 ? 2 : 3))
+mul_mat_vec_q5_0_a16_norm768(
+        const void * __restrict__ vx,
+        const float * __restrict__ x,
+        const float * __restrict__ w_norm,
+        float * __restrict__ dst,
+        const float eps,
+        const int nrows,
+        const int stride_row_bytes,
+        const int stride_col_x,
+        const int stride_col_dst) {
+#if defined(FP16_AVAILABLE)
+    static_assert(A16_QK == QK5_0 && sizeof(block_q5_0) == 22, "unexpected block_q5_0 layout");
+    constexpr int NBLOCKS      = 24; // 768 / 32
+    constexpr int NWARPS       = 6;  // 192 threads = 768 / 4 float4s = 24 blocks * 8 lanes
+    constexpr int ROWS_PER_CTA = 24; // 6 warps * 4 groups of 8 lanes * 1 row/group
+
+    __shared__ __align__(16) half2 s_aq[ncols_dst][NBLOCKS * 16];
+    __shared__ half2               s_ads[ncols_dst][NBLOCKS];
+    __shared__ float               s_rms[ncols_dst][NWARPS];
+
+    const int tid  = (int) threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int ib_q = tid >> 3;
+    const int l_q  = tid & 7;
+    const unsigned int gmask = 0xFFu << (lane & ~7);
+
+    // Phase 1: RMS_NORM(768) + MUL(w_norm) + quantize_a16 into SMEM (all 192 threads 100% active).
+    const float4 wv = __ldg(((const float4 *) w_norm) + tid);
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        const float4 xv = __ldg(((const float4 *) (x + (size_t) j * (size_t) stride_col_x)) + tid);
+        float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+        ss = warp_reduce_sum<32>(ss);
+        if (lane == 0) {
+            s_rms[j][wid] = ss;
+        }
+        __syncthreads();
+
+        const float sum_sq = (s_rms[j][0] + s_rms[j][1]) +
+                             (s_rms[j][2] + s_rms[j][3]) +
+                             (s_rms[j][4] + s_rms[j][5]);
+        const float inv_rms = rsqrtf(sum_sq * (1.0f / 768.0f) + eps);
+        const float v0 = (xv.x * inv_rms) * wv.x;
+        const float v1 = (xv.y * inv_rms) * wv.y;
+        const float v2 = (xv.z * inv_rms) * wv.z;
+        const float v3 = (xv.w * inv_rms) * wv.w;
+        ggml_cuda_a16_quantize_reg4(v0, v1, v2, v3, s_aq[j], s_ads[j], ib_q, l_q, gmask);
+    }
+    __syncthreads();
+
+    // Phase 2: Q5_0 HFMA2 GEMV (8 lanes/row, 24 rows/CTA, 6 half-blocks/lane = exact 48 half-blocks).
+    const int grp = tid >> 3;
+    const int l   = tid & 7;
+    const int row = (int) blockIdx.x * ROWS_PER_CTA + grp;
+    if (row >= nrows) {
+        return;
+    }
+
+    const half2        magic = __float2half2_rn(1040.0f);
+    const char * const xr    = (const char *) vx + (size_t) row * (size_t) stride_row_bytes;
+
+    float sumf[ncols_dst];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = 0.0f;
+    }
+
+#pragma unroll 1
+    for (int step = 0; step < 6; ++step) {
+        const int t  = l + step * 8;
+        const int kb = t >> 1;
+        const int kh = t & 1;
+
+        half2 w[8];
+        const float d = a16_dequant_q5_halfblock(xr, kb, kh, magic, w);
+
+        const int aq_off = kb * (A16_QK / 2) + kh * 8;
+
+#pragma unroll
+        for (int j = 0; j + 1 < ncols_dst; j += 2) {
+            const int4 av00 = *((const int4 *) (s_aq[j + 0] + aq_off + 0));
+            const int4 av01 = *((const int4 *) (s_aq[j + 0] + aq_off + 4));
+            const half s0   = a16_dot_half8(w, av00, av01);
+
+            const int4 av10 = *((const int4 *) (s_aq[j + 1] + aq_off + 0));
+            const int4 av11 = *((const int4 *) (s_aq[j + 1] + aq_off + 4));
+            const half s1   = a16_dot_half8(w, av10, av11);
+
+            const half   yd0 = __low2half(s_ads[j + 0][kb]);
+            const half   yd1 = __low2half(s_ads[j + 1][kb]);
+            const float2 y2  = __half22float2(make_half2(yd0, yd1));
+            const float2 f2  = __half22float2(make_half2(s0, s1));
+            sumf[j + 0] += y2.x * (d * f2.x);
+            sumf[j + 1] += y2.y * (d * f2.y);
+        }
+        if constexpr ((ncols_dst & 1) != 0) {
+            constexpr int jt = ncols_dst - 1;
+            const int4  av0 = *((const int4 *) (s_aq[jt] + aq_off + 0));
+            const int4  av1 = *((const int4 *) (s_aq[jt] + aq_off + 4));
+            const half  s   = a16_dot_half8(w, av0, av1);
+            const float yd  = __half2float(__low2half(s_ads[jt][kb]));
+            sumf[jt] += yd * (d * __half2float(s));
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        float v = sumf[j];
+#pragma unroll
+        for (int s = 4; s > 0; s >>= 1) {
+            v += __shfl_xor_sync(gmask, v, s, 8);
+        }
+        if (l == 0) {
+            dst[(size_t) j * (size_t) stride_col_dst + row] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vx, x, w_norm, dst, eps, nrows, stride_row_bytes, stride_col_x, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+bool ggml_cuda_rms_norm_mul_mm_q5_0_a16_supported(
+        const ggml_tensor * x, const ggml_tensor * w_norm,
+        const ggml_tensor * w_mm, const ggml_tensor * dst, const int cc, const bool check_ptrs) {
+    if (!a16_norm768_latent_up_enabled()) {
+        return false;
+    }
+    static const bool q5_a16_enabled = getenv("GGML_CUDA_MMVQ_Q5_0_A16") == nullptr ||
+        atoi(getenv("GGML_CUDA_MMVQ_Q5_0_A16")) != 0;
+    if (!q5_a16_enabled) {
+        return false;
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {
+        return false;
+    }
+    if (x == nullptr || w_norm == nullptr || w_mm == nullptr || dst == nullptr) {
+        return false;
+    }
+    if (w_mm->type != GGML_TYPE_Q5_0 || x->type != GGML_TYPE_F32 ||
+            w_norm->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w_mm->buffer != nullptr &&
+            ggml_backend_buffer_get_usage(w_mm->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (x->ne[0] != 768 || w_norm->ne[0] != 768 || w_mm->ne[0] != 768) {
+        return false;
+    }
+    if (x->ne[1] < 1 || x->ne[1] > 8 || x->ne[2] != 1 || x->ne[3] != 1 ||
+            w_norm->ne[1] != 1 || w_norm->ne[2] != 1 || w_norm->ne[3] != 1 ||
+            w_mm->ne[2] != 1 || w_mm->ne[3] != 1 ||
+            dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (w_mm->ne[1] < 4 || (w_mm->ne[1] % 4) != 0 || w_mm->ne[1] > INT_MAX ||
+            dst->ne[0] != w_mm->ne[1] || dst->ne[1] != x->ne[1]) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_mm) || w_mm->nb[0] != sizeof(block_q5_0) ||
+            (w_mm->nb[1] % 4) != 0 || w_mm->nb[1] > (size_t) INT_MAX) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_norm) || w_norm->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || (x->nb[1] % 16) != 0 ||
+            x->nb[1] < 768 * sizeof(float) || (x->nb[1] / sizeof(float)) > (size_t) INT_MAX) {
+        return false;
+    }
+    if (!ggml_is_contiguous(dst) || dst->nb[0] != sizeof(float) ||
+            (dst->nb[1] % sizeof(float)) != 0 || (dst->nb[1] / sizeof(float)) > (size_t) INT_MAX) {
+        return false;
+    }
+    if (check_ptrs) {
+        if (w_mm->data == nullptr || x->data == nullptr || w_norm->data == nullptr || dst->data == nullptr) {
+            return false;
+        }
+        if (((uintptr_t) w_mm->data & 3u) != 0u ||
+                ((uintptr_t) x->data & 15u) != 0u ||
+                ((uintptr_t) w_norm->data & 15u) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_rms_norm_mul_mm_q5_0_a16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * w_norm,
+        const float eps, const ggml_tensor * w_mm, ggml_tensor * dst) {
+    GGML_ASSERT(w_mm->ne[0] == 768 && x->ne[0] == 768 && w_norm->ne[0] == 768);
+    GGML_ASSERT(((uintptr_t) w_mm->data & 3u) == 0u);
+    GGML_ASSERT(((uintptr_t) x->data & 15u) == 0u);
+    GGML_ASSERT(((uintptr_t) w_norm->data & 15u) == 0u);
+
+    const int nrows            = (int) w_mm->ne[1];
+    const int ne11             = (int) x->ne[1];
+    const int stride_row_bytes = (int) w_mm->nb[1];
+    const int stride_col_x     = (int) (x->nb[1] / sizeof(float));
+    const int stride_col_dst   = (int) (dst->nb[1] / sizeof(float));
+    const dim3 grid((unsigned int) ((nrows + 23) / 24), 1, 1);
+    const dim3 block(192, 1, 1);
+    cudaStream_t stream = ctx.stream();
+
+    switch (ne11) {
+#define A16_NORM768_CASE(N)                                                                       \
+        case N:                                                                                   \
+            mul_mat_vec_q5_0_a16_norm768<N><<<grid, block, 0, stream>>>(                          \
+                    w_mm->data, (const float *) x->data, (const float *) w_norm->data,            \
+                    (float *) dst->data, eps, nrows, stride_row_bytes, stride_col_x,              \
+                    stride_col_dst);                                                              \
+            break;
+        A16_NORM768_CASE(1) A16_NORM768_CASE(2) A16_NORM768_CASE(3) A16_NORM768_CASE(4)
+        A16_NORM768_CASE(5) A16_NORM768_CASE(6) A16_NORM768_CASE(7) A16_NORM768_CASE(8)
+#undef A16_NORM768_CASE
+        default:
+            GGML_ABORT("unsupported width for sm_60 fused norm768 Q5_0 mat-vec");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ============================================================================
+// A4: Fused Router+Latent Multi-MM + TopK-MoE (512 experts, 1 <= T <= 8) for sm_60.
+// seg0 = router [K, 512] (CTAs 0..127), seg1 = latent_down [K, M1] (CTAs 128..).
+// The last-arriving router CTA resets the self-resetting device counter and runs
+// topk_moe_512 in a single warp reading logits via __ldcg (L2-coherent on sm_60)
+// while seg1 CTAs continue executing on the remaining SMs.
+// Env toggle: GGML_CUDA_FN_ROUTER_TOPK (default 0, 1 enables).
+// ============================================================================
+
+static bool a16_router_topk_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_FN_ROUTER_TOPK") != nullptr &&
+        atoi(getenv("GGML_CUDA_FN_ROUTER_TOPK")) != 0;
+    return enabled;
+}
+
+struct a16_router_topk_counter_entry {
+    cudaStream_t stream = nullptr;
+    uint32_t *   d_cnt  = nullptr;
+};
+
+static std::mutex g_router_topk_cnt_mu;
+static std::vector<a16_router_topk_counter_entry> g_router_topk_cnt[GGML_CUDA_MAX_DEVICES];
+
+static uint32_t * a16_router_topk_get_counter(const int device, cudaStream_t stream, const bool allow_alloc) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_router_topk_cnt_mu);
+        for (const auto & e : g_router_topk_cnt[device]) {
+            if (e.stream == stream) {
+                return e.d_cnt;
+            }
+        }
+    }
+    if (!allow_alloc) {
+        return nullptr;
+    }
+    if (stream != nullptr) {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        if (cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_router_topk_cnt_mu);
+    for (const auto & e : g_router_topk_cnt[device]) {
+        if (e.stream == stream) {
+            return e.d_cnt;
+        }
+    }
+    int prev_dev = -1;
+    (void) cudaGetDevice(&prev_dev);
+    if (cudaSetDevice(device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+        return nullptr;
+    }
+    uint32_t * d_cnt = nullptr;
+    if (cudaMalloc(&d_cnt, 64) != cudaSuccess || d_cnt == nullptr) {
+        (void) cudaGetLastError();
+        if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+        return nullptr;
+    }
+    cudaError_t err = (stream != nullptr)
+        ? cudaMemsetAsync(d_cnt, 0, 64, stream)
+        : cudaMemset(d_cnt, 0, 64);
+    if (err == cudaSuccess && stream != nullptr) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        (void) cudaFree(d_cnt);
+        if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+        return nullptr;
+    }
+    g_router_topk_cnt[device].push_back({ stream, d_cnt });
+    if (prev_dev >= 0 && prev_dev != device) {
+        (void) cudaSetDevice(prev_dev);
+    }
+    return d_cnt;
+}
+
+void ggml_cuda_router_topk_ensure_counter(int device, cudaStream_t stream);
+bool ggml_cuda_mul_mat_vec_q5_0_a16_multi_router_topk_supported(
+        const ggml_tensor * router_mm, const ggml_tensor * latent_mm,
+        const ggml_tensor * weights, const ggml_tensor * ids, const ggml_tensor * bias,
+        const ggml_cuda_topk_moe_args & topk_args, int cc);
+void ggml_cuda_mul_mat_vec_q5_0_a16_multi_router_topk(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * router_mm, ggml_tensor * latent_mm,
+        ggml_tensor * weights, ggml_tensor * ids,
+        const ggml_tensor * denom, const ggml_tensor * scale, const ggml_tensor * bias,
+        const ggml_cuda_topk_moe_args & topk_args);
+
+void ggml_cuda_router_topk_ensure_counter(const int device, cudaStream_t stream) {
+    if (!a16_router_topk_enabled()) {
+        return;
+    }
+    (void) a16_router_topk_get_counter(device, stream, /*allow_alloc =*/ true);
+}
+
+struct a16_router_topk_cfg {
+    const float * bias;
+    float *       weights;
+    int32_t *     ids;
+    uint32_t *    d_counter;
+    int           n_router_ctas;
+    int           n_expert_used;
+    float         clamp_val;
+    float         norm_bias;
+    float         scale_val;
+    uint8_t       gating_mode; // 0 = softmax, 1 = sigmoid, 2 = sqrt_softplus
+    uint8_t       with_norm;
+};
+
+static __device__ __forceinline__ void a16_topk_moe_512_1w_epilogue(
+        const float * __restrict__ logits,
+        float * __restrict__ s_wt,
+        const a16_router_topk_cfg & cfg,
+        const int ncols_dst,
+        const int lane) {
+    constexpr int N_EXP = 512;
+    constexpr int EPT   = 16; // 512 / 32
+
+    for (int row = 0; row < ncols_dst; ++row) {
+        const float * logits_row = logits + (size_t) row * N_EXP;
+        float sel[EPT];
+
+        if (cfg.gating_mode == 1) {
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const int e = i * 32 + lane;
+                float v = __ldcg(logits_row + e);
+                v = 1.0f / (1.0f + expf(-v));
+                if (__isnanf(v)) {
+                    v = -FLT_MAX;
+                }
+                s_wt[e] = v;
+                sel[i]  = v;
+            }
+        } else if (cfg.gating_mode == 2) {
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const int e = i * 32 + lane;
+                float v = __ldcg(logits_row + e);
+                v = sqrtf(v > 20.0f ? v : log1pf(expf(v)));
+                if (__isnanf(v)) {
+                    v = -FLT_MAX;
+                }
+                s_wt[e] = v;
+                sel[i]  = v;
+            }
+        } else {
+            float max_v = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const int e = i * 32 + lane;
+                const float v = __ldcg(logits_row + e);
+                sel[i] = v;
+                max_v = fmaxf(max_v, v);
+            }
+            max_v = warp_reduce_max<32>(max_v);
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const float v = expf(sel[i] - max_v);
+                sel[i] = v;
+                sum += v;
+            }
+            sum = warp_reduce_sum<32>(sum);
+            const float inv_sum = 1.0f / sum;
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const int e = i * 32 + lane;
+                float v = sel[i] * inv_sum;
+                if (__isnanf(v)) {
+                    v = -FLT_MAX;
+                }
+                s_wt[e] = v;
+                sel[i]  = v;
+            }
+        }
+
+        if (cfg.bias != nullptr) {
+#pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                const int e = i * 32 + lane;
+                float s = sel[i] + __ldg(cfg.bias + e);
+                if (__isnanf(s)) {
+                    s = -FLT_MAX;
+                }
+                sel[i] = s;
+            }
+        }
+
+        __syncwarp();
+
+        float *   weights_row = cfg.weights + (size_t) row * cfg.n_expert_used;
+        int32_t * ids_row     = cfg.ids     + (size_t) row * N_EXP;
+        float out_w  = 0.0f;
+        float wt_sum = 0.0f;
+
+        for (int k = 0; k < cfg.n_expert_used; ++k) {
+            float max_s = sel[0];
+            int   max_e = lane;
+#pragma unroll
+            for (int i = 1; i < EPT; ++i) {
+                if (sel[i] > max_s) {
+                    max_s = sel[i];
+                    max_e = i * 32 + lane;
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                const float os = __shfl_xor_sync(0xFFFFFFFFu, max_s, mask, 32);
+                const int   oe = __shfl_xor_sync(0xFFFFFFFFu, max_e, mask, 32);
+                if (os > max_s || (os == max_s && oe < max_e)) {
+                    max_s = os;
+                    max_e = oe;
+                }
+            }
+
+            if ((max_e & 31) == lane) {
+                const int slot = max_e >> 5;
+#pragma unroll
+                for (int i = 0; i < EPT; ++i) {
+                    if (i == slot) {
+                        sel[i] = -INFINITY;
+                    }
+                }
+                ids_row[k] = max_e;
+                if (cfg.with_norm) {
+                    wt_sum += s_wt[max_e];
+                }
+            }
+            if (k == lane) {
+                out_w = s_wt[max_e];
+            }
+        }
+
+        if (cfg.with_norm) {
+            wt_sum = warp_reduce_sum<32>(wt_sum);
+            wt_sum = fmaxf(wt_sum, cfg.clamp_val) + cfg.norm_bias;
+            out_w *= (1.0f / wt_sum);
+        }
+
+        if (lane < cfg.n_expert_used) {
+            weights_row[lane] = out_w * cfg.scale_val;
+        }
+        __syncwarp();
+    }
+}
+
+template <int ncols_dst, int nwarps, int nrows_block = 4>
+static __global__ void __launch_bounds__(WARP_SIZE * nwarps,
+        (ncols_dst >= 5 ? 2 : 4) * (A16_NWARPS / nwarps))
+mul_mat_vec_q5_0_a16_multi_router_topk(
+        const a16_q5_multi_args args,
+        const half2 * __restrict__ aq,
+        const half2 * __restrict__ ads,
+        const int nblocks,
+        const int stride_col_aq,
+        const int stride_col_ads,
+        const a16_router_topk_cfg topk_cfg) {
+#if defined(FP16_AVAILABLE)
+    static_assert(A16_QK == QK5_0 && sizeof(block_q5_0) == 22, "unexpected block_q5_0 layout");
+    const int  g_row0    = (int) blockIdx.x * nrows_block;
+    const int  tid       = (int) threadIdx.x + (int) threadIdx.y * WARP_SIZE;
+    const int  nthreads  = WARP_SIZE * nwarps;
+    const bool is_router = ((int) blockIdx.x < topk_cfg.n_router_ctas);
+
+    const void * vx               = is_router ? args.vx[0]         : args.vx[1];
+    float *      dst              = is_router ? args.dst[0]        : args.dst[1];
+    const int    row0             = is_router ? g_row0             : (g_row0 - args.row_off[1]);
+    const int    stride_row_bytes = is_router ? args.stride_row[0] : args.stride_row[1];
+    const int    stride_col_dst   = is_router ? args.stride_dst[0] : args.stride_dst[1];
+    const bool   seg_is_f16       = (is_router ? args.is_f16[0]    : args.is_f16[1]) != 0;
+
+    float sumf[ncols_dst][nrows_block];
+    const char * const xbase = (const char *) vx + (size_t) row0 * (size_t) stride_row_bytes;
+
+    if (seg_is_f16) {
+        a16_multi_k_loop<true, ncols_dst, nwarps, nrows_block>(
+            xbase, stride_row_bytes, aq, ads, nblocks, stride_col_aq, stride_col_ads, tid, nthreads, sumf);
+    } else {
+        a16_multi_k_loop<false, ncols_dst, nwarps, nrows_block>(
+            xbase, stride_row_bytes, aq, ads, nblocks, stride_col_aq, stride_col_ads, tid, nthreads, sumf);
+    }
+
+    __shared__ union {
+        float tmp[nwarps][ncols_dst][nrows_block];
+        float wt[512];
+    } s_smem;
+
+    if constexpr (nwarps == 1) {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < nrows_block; ++i) {
+                const float v = warp_reduce_sum(sumf[j][i]);
+                if (threadIdx.x == (unsigned int) i) {
+                    dst[(size_t) j * (size_t) stride_col_dst + row0 + i] = v;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < nrows_block; ++i) {
+                const float v = warp_reduce_sum(sumf[j][i]);
+                if (threadIdx.x == 0) {
+                    s_smem.tmp[threadIdx.y][j][i] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y != 0) {
+            return;
+        }
+#pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+            for (int i = 0; i < nrows_block; ++i) {
+                if (threadIdx.x == (unsigned int) i) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < nwarps; ++w) {
+                        acc += s_smem.tmp[w][j][i];
+                    }
+                    dst[(size_t) j * (size_t) stride_col_dst + row0 + i] = acc;
+                }
+            }
+        }
+    }
+
+    if (is_router) {
+        // Every lane that wrote logits (lanes 0..3) flushes stores to L2 before lane 0 increments d_counter.
+        __threadfence();
+        __syncwarp();
+        int is_last = 0;
+        if (threadIdx.x == 0) {
+            const uint32_t old = atomicAdd(topk_cfg.d_counter, 1u);
+            if (old == (uint32_t) (topk_cfg.n_router_ctas - 1)) {
+                atomicExch(topk_cfg.d_counter, 0u);
+                is_last = 1;
+            }
+        }
+        is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+        if (is_last) {
+            a16_topk_moe_512_1w_epilogue(args.dst[0], s_smem.wt, topk_cfg, ncols_dst, (int) threadIdx.x);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(args, aq, ads, nblocks, stride_col_aq, stride_col_ads, topk_cfg);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+bool ggml_cuda_mul_mat_vec_q5_0_a16_multi_router_topk_supported(
+        const ggml_tensor * router_mm, const ggml_tensor * latent_mm,
+        const ggml_tensor * weights, const ggml_tensor * ids, const ggml_tensor * bias,
+        const ggml_cuda_topk_moe_args & topk_args, const int cc) {
+    if (!a16_router_topk_enabled()) {
+        return false;
+    }
+    if (router_mm == nullptr || latent_mm == nullptr || weights == nullptr || ids == nullptr) {
+        return false;
+    }
+    if (topk_args.delayed_softmax || topk_args.n_groups != 0) {
+        return false;
+    }
+    if (router_mm->ne[0] != 512 || router_mm->ne[1] < 1 || router_mm->ne[1] > 8) {
+        return false;
+    }
+    if (weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+            weights->ne[1] < 1 || weights->ne[1] > 32 ||
+            ids->nb[1] / sizeof(int32_t) != 512) {
+        return false;
+    }
+    if (bias != nullptr && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || bias->ne[0] != 512)) {
+        return false;
+    }
+    const ggml_tensor * w0 = router_mm->src[0];
+    const ggml_tensor * w1 = latent_mm->src[0];
+    if (w0 == nullptr || w1 == nullptr) {
+        return false;
+    }
+    if ((w0->type != GGML_TYPE_F16 && w0->type != GGML_TYPE_Q5_0) ||
+            (w1->type != GGML_TYPE_F16 && w1->type != GGML_TYPE_Q5_0)) {
+        return false;
+    }
+    if (router_mm->nb[1] / sizeof(float) != 512) {
+        return false;
+    }
+    const ggml_tensor * mms[2] = { router_mm, latent_mm };
+    return ggml_cuda_mul_mat_vec_q5_0_a16_multi_supported(mms, 2, cc);
+}
+
+void ggml_cuda_mul_mat_vec_q5_0_a16_multi_router_topk(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * router_mm, ggml_tensor * latent_mm,
+        ggml_tensor * weights, ggml_tensor * ids,
+        const ggml_tensor * denom, const ggml_tensor * scale, const ggml_tensor * bias,
+        const ggml_cuda_topk_moe_args & topk_args) {
+    cudaStream_t stream = ctx.stream();
+    uint32_t * d_cnt = a16_router_topk_get_counter(ctx.device, stream, /*allow_alloc =*/ true);
+    if (d_cnt == nullptr) {
+        ggml_tensor * mms[2] = { router_mm, latent_mm };
+        ggml_cuda_mul_mat_vec_q5_0_a16_multi(ctx, mms, 2);
+        ggml_cuda_op_topk_moe(ctx, router_mm, weights, ids, denom, scale, bias, topk_args);
+        return;
+    }
+
+    const ggml_tensor * src1 = router_mm->src[1];
+    const int64_t ne00    = src1->ne[0];
+    const int64_t ne11    = src1->ne[1];
+    const int     nblocks = (int) (ne00 / A16_QK);
+
+    ggml_tensor * mms[2] = { router_mm, latent_mm };
+    a16_q5_multi_args args = {};
+    args.k = 2;
+    int sum_M = 0;
+    const size_t    src1_bytes = (size_t) (ne11 - 1) * src1->nb[1] + (size_t) ne00 * sizeof(float);
+    const uintptr_t s0 = reinterpret_cast<uintptr_t>(src1->data);
+    const uintptr_t s1 = s0 + src1_bytes;
+    bool any_dst_overlaps_src1 = false;
+    for (int idx = 0; idx < 2; ++idx) {
+        const ggml_tensor * w = mms[idx]->src[0];
+        ggml_tensor *       d = mms[idx];
+        const bool seg_f16 = (w->type == GGML_TYPE_F16);
+        GGML_ASSERT(((uintptr_t) w->data) % (seg_f16 ? 16 : 4) == 0);
+        args.vx[idx]         = w->data;
+        args.dst[idx]        = (float *) d->data;
+        args.row_off[idx]    = sum_M;
+        args.stride_row[idx] = (int) w->nb[1];
+        args.stride_dst[idx] = (int) (d->nb[1] / ggml_type_size(d->type));
+        args.is_f16[idx]     = seg_f16 ? 1u : 0u;
+        sum_M += (int) w->ne[1];
+
+        const uintptr_t d0 = reinterpret_cast<uintptr_t>(d->data);
+        const uintptr_t d1 = d0 + ggml_nbytes(d);
+        if (d0 < s1 && s0 < d1) {
+            any_dst_overlaps_src1 = true;
+        }
+    }
+    GGML_ASSERT(args.row_off[1] == 512 && args.stride_dst[0] == 512);
+    GGML_ASSERT(sum_M > 512 && (sum_M % 4) == 0);
+
+    ggml_cuda_pool_alloc<half2> aq_scoped (ctx.pool());
+    ggml_cuda_pool_alloc<half2> ads_scoped(ctx.pool());
+    const half2 * aq  = nullptr;
+    const half2 * ads = nullptr;
+    bool use_cache = false;
+    bool dst0_overlaps_src1 = false;
+    a16_prepare_activations(ctx, src1, router_mm, aq_scoped, ads_scoped, aq, ads, use_cache, dst0_overlaps_src1);
+    any_dst_overlaps_src1 |= dst0_overlaps_src1;
+
+    float clamp_val = -INFINITY;
+    float norm_bias = 0.0f;
+    if (denom != nullptr) {
+        if (denom->op == GGML_OP_SCALE) {
+            norm_bias = ggml_get_op_params_f32(denom, 1);
+        } else {
+            clamp_val = ggml_get_op_params_f32(denom, 0);
+        }
+    }
+
+    a16_router_topk_cfg topk_cfg = {};
+    topk_cfg.bias          = bias ? (const float *) bias->data : nullptr;
+    topk_cfg.weights       = (float *) weights->data;
+    topk_cfg.ids           = (int32_t *) ids->data;
+    topk_cfg.d_counter     = d_cnt;
+    topk_cfg.n_router_ctas = 512 / 4; // 128 CTAs for seg0 (nrows_block=4)
+    topk_cfg.n_expert_used = (int) weights->ne[1];
+    topk_cfg.clamp_val     = clamp_val;
+    topk_cfg.norm_bias     = norm_bias;
+    topk_cfg.scale_val     = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    topk_cfg.gating_mode   = topk_args.sigmoid ? 1u : (topk_args.sqrt_softplus ? 2u : 0u);
+    topk_cfg.with_norm     = denom != nullptr ? 1u : 0u;
+
+    const int  stride_col_aq  = nblocks * (A16_QK / 2);
+    const int  stride_col_ads = nblocks;
+    const dim3 grid((unsigned int) (sum_M / 4), 1, 1);
+
+    if (a16_multi_nw1_enabled() && ne11 <= 4 && (sum_M / 4) >= 112) {
+        const dim3 block(WARP_SIZE, 1, 1);
+        switch ((int) ne11) {
+#define A16_RTOPK_NW1_CASE(N)                                                                     \
+            case N:                                                                               \
+                mul_mat_vec_q5_0_a16_multi_router_topk<N, 1, 4><<<grid, block, 0, stream>>>(      \
+                        args, aq, ads, nblocks, stride_col_aq, stride_col_ads, topk_cfg);         \
+                break;
+            A16_RTOPK_NW1_CASE(1) A16_RTOPK_NW1_CASE(2)
+            A16_RTOPK_NW1_CASE(3) A16_RTOPK_NW1_CASE(4)
+#undef A16_RTOPK_NW1_CASE
+            default:
+                GGML_ABORT("unsupported width for sm_60 router+topk nw1 mat-vec");
+        }
+    } else {
+        const dim3 block(WARP_SIZE, 2, 1);
+        switch ((int) ne11) {
+#define A16_RTOPK_NW2_CASE(N)                                                                     \
+            case N:                                                                               \
+                mul_mat_vec_q5_0_a16_multi_router_topk<N, 2, 4><<<grid, block, 0, stream>>>(      \
+                        args, aq, ads, nblocks, stride_col_aq, stride_col_ads, topk_cfg);         \
+                break;
+            A16_RTOPK_NW2_CASE(1) A16_RTOPK_NW2_CASE(2) A16_RTOPK_NW2_CASE(3) A16_RTOPK_NW2_CASE(4)
+            A16_RTOPK_NW2_CASE(5) A16_RTOPK_NW2_CASE(6) A16_RTOPK_NW2_CASE(7) A16_RTOPK_NW2_CASE(8)
+#undef A16_RTOPK_NW2_CASE
+            default:
+                GGML_ABORT("unsupported width for sm_60 router+topk nw2 mat-vec");
         }
     }
     if (use_cache && any_dst_overlaps_src1) {

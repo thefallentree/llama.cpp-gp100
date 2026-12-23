@@ -1655,13 +1655,19 @@ private:
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
-        const bool spmd_worker = spmd_is_worker_env();
-        const bool has_mmproj = !spmd_worker && !params.mmproj.path.empty();
-        const bool has_draft = !spmd_worker && params.speculative.has_dft();
-        const bool spec_mtp = !spmd_worker && std::find(params_base.speculative.types.begin(),
+        const bool spmd_worker        = spmd_is_worker_env();
+        const bool spmd_mtp_tp6       = spmd_mtp_tp6_env();
+        const bool has_draft_mtp_type = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool worker_has_mtp     = spmd_worker && spmd_mtp_tp6 && params.speculative.has_dft() && has_draft_mtp_type;
+        if (spmd_worker && spmd_mtp_tp6 && !worker_has_mtp) {
+            SRV_WRN("%s", "LLAMA_MTP_TP6=1 set on SPMD worker without -md / draft-mtp; TP=6 draft model NOT loaded\n");
+        }
+        const bool has_mmproj = !spmd_worker && !params.mmproj.path.empty();
+        const bool has_draft  = (!spmd_worker || worker_has_mtp) && params.speculative.has_dft();
+        const bool spec_mtp   = (!spmd_worker || worker_has_mtp) && has_draft_mtp_type;
+        const bool has_spec   = has_draft || spec_mtp;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -2011,8 +2017,8 @@ private:
             slots.emplace_back();
         }
 
-        // try speculative decoding
-        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+        // try speculative decoding (SPMD workers keep ctx_dft for lockstep execution without local samplers)
+        if (!spmd_worker && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
@@ -2024,11 +2030,29 @@ private:
         }
 
         if (ctx_dft) {
-            ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+            if (spmd_mtp_tp6 && spec_mtp) {
+                // Avoid calling llama_process(ctx_dft) before SPMD workers enter spmd_serve().
+                ctx_dft_seq_rm_type = llama_n_rs_seq(ctx_dft) > 0
+                    ? COMMON_CONTEXT_SEQ_RM_TYPE_RS
+                    : COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+            } else {
+                ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+            }
         }
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+            if (spmd_is_leader_env() && spmd_mtp_tp6 && spec_mtp && ctx_dft != nullptr) {
+                common_speculative_spmd_dft_hooks hooks{};
+                hooks.step1       = spmd_leader_dft_step1;
+                hooks.process     = spmd_leader_dft_process;
+                hooks.mem_seq_rm  = spmd_leader_dft_mem_seq_rm;
+                hooks.mem_clear   = spmd_leader_dft_mem_clear;
+                hooks.get_tgt_gen = spmd_leader_get_tgt_gen;
+                common_speculative_set_spmd_dft_hooks(&hooks);
+            }
+        } else if (worker_has_mtp && ctx_dft != nullptr) {
+            SRV_INF("%s", "SPMD worker loaded TP=6 MTP draft context\n");
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -3890,6 +3914,9 @@ private:
             common_speculative_catchup_join(spec.get());
             const bool ok = checkpoints.back().load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (spmd_mtp_tp6_env()) {
+                spmd_leader_dft_mem_seq_rm(slot.id, -1, -1);
+            }
             if (!ok) {
                 SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 for (auto & cur : checkpoints) {
@@ -3946,6 +3973,9 @@ private:
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+            if (spmd_mtp_tp6_env()) {
+                spmd_leader_dft_mem_seq_rm(slot.id, -1, -1);
+            }
         }
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
@@ -3973,6 +4003,9 @@ private:
                 llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
                 if (ctx_dft != nullptr) {
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    if (spmd_mtp_tp6_env()) {
+                        spmd_leader_dft_mem_seq_rm(slot.id, -1, -1);
+                    }
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 return n_read;
@@ -5388,8 +5421,13 @@ private:
                 }
 
                 const int64_t t_rm0 = spmd_prof ? ggml_time_us() : 0;
+                const bool need_spmd_dft_rm = spmd_mtp_tp6_env() &&
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_dft), slot.id) > ckpt.pos_max;
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                }
+                if (need_spmd_dft_rm) {
+                    spmd_leader_dft_mem_seq_rm(slot.id, ckpt.pos_max + 1, -1);
                 }
                 if (spmd_prof) {
                     spmd_prof_cyc_seq_rm_us += ggml_time_us() - t_rm0;
@@ -7267,7 +7305,7 @@ static void spmd_prefill_warmup(llama_context * ctx_tgt) {
             __func__, chunks_done, n_tok, (ggml_time_us() - t0) / 1000.0);
 }
 
-static void spmd_warm_buckets(llama_context * ctx_tgt, llama_context * ctx_dft, const common_speculative * spec) {
+static void spmd_warm_buckets(llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec) {
     static const bool enabled = []() {
         const char * env = getenv("LLAMA_MTP_WARM_BUCKETS");
         return env != nullptr && atoi(env) != 0;
@@ -7433,6 +7471,10 @@ static void spmd_warm_buckets(llama_context * ctx_tgt, llama_context * ctx_dft, 
     }
 
     if (warm_dft && ctx_dft != nullptr) {
+        if (spmd_mtp_tp6_env() && spec != nullptr) {
+            common_speculative_warm_dft(spec);
+            return;
+        }
         llama_memory_t mem_dft = llama_get_memory(ctx_dft);
         const llama_model * model_dft = llama_get_model(ctx_dft);
         const int32_t n_embd_dft = model_dft != nullptr ? llama_model_n_embd_nextn(model_dft) : 0;
@@ -7512,11 +7554,27 @@ static void spmd_warm_buckets(llama_context * ctx_tgt, llama_context * ctx_dft, 
 
 void server_context::start_loop() {
     if (spmd_is_worker_env()) {
-        spmd_serve(impl->ctx_tgt, &impl->pp_stop);
+        spmd_serve(impl->ctx_tgt, &impl->pp_stop, impl->ctx_dft);
         return;
     }
     if (spmd_is_leader_env()) {
         spmd_leader_set_active(true);
+        if (spmd_mtp_tp6_env() && impl->spec && impl->ctx_dft && impl->model_dft) {
+            bool    dev_h_chain = false;
+            int32_t top_k       = 0;
+            bool    host_embd   = false;
+            bool    mtp_3tap    = false;
+            int32_t tap0        = -1;
+            int32_t tap1        = -1;
+            if (common_speculative_get_mtp_tp6_config(
+                    impl->spec.get(), &dev_h_chain, &top_k, &host_embd, &mtp_3tap, &tap0, &tap1)) {
+                const int32_t n_embd = llama_model_n_embd_nextn(impl->model_dft);
+                if (!spmd_leader_dft_configure(dev_h_chain, top_k, host_embd, n_embd, mtp_3tap, tap0, tap1)) {
+                    SRV_ERR("%s: spmd_leader_dft_configure failed; terminating leader\n", __func__);
+                    std::_Exit(1);
+                }
+            }
+        }
         spmd_prefill_warmup(impl->ctx_tgt);
         spmd_warm_buckets(impl->ctx_tgt, impl->ctx_dft, impl->spec.get());
     }
@@ -7535,6 +7593,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->pp_stop.store(true, std::memory_order_relaxed);
+    common_speculative_set_spmd_dft_hooks(nullptr);
     spmd_leader_shutdown();
     if (impl->pp_head) {
         pp_head_disconnect(*impl->pp_head);

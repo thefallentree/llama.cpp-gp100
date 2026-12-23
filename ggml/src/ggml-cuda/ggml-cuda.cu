@@ -2373,43 +2373,15 @@ struct ggml_backend_cuda_comm_context {
     bool                        k3_p2p_idx_inited  = false;
     bool                        k3_p2p_idx_ok      = false;
 
-    // Persistent GPU1 worker thread for parallel cudaGraphLaunch, cudaGraphInstantiate & eager eval.
+    // Shared process-wide persistent GPU1 worker thread is managed via k3_par_singleton()
+    // so ctx_tgt and ctx_dft never fight on GGML_CUDA_K3_PAR_CPU.
     enum k3_par_job : int {
         K3_PAR_NONE              = 0,
         K3_PAR_GRAPH_LAUNCH      = 1,
         K3_PAR_EAGER_EVAL        = 2,
         K3_PAR_GRAPH_INSTANTIATE = 3,
     };
-    std::thread                 par_thr;
-    std::mutex                  par_mu;
-    std::condition_variable     par_cv;
-    std::atomic<uint64_t>       par_req_seq{0};
-    std::atomic<uint64_t>       par_done_seq{0};
-    std::atomic<bool>           par_stop{false};
-    std::atomic<bool>           par_sleeping{false};
-    bool                        par_started = false;
-    k3_par_job                  par_job     = K3_PAR_NONE;
-    cudaGraph_t                 par_graph1  = nullptr;
-    cudaGraphExec_t             par_exec1   = nullptr;
-    cudaStream_t                par_stream1 = nullptr;
-    ggml_backend_cuda_context * par_ctx1    = nullptr;
-    ggml_cgraph *               par_cg1     = nullptr;
-    cudaError_t                 par_err1    = cudaSuccess;
-
-    void par_stop_worker() {
-        if (!par_started) {
-            return;
-        }
-        par_stop.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lock(par_mu);
-            par_cv.notify_all();
-        }
-        if (par_thr.joinable()) {
-            par_thr.join();
-        }
-        par_started = false;
-    }
+    bool                        par_registered = false;
 
     // Number of ranks in the communicator when each rank is a separate process. Zero unless
     // comm_init_rank created this context.
@@ -2458,8 +2430,12 @@ struct ggml_backend_cuda_comm_context {
 
     ~ggml_backend_cuda_comm_context() {
         launcher.reset(); // the last context stops the thread
-        par_stop_worker();
         int prev_dev = -1;
+        if (par_registered) {
+            extern void ggml_cuda_k3_par_unregister();
+            ggml_cuda_k3_par_unregister();
+            par_registered = false;
+        }
         (void) cudaGetDevice(&prev_dev);
         for (int s = 0; s < 2; ++s) {
             if (k3_sg_ar_dev[s] >= 0 &&
@@ -4995,12 +4971,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         } else if ((first->op == GGML_OP_MUL_MAT || first->op == GGML_OP_MUL_MAT_ID) &&
                    (last->op == GGML_OP_ADD || last->op == GGML_OP_ADD_ID)) {
             tag = (first->op == GGML_OP_MUL_MAT_ID) ? "FUSED_MMID_ADD" : "FUSED_MM_ADD";
+        } else if (has_ssm_conv && has_gdn && last->op == GGML_OP_MUL) {
+            tag = "FUSED_GDN_MEGA_R3";
         } else if (first->op == GGML_OP_CONCAT && has_ssm_conv) {
             tag = "FUSED_SSM_CONV_STATE";
         } else if (first->op == GGML_OP_CONCAT && last->op == GGML_OP_CONCAT) {
             tag = "FUSED_CONCAT3";
         } else if (first->op == GGML_OP_GET_ROWS && has_ssm_conv) {
             tag = "FUSED_SSM_CONV_HIST";
+        } else if (first->op == GGML_OP_RMS_NORM && last->op == GGML_OP_MUL_MAT) {
+            tag = "FUSED_NORM768_LATENT_UP";
+        } else if (first->op == GGML_OP_MUL_MAT && has_argsort) {
+            tag = "FUSED_ROUTER_LATENT_TOPK";
         } else if (first->op == GGML_OP_RMS_NORM && has_gdn) {
             tag = "FUSED_GDN_PROLOGUE";
         } else if (first->op == GGML_OP_GATED_DELTA_NET) {
@@ -7932,7 +7914,59 @@ static inline void k3_cpu_pause() {
 #endif
 }
 
-static void k3_par_worker_main(ggml_backend_cuda_comm_context * comm_ctx) {
+struct k3_par_singleton {
+    enum job_kind : int {
+        NONE              = 0,
+        GRAPH_LAUNCH      = 1,
+        EAGER_EVAL        = 2,
+        GRAPH_INSTANTIATE = 3,
+    };
+    std::mutex                  submit_mu;
+    std::mutex                  lifecycle_mu;
+    int                         ref_count   = 0;
+    std::thread                 thr;
+    std::mutex                  mu;
+    std::condition_variable     cv;
+    std::atomic<uint64_t>       req_seq{0};
+    std::atomic<uint64_t>       done_seq{0};
+    std::atomic<bool>           stop{false};
+    std::atomic<bool>           sleeping{false};
+    bool                        started     = false;
+    job_kind                    job         = NONE;
+    cudaGraph_t                 graph1      = nullptr;
+    cudaGraphExec_t             exec1       = nullptr;
+    cudaStream_t                stream1     = nullptr;
+    ggml_backend_cuda_context * ctx1        = nullptr;
+    ggml_cgraph *               cg1         = nullptr;
+    cudaError_t                 err1        = cudaSuccess;
+
+    void stop_worker_locked() {
+        if (!started) {
+            return;
+        }
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            cv.notify_all();
+        }
+        if (thr.joinable()) {
+            thr.join();
+        }
+        started = false;
+    }
+
+    ~k3_par_singleton() {
+        std::lock_guard<std::mutex> lock(lifecycle_mu);
+        stop_worker_locked();
+    }
+};
+
+static k3_par_singleton & k3_par_get() {
+    static k3_par_singleton inst;
+    return inst;
+}
+
+static void k3_par_worker_main(k3_par_singleton * p) {
 #if defined(__linux__)
     static const int par_cpu = getenv("GGML_CUDA_K3_PAR_CPU") != nullptr ? atoi(getenv("GGML_CUDA_K3_PAR_CPU")) : 55;
     if (par_cpu >= 0) {
@@ -7945,66 +7979,132 @@ static void k3_par_worker_main(ggml_backend_cuda_comm_context * comm_ctx) {
     uint64_t seen = 0;
     int spins = 0;
     constexpr int MAX_SPINS = 2000000;
-    while (!comm_ctx->par_stop.load(std::memory_order_relaxed)) {
-        const uint64_t req = comm_ctx->par_req_seq.load(std::memory_order_acquire);
+    while (!p->stop.load(std::memory_order_relaxed)) {
+        const uint64_t req = p->req_seq.load(std::memory_order_acquire);
         if (req == seen) {
             if (++spins < MAX_SPINS) {
                 k3_cpu_pause();
                 continue;
             }
-            comm_ctx->par_sleeping.store(true, std::memory_order_release);
-            if (comm_ctx->par_req_seq.load(std::memory_order_acquire) == seen &&
-                    !comm_ctx->par_stop.load(std::memory_order_relaxed)) {
-                std::unique_lock<std::mutex> lock(comm_ctx->par_mu);
-                comm_ctx->par_cv.wait(lock, [&]() {
-                    return comm_ctx->par_stop.load(std::memory_order_relaxed) ||
-                           comm_ctx->par_req_seq.load(std::memory_order_acquire) != seen;
+            p->sleeping.store(true, std::memory_order_release);
+            if (p->req_seq.load(std::memory_order_acquire) == seen &&
+                    !p->stop.load(std::memory_order_relaxed)) {
+                std::unique_lock<std::mutex> lock(p->mu);
+                p->cv.wait(lock, [&]() {
+                    return p->stop.load(std::memory_order_relaxed) ||
+                           p->req_seq.load(std::memory_order_acquire) != seen;
                 });
             }
-            comm_ctx->par_sleeping.store(false, std::memory_order_release);
+            p->sleeping.store(false, std::memory_order_release);
             spins = 0;
-            if (comm_ctx->par_stop.load(std::memory_order_relaxed)) {
+            if (p->stop.load(std::memory_order_relaxed)) {
                 break;
             }
             continue;
         }
         seen = req;
         spins = 0;
-        if (comm_ctx->par_job == ggml_backend_cuda_comm_context::K3_PAR_GRAPH_LAUNCH) {
+        if (p->job == k3_par_singleton::GRAPH_LAUNCH) {
 #ifdef USE_CUDA_GRAPH
-            ggml_cuda_set_device(comm_ctx->par_ctx1->device);
-            comm_ctx->par_err1 = cudaGraphLaunch(comm_ctx->par_exec1, comm_ctx->par_stream1);
+            ggml_cuda_set_device(p->ctx1->device);
+            p->err1 = cudaGraphLaunch(p->exec1, p->stream1);
 #else
-            comm_ctx->par_err1 = cudaErrorNotSupported;
+            p->err1 = cudaErrorNotSupported;
 #endif
-        } else if (comm_ctx->par_job == ggml_backend_cuda_comm_context::K3_PAR_EAGER_EVAL) {
-            auto * ctx1 = comm_ctx->par_ctx1;
+        } else if (p->job == k3_par_singleton::EAGER_EVAL) {
+            auto * ctx1 = p->ctx1;
             ggml_cuda_set_device(ctx1->device);
             ctx1->a16_cache_clear();
             ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
-            ggml_cuda_graph_evaluate_and_capture(ctx1, comm_ctx->par_cg1, false, false, nullptr);
+            ggml_cuda_graph_evaluate_and_capture(ctx1, p->cg1, false, false, nullptr);
             ctx1->convert_scratch_clear();
             ctx1->a16_cache_clear();
             ggml_cuda_fn_act_clear(*ctx1);
             ctx1->f16_src1_cache_clear();
             ctx1->q8_cache_clear();
             ctx1->gdn_rep_gather_clear();
-            comm_ctx->par_err1 = cudaSuccess;
-        } else if (comm_ctx->par_job == ggml_backend_cuda_comm_context::K3_PAR_GRAPH_INSTANTIATE) {
+            p->err1 = cudaSuccess;
+        } else if (p->job == k3_par_singleton::GRAPH_INSTANTIATE) {
 #ifdef USE_CUDA_GRAPH
-            ggml_cuda_set_device(comm_ctx->par_ctx1->device);
-            comm_ctx->par_err1 = cudaGraphInstantiate(&comm_ctx->par_exec1, comm_ctx->par_graph1, nullptr, nullptr, 0);
-            cudaGraphDestroy(comm_ctx->par_graph1);
-            comm_ctx->par_graph1 = nullptr;
+            ggml_cuda_set_device(p->ctx1->device);
+            p->err1 = cudaGraphInstantiate(&p->exec1, p->graph1, nullptr, nullptr, 0);
+            cudaGraphDestroy(p->graph1);
+            p->graph1 = nullptr;
 #else
-            comm_ctx->par_err1 = cudaErrorNotSupported;
+            p->err1 = cudaErrorNotSupported;
 #endif
         }
-        comm_ctx->par_done_seq.store(seen, std::memory_order_release);
+        p->done_seq.store(seen, std::memory_order_release);
     }
+}
+
+static void k3_par_register_comm_ctx(ggml_backend_cuda_comm_context * comm_ctx) {
+    if (comm_ctx == nullptr || comm_ctx->par_registered) {
+        return;
+    }
+    auto & p = k3_par_get();
+    std::lock_guard<std::mutex> lock(p.lifecycle_mu);
+    p.ref_count++;
+    comm_ctx->par_registered = true;
+}
+
+void ggml_cuda_k3_par_unregister() {
+    auto & p = k3_par_get();
+    std::lock_guard<std::mutex> lock(p.lifecycle_mu);
+    if (p.ref_count > 0 && --p.ref_count == 0) {
+        p.stop_worker_locked();
+    }
+}
+
+static void k3_par_ensure_started(ggml_backend_cuda_comm_context * comm_ctx) {
+    k3_par_register_comm_ctx(comm_ctx);
+    auto & p = k3_par_get();
+    std::lock_guard<std::mutex> lock(p.lifecycle_mu);
+    if (!p.started) {
+        p.stop.store(false, std::memory_order_release);
+        p.sleeping.store(false, std::memory_order_release);
+        p.thr = std::thread(k3_par_worker_main, &p);
+        p.started = true;
+    }
+}
+
+template <typename Fn0>
+static cudaError_t k3_par_submit_and_run(
+        ggml_backend_cuda_comm_context * comm_ctx,
+        k3_par_singleton::job_kind job,
+        ggml_backend_cuda_context * ctx1,
+        cudaGraph_t graph1,
+        cudaGraphExec_t * inout_exec1,
+        cudaStream_t stream1,
+        ggml_cgraph * cg1,
+        Fn0 && fn0) {
+    auto & p = k3_par_get();
+    std::lock_guard<std::mutex> submit_lock(p.submit_mu);
+    k3_par_ensure_started(comm_ctx);
+    p.job     = job;
+    p.ctx1    = ctx1;
+    p.graph1  = graph1;
+    p.exec1   = inout_exec1 ? *inout_exec1 : nullptr;
+    p.stream1 = stream1;
+    p.cg1     = cg1;
+    p.err1    = cudaSuccess;
+    const uint64_t seq = p.req_seq.load(std::memory_order_relaxed) + 1;
+    p.req_seq.store(seq, std::memory_order_release);
+    if (p.sleeping.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(p.mu);
+        p.cv.notify_one();
+    }
+    fn0();
+    while (p.done_seq.load(std::memory_order_acquire) != seq) {
+        k3_cpu_pause();
+    }
+    if (inout_exec1) {
+        *inout_exec1 = p.exec1;
+    }
+    return p.err1;
 }
 
 static bool k3_par_enabled() {
@@ -8221,15 +8321,6 @@ static bool k3_indexer_pair_shardable(
     return true;
 }
 
-static void k3_par_ensure_started(ggml_backend_cuda_comm_context * comm_ctx) {
-    if (!comm_ctx->par_started) {
-        comm_ctx->par_stop.store(false, std::memory_order_release);
-        comm_ctx->par_sleeping.store(false, std::memory_order_release);
-        comm_ctx->par_thr = std::thread(k3_par_worker_main, comm_ctx);
-        comm_ctx->par_started = true;
-    }
-}
-
 static void k3_par_submit_graph_launch(
         ggml_backend_cuda_comm_context * comm_ctx,
         ggml_backend_cuda_context * ctx0,
@@ -8244,24 +8335,14 @@ static void k3_par_submit_graph_launch(
         CUDA_CHECK(cudaGraphLaunch(exec1, ctx1->stream()));
         return;
     }
-    k3_par_ensure_started(comm_ctx);
-    comm_ctx->par_job     = ggml_backend_cuda_comm_context::K3_PAR_GRAPH_LAUNCH;
-    comm_ctx->par_ctx1    = ctx1;
-    comm_ctx->par_exec1   = exec1;
-    comm_ctx->par_stream1 = ctx1->stream();
-    comm_ctx->par_err1    = cudaSuccess;
-    const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-    comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-    if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-        comm_ctx->par_cv.notify_one();
-    }
-    ggml_cuda_set_device(ctx0->device);
-    CUDA_CHECK(cudaGraphLaunch(exec0, ctx0->stream()));
-    while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-        k3_cpu_pause();
-    }
-    CUDA_CHECK(comm_ctx->par_err1);
+    cudaGraphExec_t exec1_tmp = exec1;
+    const cudaError_t err1 = k3_par_submit_and_run(
+        comm_ctx, k3_par_singleton::GRAPH_LAUNCH, ctx1, nullptr, &exec1_tmp, ctx1->stream(), nullptr,
+        [&]() {
+            ggml_cuda_set_device(ctx0->device);
+            CUDA_CHECK(cudaGraphLaunch(exec0, ctx0->stream()));
+        });
+    CUDA_CHECK(err1);
 #else
     GGML_UNUSED(comm_ctx); GGML_UNUSED(ctx0); GGML_UNUSED(ctx1); GGML_UNUSED(exec0); GGML_UNUSED(exec1);
 #endif
@@ -8343,33 +8424,23 @@ static bool ggml_backend_cuda_comm_k3_eval_eager_pair_ex(
             ctx1->gdn_rep_gather_clear();
             return;
         }
-        k3_par_ensure_started(comm_ctx);
-        comm_ctx->par_job  = ggml_backend_cuda_comm_context::K3_PAR_EAGER_EVAL;
-        comm_ctx->par_ctx1 = ctx1;
-        comm_ctx->par_cg1  = a1;
-        comm_ctx->par_err1 = cudaSuccess;
-        const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-        comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-        if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-            std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-            comm_ctx->par_cv.notify_one();
-        }
-        ggml_cuda_set_device(ctx0->device);
-        ctx0->a16_cache_clear();
-        ggml_cuda_fn_act_clear(*ctx0);
-        ctx0->f16_src1_cache_clear();
-        ctx0->q8_cache_clear();
-        ctx0->gdn_rep_gather_clear();
-        ggml_cuda_graph_evaluate_and_capture(ctx0, a0, false, false, nullptr);
-        ctx0->convert_scratch_clear();
-        ctx0->a16_cache_clear();
-        ggml_cuda_fn_act_clear(*ctx0);
-        ctx0->f16_src1_cache_clear();
-        ctx0->q8_cache_clear();
-        ctx0->gdn_rep_gather_clear();
-        while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-            k3_cpu_pause();
-        }
+        k3_par_submit_and_run(
+            comm_ctx, k3_par_singleton::EAGER_EVAL, ctx1, nullptr, nullptr, nullptr, a1,
+            [&]() {
+                ggml_cuda_set_device(ctx0->device);
+                ctx0->a16_cache_clear();
+                ggml_cuda_fn_act_clear(*ctx0);
+                ctx0->f16_src1_cache_clear();
+                ctx0->q8_cache_clear();
+                ctx0->gdn_rep_gather_clear();
+                ggml_cuda_graph_evaluate_and_capture(ctx0, a0, false, false, nullptr);
+                ctx0->convert_scratch_clear();
+                ctx0->a16_cache_clear();
+                ggml_cuda_fn_act_clear(*ctx0);
+                ctx0->f16_src1_cache_clear();
+                ctx0->q8_cache_clear();
+                ctx0->gdn_rep_gather_clear();
+            });
     };
 
     int shard_mode = k3_shard_indexer_mode();
@@ -8712,31 +8783,21 @@ static bool ggml_backend_cuda_comm_k3_sg_eval_eager(
     const bool use_par_eager = k3_par_eager_enabled();
     for (size_t i = 0; i < n_sg; ++i) {
         if (use_par_eager) {
-            k3_par_ensure_started(comm_ctx);
-            comm_ctx->par_job  = ggml_backend_cuda_comm_context::K3_PAR_EAGER_EVAL;
-            comm_ctx->par_ctx1 = ctx1;
-            comm_ctx->par_cg1  = cgraphs1[i];
-            comm_ctx->par_err1 = cudaSuccess;
-            const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-            comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-            if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-                comm_ctx->par_cv.notify_one();
-            }
-            ggml_cuda_set_device(ctx0->device);
-            ctx0->a16_cache_clear();
-            ctx0->f16_src1_cache_clear();
-            ctx0->q8_cache_clear();
-            ctx0->gdn_rep_gather_clear();
-            ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr);
-            ctx0->convert_scratch_clear();
-            ctx0->a16_cache_clear();
-            ctx0->f16_src1_cache_clear();
-            ctx0->q8_cache_clear();
-            ctx0->gdn_rep_gather_clear();
-            while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-                k3_cpu_pause();
-            }
+            k3_par_submit_and_run(
+                comm_ctx, k3_par_singleton::EAGER_EVAL, ctx1, nullptr, nullptr, nullptr, cgraphs1[i],
+                [&]() {
+                    ggml_cuda_set_device(ctx0->device);
+                    ctx0->a16_cache_clear();
+                    ctx0->f16_src1_cache_clear();
+                    ctx0->q8_cache_clear();
+                    ctx0->gdn_rep_gather_clear();
+                    ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr);
+                    ctx0->convert_scratch_clear();
+                    ctx0->a16_cache_clear();
+                    ctx0->f16_src1_cache_clear();
+                    ctx0->q8_cache_clear();
+                    ctx0->gdn_rep_gather_clear();
+                });
         } else {
             ggml_cuda_set_device(ctx0->device);
             ctx0->a16_cache_clear();
@@ -9233,26 +9294,14 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
     cudaGraphExec_t exec0 = nullptr;
     cudaGraphExec_t exec1 = nullptr;
     if (k3_par_enabled()) {
-        k3_par_ensure_started(comm_ctx);
-        comm_ctx->par_job    = ggml_backend_cuda_comm_context::K3_PAR_GRAPH_INSTANTIATE;
-        comm_ctx->par_ctx1   = ctx1;
-        comm_ctx->par_graph1 = g1;
-        comm_ctx->par_exec1  = nullptr;
-        comm_ctx->par_err1   = cudaSuccess;
-        const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-        comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-        if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-            std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-            comm_ctx->par_cv.notify_one();
-        }
-        ggml_cuda_set_device(ctx0->device);
-        CUDA_CHECK(cudaGraphInstantiate(&exec0, g0, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphDestroy(g0));
-        while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-            k3_cpu_pause();
-        }
-        CUDA_CHECK(comm_ctx->par_err1);
-        exec1 = comm_ctx->par_exec1;
+        const cudaError_t err1 = k3_par_submit_and_run(
+            comm_ctx, k3_par_singleton::GRAPH_INSTANTIATE, ctx1, g1, &exec1, nullptr, nullptr,
+            [&]() {
+                ggml_cuda_set_device(ctx0->device);
+                CUDA_CHECK(cudaGraphInstantiate(&exec0, g0, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphDestroy(g0));
+            });
+        CUDA_CHECK(err1);
     } else {
         ggml_cuda_set_device(ctx0->device);
         CUDA_CHECK(cudaGraphInstantiate(&exec0, g0, nullptr, nullptr, 0));
@@ -9357,24 +9406,15 @@ static cudaError_t tp2_par_submit_graph_launch(
         cudaError_t e1 = cudaGraphLaunch(exec1, ctx1->stream());
         return e0 != cudaSuccess ? e0 : e1;
     }
-    k3_par_ensure_started(comm_ctx);
-    comm_ctx->par_job     = ggml_backend_cuda_comm_context::K3_PAR_GRAPH_LAUNCH;
-    comm_ctx->par_ctx1    = ctx1;
-    comm_ctx->par_exec1   = exec1;
-    comm_ctx->par_stream1 = ctx1->stream();
-    comm_ctx->par_err1    = cudaSuccess;
-    const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-    comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-    if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-        comm_ctx->par_cv.notify_one();
-    }
-    ggml_cuda_set_device(ctx0->device);
-    const cudaError_t e0 = cudaGraphLaunch(exec0, ctx0->stream());
-    while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-        k3_cpu_pause();
-    }
-    return e0 != cudaSuccess ? e0 : comm_ctx->par_err1;
+    cudaError_t e0 = cudaSuccess;
+    cudaGraphExec_t exec1_tmp = exec1;
+    const cudaError_t err1 = k3_par_submit_and_run(
+        comm_ctx, k3_par_singleton::GRAPH_LAUNCH, ctx1, nullptr, &exec1_tmp, ctx1->stream(), nullptr,
+        [&]() {
+            ggml_cuda_set_device(ctx0->device);
+            e0 = cudaGraphLaunch(exec0, ctx0->stream());
+        });
+    return e0 != cudaSuccess ? e0 : err1;
 #else
     GGML_UNUSED(comm_ctx); GGML_UNUSED(ctx0); GGML_UNUSED(ctx1); GGML_UNUSED(exec0); GGML_UNUSED(exec1);
     return cudaErrorNotSupported;
@@ -9508,31 +9548,21 @@ static bool ggml_backend_cuda_comm_tp2_sg_eval_eager(
     const bool use_par_eager = k3_par_eager_enabled();
     for (size_t i = 0; i < n_sg; ++i) {
         if (use_par_eager) {
-            k3_par_ensure_started(comm_ctx);
-            comm_ctx->par_job  = ggml_backend_cuda_comm_context::K3_PAR_EAGER_EVAL;
-            comm_ctx->par_ctx1 = ctx1;
-            comm_ctx->par_cg1  = cgraphs1[i];
-            comm_ctx->par_err1 = cudaSuccess;
-            const uint64_t seq = comm_ctx->par_req_seq.load(std::memory_order_relaxed) + 1;
-            comm_ctx->par_req_seq.store(seq, std::memory_order_release);
-            if (comm_ctx->par_sleeping.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lock(comm_ctx->par_mu);
-                comm_ctx->par_cv.notify_one();
-            }
-            ggml_cuda_set_device(ctx0->device);
-            ctx0->a16_cache_clear();
-            ctx0->f16_src1_cache_clear();
-            ctx0->q8_cache_clear();
-            ctx0->gdn_rep_gather_clear();
-            ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr);
-            ctx0->convert_scratch_clear();
-            ctx0->a16_cache_clear();
-            ctx0->f16_src1_cache_clear();
-            ctx0->q8_cache_clear();
-            ctx0->gdn_rep_gather_clear();
-            while (comm_ctx->par_done_seq.load(std::memory_order_acquire) != seq) {
-                k3_cpu_pause();
-            }
+            k3_par_submit_and_run(
+                comm_ctx, k3_par_singleton::EAGER_EVAL, ctx1, nullptr, nullptr, nullptr, cgraphs1[i],
+                [&]() {
+                    ggml_cuda_set_device(ctx0->device);
+                    ctx0->a16_cache_clear();
+                    ctx0->f16_src1_cache_clear();
+                    ctx0->q8_cache_clear();
+                    ctx0->gdn_rep_gather_clear();
+                    ggml_cuda_graph_evaluate_and_capture(ctx0, cgraphs0[i], false, false, nullptr);
+                    ctx0->convert_scratch_clear();
+                    ctx0->a16_cache_clear();
+                    ctx0->f16_src1_cache_clear();
+                    ctx0->q8_cache_clear();
+                    ctx0->gdn_rep_gather_clear();
+                });
         } else {
             ggml_cuda_set_device(ctx0->device);
             ctx0->a16_cache_clear();

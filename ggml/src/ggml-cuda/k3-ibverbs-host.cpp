@@ -80,6 +80,29 @@ static constexpr size_t K3_Q8_MIN_ELEMS     = 65536;
 static constexpr double K3_RX_TIMEOUT_US    = 30000000.0; // 30s
 static constexpr int    K3_CTRL_TIMEOUT_S   = 120;
 static constexpr int    K3_CONNECT_TIMEOUT_S = 180;
+static constexpr size_t K3_CTRL_BCAST_SLOTS      = 128;
+static constexpr size_t K3_CTRL_BCAST_SLOT_BYTES = 4096;
+static constexpr size_t K3_CTRL_BCAST_RX_BYTES   = K3_CTRL_BCAST_SLOTS * K3_CTRL_BCAST_SLOT_BYTES;
+static constexpr size_t K3_CTRL_TOPK_SLOTS       = 8;
+static constexpr size_t K3_CTRL_TOPK_SLOT_BYTES  = 4096;
+static constexpr size_t K3_CTRL_TOPK_RX_BYTES    = K3_CTRL_TOPK_SLOTS * K3_CTRL_TOPK_SLOT_BYTES;
+static constexpr size_t K3_CTRL_RX_TOTAL_BYTES   = K3_CTRL_BCAST_RX_BYTES + K3_CTRL_TOPK_RX_BYTES;
+static constexpr size_t K3_CTRL_TX_BCAST_SLOTS   = 8;
+static constexpr size_t K3_CTRL_TX_TOPK_SLOTS    = 4;
+static constexpr size_t K3_CTRL_TX_BCAST_BYTES   = K3_CTRL_TX_BCAST_SLOTS * K3_CTRL_BCAST_SLOT_BYTES;
+static constexpr size_t K3_CTRL_TX_TOTAL_BYTES   = K3_CTRL_TX_BCAST_BYTES + K3_CTRL_TX_TOPK_SLOTS * K3_CTRL_TOPK_SLOT_BYTES;
+static constexpr uint32_t K3_CTRL_IMM_BCAST_TAG  = 0xB0000000u;
+static constexpr uint32_t K3_CTRL_IMM_TOPK_TAG   = 0xA0000000u;
+static constexpr uint32_t K3_CTRL_IMM_MASK       = 0x0FFFFFFFu;
+
+struct k3_ctrl_qp_info {
+    uint32_t qpn;
+    uint32_t psn;
+    uint32_t rkey;
+    uint32_t pad;
+    uint64_t rx_addr;
+    union ibv_gid gid;
+};
 
 enum k3_wire_mode : int {
     K3_MODE_F16        = 0,
@@ -221,6 +244,8 @@ struct k3_env_cfg {
     int                      direct2_mblk_blocks    = 4;
     size_t                   direct2_mblk_min_bytes = 16384;
     bool                     small_dual_numa        = false;
+    bool                     dual_numa_mblk         = true;
+    bool                     ctrl_rdma              = true;
     int                      r2_cpu                 = 53;
     bool                     dual_numa_r2_nt        = true;
 };
@@ -336,6 +361,12 @@ static k3_env_cfg read_env_cfg() {
     }
     if (const char * s = getenv("GGML_CUDA_K3_SMALL_DUAL_NUMA"); s && s[0] != '\0') {
         cfg.small_dual_numa = (atoi(s) != 0);
+    }
+    if (const char * s = getenv("GGML_CUDA_K3_DUAL_NUMA_MBLK"); s && s[0] != '\0') {
+        cfg.dual_numa_mblk = (atoi(s) != 0);
+    }
+    if (const char * s = getenv("GGML_CUDA_K3_CTRL_RDMA")) {
+        cfg.ctrl_rdma = (atoi(s) != 0);
     }
     if (const char * s = getenv("GGML_CUDA_K3_R2_CPU"); s && s[0] != '\0') {
         cfg.r2_cpu = atoi(s);
@@ -1855,6 +1886,26 @@ struct ggml_cuda_k3_ctx {
     uint32_t   ctrl_tag = 1;
     std::mutex ctrl_mu;
 
+    // Dedicated RoCEv2 control/topk RDMA QPs (separate from spin_thread's hca[k].qp/cq)
+    bool            ctrl_rdma_ok = false;
+    ibv_cq *        ctrl_scq[2]{ nullptr, nullptr };
+    ibv_cq *        ctrl_rcq[2]{ nullptr, nullptr };
+    ibv_qp *        ctrl_qp[2]{ nullptr, nullptr };
+    ibv_mr *        ctrl_mr_tx[2]{ nullptr, nullptr };
+    ibv_mr *        ctrl_mr_rx[2]{ nullptr, nullptr };
+    uint8_t *       ctrl_tx_buf = nullptr;
+    uint8_t *       ctrl_rx_buf[2]{ nullptr, nullptr };
+    k3_ctrl_qp_info ctrl_local[2]{};
+    k3_ctrl_qp_info ctrl_remote[2]{};
+    uint32_t        ctrl_max_inline[2]{ 0, 0 };
+    uint32_t        ctrl_tx_posted[2]{ 0, 0 };
+    uint32_t        ctrl_tx_done[2]{ 0, 0 };
+    uint32_t        ctrl_tx_inflight[2]{ 0, 0 };
+    uint32_t        ctrl_tx_since_sig[2]{ 0, 0 };
+    int             ctrl_rx_posted[2]{ 0, 0 };
+    uint32_t        ctrl_bcast_seq = 0;
+    uint32_t        ctrl_topk_seq  = 0;
+
     // Host <-> spin_thread coordination (single producer host, single consumer spin_thread)
     std::atomic<bool>     stop{ false };
     std::atomic<bool>     failed{ false };
@@ -2901,6 +2952,11 @@ static void k3_spin_main(ggml_cuda_k3_ctx * ctx) {
             const size_t   ro  = (size_t)(cpu_seq & (K3_SMALL_RX_RING - 1u)) * K3_SMALL_SLOT_MAX_BYTES;
             const uint32_t imm = cpu_seq & 0x3FFFFFFFu; // bits 30/31 reserved for large RS/AG/IDX-AG
 
+            const bool rx_to_d2 = dual_numa &&
+                                  ctx->cfg.dual_numa_mblk &&
+                                  (size_t) wb >= ctx->cfg.direct2_mblk_min_bytes;
+            k3_small_slot & rx_slot = rx_to_d2 ? ctx->h_d2_slots[slot_idx] : slot;
+
             bool ok = true;
             if (!ctx->failed.load(std::memory_order_relaxed)) {
                 if (do_stats) {
@@ -2916,7 +2972,7 @@ static void k3_spin_main(ggml_cuda_k3_ctx * ctx) {
                     ok = wait_both_rx_and_reduce_small(
                         ctx->hca[0], ctx->hca[1], ctx->cfg.rank, imm,
                         slot.tx, ctx->h_rx_s[0] + ro, ctx->h_rx_s[1] + ro,
-                        slot.sum, ne, f16, (size_t)wb, ctx->cfg.small_direct_reduce, ctx->cfg.small_r3_nt,
+                        rx_slot.sum, ne, f16, (size_t)wb, ctx->cfg.small_direct_reduce, ctx->cfg.small_r3_nt,
                         do_stats ? &t_rx_done : nullptr);
                 }
                 if (!ok) {
@@ -2925,7 +2981,7 @@ static void k3_spin_main(ggml_cuda_k3_ctx * ctx) {
             }
             // Always release cf so GPU0/GPU1 do not stall for 10s on error paths.
             _mm_sfence();
-            __atomic_store_n((uint32_t *)&slot.cf, cpu_seq, __ATOMIC_RELEASE);
+            __atomic_store_n((uint32_t *)&rx_slot.cf, cpu_seq, __ATOMIC_RELEASE);
             const double t_cf = do_stats ? now_us() : 0.0;
             // Defer RQ refill and SCQ reaping off the critical path.
             if (!ctx->failed.load(std::memory_order_relaxed)) {
@@ -3016,6 +3072,278 @@ int ggml_cuda_k3_rank(void) {
     }
     const int r = atoi(s);
     return (r >= 0 && r < 3) ? r : -1;
+}
+
+static void ctrl_rdma_destroy(ggml_cuda_k3_ctx * ctx) {
+    if (!ctx) {
+        return;
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (ctx->ctrl_qp[k])    { ibv_destroy_qp(ctx->ctrl_qp[k]);    ctx->ctrl_qp[k] = nullptr; }
+        if (ctx->ctrl_mr_tx[k]) { ibv_dereg_mr(ctx->ctrl_mr_tx[k]);   ctx->ctrl_mr_tx[k] = nullptr; }
+        if (ctx->ctrl_mr_rx[k]) { ibv_dereg_mr(ctx->ctrl_mr_rx[k]);   ctx->ctrl_mr_rx[k] = nullptr; }
+        if (ctx->ctrl_scq[k])   { ibv_destroy_cq(ctx->ctrl_scq[k]);   ctx->ctrl_scq[k] = nullptr; }
+        if (ctx->ctrl_rcq[k])   { ibv_destroy_cq(ctx->ctrl_rcq[k]);   ctx->ctrl_rcq[k] = nullptr; }
+        if (ctx->ctrl_rx_buf[k]) { free(ctx->ctrl_rx_buf[k]);         ctx->ctrl_rx_buf[k] = nullptr; }
+        ctx->ctrl_rx_posted[k] = 0;
+        ctx->ctrl_tx_posted[k] = 0;
+        ctx->ctrl_tx_done[k] = 0;
+        ctx->ctrl_tx_inflight[k] = 0;
+        ctx->ctrl_tx_since_sig[k] = 0;
+    }
+    if (ctx->ctrl_tx_buf) {
+        free(ctx->ctrl_tx_buf);
+        ctx->ctrl_tx_buf = nullptr;
+    }
+    ctx->ctrl_rdma_ok = false;
+}
+
+static bool ctrl_rdma_post_recvs(ggml_cuda_k3_ctx * ctx, int k, int cnt) {
+    for (int i = 0; i < cnt; ++i) {
+        ibv_recv_wr wr{};
+        wr.wr_id = (uint64_t)i;
+        ibv_recv_wr * bad = nullptr;
+        if (ibv_post_recv(ctx->ctrl_qp[k], &wr, &bad) != 0) {
+            fprintf(stderr, "[k3] ctrl ibv_post_recv(%s) failed: %s\n", ctx->hca[k].name, strerror(errno));
+            return false;
+        }
+        ctx->ctrl_rx_posted[k]++;
+    }
+    return true;
+}
+
+static bool ctrl_rdma_drain_scq(ggml_cuda_k3_ctx * ctx, int k, int max_pending) {
+    ibv_wc wc[16];
+    const double t0 = now_us();
+    do {
+        const int n = ibv_poll_cq(ctx->ctrl_scq[k], 16, wc);
+        if (n < 0) {
+            fprintf(stderr, "[k3] ctrl ibv_poll_cq(scq %s) failed\n", ctx->hca[k].name);
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                fprintf(stderr, "[k3] ctrl SCQ error on %s: status=%d (%s)\n",
+                        ctx->hca[k].name, (int)wc[i].status, ibv_wc_status_str(wc[i].status));
+                return false;
+            }
+            if (ctx->ctrl_tx_inflight[k] > 0) {
+                ctx->ctrl_tx_inflight[k]--;
+            }
+            const uint32_t d = (uint32_t)(wc[i].wr_id >> 32);
+            if ((int32_t)(d - ctx->ctrl_tx_done[k]) > 0) {
+                ctx->ctrl_tx_done[k] = d;
+            }
+        }
+        if (n > 0 && (int32_t)(ctx->ctrl_tx_posted[k] - ctx->ctrl_tx_done[k]) >= max_pending) {
+            continue;
+        }
+        if ((int32_t)(ctx->ctrl_tx_posted[k] - ctx->ctrl_tx_done[k]) < max_pending) {
+            return true;
+        }
+        if (now_us() - t0 > K3_RX_TIMEOUT_US) {
+            fprintf(stderr, "[k3] ctrl SCQ drain timeout on %s\n", ctx->hca[k].name);
+            return false;
+        }
+        _mm_pause();
+    } while (true);
+}
+
+static bool ctrl_rdma_post_wimm(ggml_cuda_k3_ctx * ctx, int k, void * la, uint64_t ra, uint32_t bytes, uint32_t imm) {
+    const int max_pending = (bytes > ctx->ctrl_max_inline[k]) ? 4 : 48;
+    if ((int32_t)(ctx->ctrl_tx_posted[k] - ctx->ctrl_tx_done[k]) >= max_pending) {
+        if (!ctrl_rdma_drain_scq(ctx, k, max_pending)) {
+            return false;
+        }
+    } else if (ctx->ctrl_tx_inflight[k] >= 4) {
+        if (!ctrl_rdma_drain_scq(ctx, k, 64)) {
+            return false;
+        }
+    }
+    ctx->ctrl_tx_posted[k]++;
+    ibv_sge sge{ (uint64_t)la, bytes, ctx->ctrl_mr_tx[k]->lkey };
+    ibv_send_wr wr{};
+    wr.wr_id = ((uint64_t)ctx->ctrl_tx_posted[k] << 32) | imm;
+    wr.sg_list = &sge;
+    wr.num_sge = 1;
+    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.imm_data = imm;
+    wr.wr.rdma.remote_addr = ra;
+    wr.wr.rdma.rkey = ctx->ctrl_remote[k].rkey;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    ctx->ctrl_tx_inflight[k]++;
+    if (bytes <= ctx->ctrl_max_inline[k]) {
+        wr.send_flags |= IBV_SEND_INLINE;
+    }
+    ibv_send_wr * bad = nullptr;
+    if (ibv_post_send(ctx->ctrl_qp[k], &wr, &bad) != 0) {
+        fprintf(stderr, "[k3] ctrl ibv_post_send(%s) failed: %s\n", ctx->hca[k].name, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static bool ctrl_rdma_wait_imm(ggml_cuda_k3_ctx * ctx, int k, uint32_t want_imm, int sleep_us, bool allow_idle_wait) {
+    ibv_wc wc{};
+    uint64_t spins = 0;
+    const double t0 = now_us();
+    while (true) {
+        const int n = ibv_poll_cq(ctx->ctrl_rcq[k], 1, &wc);
+        if (n < 0) {
+            fprintf(stderr, "[k3] ctrl ibv_poll_cq(rcq %s) failed\n", ctx->hca[k].name);
+            return false;
+        }
+        if (n == 1) {
+            if (wc.status != IBV_WC_SUCCESS) {
+                fprintf(stderr, "[k3] ctrl RCQ error on %s: status=%d (%s)\n",
+                        ctx->hca[k].name, (int)wc.status, ibv_wc_status_str(wc.status));
+                return false;
+            }
+            if (--ctx->ctrl_rx_posted[k] < 96) {
+                if (!ctrl_rdma_post_recvs(ctx, k, 96)) {
+                    return false;
+                }
+            }
+            if (wc.imm_data != want_imm) {
+                fprintf(stderr, "[k3] ctrl RCQ imm mismatch on %s: got=0x%08x want=0x%08x\n",
+                        ctx->hca[k].name, wc.imm_data, want_imm);
+                return false;
+            }
+            return true;
+        }
+        if (allow_idle_wait && ctx->stop.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        if (++spins < 200000ULL) {
+            _mm_pause();
+        } else {
+            if (!allow_idle_wait && now_us() - t0 > (double)K3_CTRL_TIMEOUT_S * 1.0e6) {
+                fprintf(stderr, "[k3] ctrl RCQ wait timeout on %s (want=0x%08x)\n", ctx->hca[k].name, want_imm);
+                return false;
+            }
+            usleep((useconds_t)sleep_us);
+        }
+    }
+}
+
+static bool ctrl_rdma_init(ggml_cuda_k3_ctx * ctx) {
+    if (!ctx->cfg.ctrl_rdma) {
+        return false;
+    }
+    const int acc = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+    if (posix_memalign((void **)&ctx->ctrl_tx_buf, 4096, K3_CTRL_TX_TOTAL_BYTES) != 0 || !ctx->ctrl_tx_buf) {
+        ctrl_rdma_destroy(ctx);
+        return false;
+    }
+    memset(ctx->ctrl_tx_buf, 0, K3_CTRL_TX_TOTAL_BYTES);
+    for (int k = 0; k < 2; ++k) {
+        if (posix_memalign((void **)&ctx->ctrl_rx_buf[k], 4096, K3_CTRL_RX_TOTAL_BYTES) != 0 || !ctx->ctrl_rx_buf[k]) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        memset(ctx->ctrl_rx_buf[k], 0, K3_CTRL_RX_TOTAL_BYTES);
+        k3_hca & h = ctx->hca[k];
+        ctx->ctrl_scq[k] = ibv_create_cq(h.ctx, 128, nullptr, nullptr, 0);
+        ctx->ctrl_rcq[k] = ibv_create_cq(h.ctx, 256, nullptr, nullptr, 0);
+        if (!ctx->ctrl_scq[k] || !ctx->ctrl_rcq[k]) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        ctx->ctrl_mr_tx[k] = ibv_reg_mr(h.pd, ctx->ctrl_tx_buf, K3_CTRL_TX_TOTAL_BYTES, acc);
+        ctx->ctrl_mr_rx[k] = ibv_reg_mr(h.pd, ctx->ctrl_rx_buf[k], K3_CTRL_RX_TOTAL_BYTES, acc);
+        if (!ctx->ctrl_mr_tx[k] || !ctx->ctrl_mr_rx[k]) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        ibv_qp_init_attr init{};
+        init.send_cq = ctx->ctrl_scq[k];
+        init.recv_cq = ctx->ctrl_rcq[k];
+        init.qp_type = IBV_QPT_RC;
+        init.cap.max_send_wr = 64;
+        init.cap.max_recv_wr = 256;
+        init.cap.max_send_sge = 1;
+        init.cap.max_recv_sge = 1;
+        init.cap.max_inline_data = 96;
+        ctx->ctrl_qp[k] = ibv_create_qp(h.pd, &init);
+        if (!ctx->ctrl_qp[k]) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        ctx->ctrl_max_inline[k] = init.cap.max_inline_data;
+
+        ibv_qp_attr attr{};
+        attr.qp_state = IBV_QPS_INIT;
+        attr.port_num = 1;
+        attr.pkey_index = 0;
+        attr.qp_access_flags = acc;
+        if (ibv_modify_qp(ctx->ctrl_qp[k], &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            fprintf(stderr, "[k3] ctrl ibv_modify_qp INIT(%s) failed: %s\n", h.name, strerror(errno));
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        ctx->ctrl_local[k].qpn     = ctx->ctrl_qp[k]->qp_num;
+        ctx->ctrl_local[k].psn     = 7000u + 29u * (uint32_t)h.peer_rank;
+        ctx->ctrl_local[k].rkey    = ctx->ctrl_mr_rx[k]->rkey;
+        ctx->ctrl_local[k].rx_addr = (uint64_t)ctx->ctrl_rx_buf[k];
+        ctx->ctrl_local[k].gid     = h.local.gid;
+    }
+
+    for (int k = 0; k < 2; ++k) {
+        if (write_all(ctx->ctrl_fd[k], &ctx->ctrl_local[k], sizeof(k3_ctrl_qp_info)) != 0) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (read_all(ctx->ctrl_fd[k], &ctx->ctrl_remote[k], sizeof(k3_ctrl_qp_info)) != 0) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        k3_hca & h = ctx->hca[k];
+        ibv_qp_attr a{};
+        a.qp_state = IBV_QPS_RTR;
+        a.path_mtu = IBV_MTU_4096;
+        a.dest_qp_num = ctx->ctrl_remote[k].qpn;
+        a.rq_psn = ctx->ctrl_remote[k].psn;
+        a.max_dest_rd_atomic = 1;
+        a.min_rnr_timer = 12;
+        a.ah_attr.is_global = 1;
+        a.ah_attr.port_num = 1;
+        a.ah_attr.grh.dgid = ctx->ctrl_remote[k].gid;
+        a.ah_attr.grh.sgid_index = h.gid_idx;
+        a.ah_attr.grh.hop_limit = 64;
+        if (ibv_modify_qp(ctx->ctrl_qp[k], &a,
+                IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+            fprintf(stderr, "[k3] ctrl ibv_modify_qp RTR(%s) failed: %s\n", h.name, strerror(errno));
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        if (!ctrl_rdma_post_recvs(ctx, k, 192)) {
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+        memset(&a, 0, sizeof(a));
+        a.qp_state = IBV_QPS_RTS;
+        a.sq_psn = ctx->ctrl_local[k].psn;
+        a.timeout = 14;
+        a.retry_cnt = 7;
+        a.rnr_retry = 7;
+        a.max_rd_atomic = 1;
+        if (ibv_modify_qp(ctx->ctrl_qp[k], &a,
+                IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT |
+                IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+            fprintf(stderr, "[k3] ctrl ibv_modify_qp RTS(%s) failed: %s\n", h.name, strerror(errno));
+            ctrl_rdma_destroy(ctx);
+            return false;
+        }
+    }
+    if (!tcp_barrier_pair(ctx->ctrl_fd[0], ctx->ctrl_fd[1], 0x4B330003u)) {
+        ctrl_rdma_destroy(ctx);
+        return false;
+    }
+    ctx->ctrl_rdma_ok = true;
+    return true;
 }
 
 ggml_cuda_k3_ctx * ggml_cuda_k3_init(int dev0, int dev1) {
@@ -3359,6 +3687,9 @@ ggml_cuda_k3_ctx * ggml_cuda_k3_init(int dev0, int dev1) {
     if (!tcp_barrier_pair(ctx->ctrl_fd[0], ctx->ctrl_fd[1], 0x4B330002u)) {
         return fail_init("control TCP mesh barrier");
     }
+    if (ctx->cfg.ctrl_rdma && !ctrl_rdma_init(ctx)) {
+        fprintf(stderr, "[k3] warn: ctrl_rdma init failed; falling back to TCP control mesh\n");
+    }
 
     if (ctx->cfg.small_dual_numa) {
         ctx->r2_thread = std::thread(k3_r2_main, ctx);
@@ -3372,15 +3703,15 @@ ggml_cuda_k3_ctx * ggml_cuda_k3_init(int dev0, int dev1) {
     else if (ctx->cfg.small_mode == K3_SMALL_P2P_PUSH) smode_str = "p2p_push";
 
     fprintf(stderr,
-            "[k3] init OK rank=%d dev=(%d,%d) hca=(%s->r%d, %s->r%d) cpu=%d fp16_wire=%d q8_wire=%d dual_dma=%d small_mode=%s small_max=%zu r3_nt=%d dual_numa=%d r2_cpu=%d r2_nt=%d direct2_mblk=%d(%d@>=%zu) sub=%zu port=%d/%d\n",
+            "[k3] init OK rank=%d dev=(%d,%d) hca=(%s->r%d, %s->r%d) cpu=%d fp16_wire=%d q8_wire=%d dual_dma=%d small_mode=%s small_max=%zu r3_nt=%d dual_numa=%d dual_numa_mblk=%d r2_cpu=%d r2_nt=%d direct2_mblk=%d(%d@>=%zu) sub=%zu ctrl_rdma=%d port=%d/%d\n",
             cfg.rank, dev0, dev1,
             ctx->hca[0].name, ctx->hca[0].peer_rank,
             ctx->hca[1].name, ctx->hca[1].peer_rank,
             cfg.cpu_core, (int)cfg.fp16_wire, (int)cfg.q8_wire, (int)cfg.dual_dma, smode_str, cfg.small_max_bytes,
             (int)ctx->cfg.small_r3_nt,
-            (int)ctx->cfg.small_dual_numa, ctx->cfg.r2_cpu, (int)ctx->cfg.dual_numa_r2_nt,
+            (int)ctx->cfg.small_dual_numa, (int)ctx->cfg.dual_numa_mblk, ctx->cfg.r2_cpu, (int)ctx->cfg.dual_numa_r2_nt,
             (int)cfg.direct2_mblk, cfg.direct2_mblk_blocks, cfg.direct2_mblk_min_bytes,
-            cfg.sub_bytes,
+            cfg.sub_bytes, (int)ctx->ctrl_rdma_ok,
             cfg.base_port, cfg.base_port + 10);
 
     restore_device(prev_dev);
@@ -3436,6 +3767,7 @@ void ggml_cuda_k3_free(ggml_cuda_k3_ctx * ctx) {
         cudaStreamSynchronize(ctx->h2d1);
     }
 
+    ctrl_rdma_destroy(ctx);
     for (int k = 0; k < 2; ++k) {
         destroy_hca(ctx->hca[k]);
         if (ctx->ctrl_fd[k] >= 0) {
@@ -4208,21 +4540,25 @@ bool ggml_cuda_k3_allreduce_launch(
                 d0_in, d0_out, ctx->d_slots0, ctx->d0_p2p_buf, ctx->d0_p2p_ready,
                 ctx->d0_seq, (uint32_t)n_elem, (uint32_t)wire_bytes, mode, threads, cs0);
         } else if (use_direct2) {
+            const bool mblk_enabled = ctx->cfg.small_dual_numa
+                ? (ctx->cfg.dual_numa_mblk && ctx->d_d2_slots0 != nullptr && ctx->d_d2_slots1 != nullptr)
+                : ctx->cfg.direct2_mblk;
             const bool use_direct2_mblk =
-                !ctx->cfg.small_dual_numa &&
-                ctx->cfg.direct2_mblk &&
+                mblk_enabled &&
                 wire_bytes >= ctx->cfg.direct2_mblk_min_bytes &&
                 ctx->d0_arr_cnt != nullptr &&
                 ctx->d1_arr_cnt != nullptr;
             if (use_direct2_mblk) {
+                void * d_mblk0 = ctx->cfg.small_dual_numa ? ctx->d_d2_slots0 : ctx->d_slots0;
+                void * d_mblk1 = ctx->cfg.small_dual_numa ? ctx->d_d2_slots1 : ctx->d_slots1;
                 cudaSetDevice(ctx->dev0);
                 ggml_cuda_k3_gpu_launch_small_direct2_mblk(
-                    d0_in, d0_out, ctx->d_slots0, ctx->d0_seq, ctx->d0_arr_cnt,
+                    d0_in, d0_out, d_mblk0, ctx->d0_seq, ctx->d0_arr_cnt,
                     (uint32_t)n_elem, (uint32_t)wire_bytes, mode,
                     ctx->cfg.direct2_mblk_blocks, 1, cs0);
                 cudaSetDevice(ctx->dev1);
                 ggml_cuda_k3_gpu_launch_small_direct2_mblk(
-                    d1_in, d1_out, ctx->d_slots1, ctx->d1_seq, ctx->d1_arr_cnt,
+                    d1_in, d1_out, d_mblk1, ctx->d1_seq, ctx->d1_arr_cnt,
                     (uint32_t)n_elem, (uint32_t)wire_bytes, mode,
                     ctx->cfg.direct2_mblk_blocks, 0, cs1);
             } else {
@@ -4293,6 +4629,30 @@ bool ggml_cuda_k3_broadcast_bytes(ggml_cuda_k3_ctx * ctx, void * buf, size_t n_b
         return false;
     }
     std::lock_guard<std::mutex> lock(ctx->ctrl_mu);
+    if (ctx->ctrl_rdma_ok && root == 0 && n_bytes <= K3_CTRL_BCAST_SLOT_BYTES) {
+        const uint32_t seq = ++ctx->ctrl_bcast_seq;
+        const size_t   off = (size_t)(seq & (K3_CTRL_BCAST_SLOTS - 1u)) * K3_CTRL_BCAST_SLOT_BYTES;
+        const uint32_t imm = K3_CTRL_IMM_BCAST_TAG | (seq & K3_CTRL_IMM_MASK);
+        if (ctx->cfg.rank == 0) {
+            uint8_t * tx = ctx->ctrl_tx_buf + (size_t)(seq & (K3_CTRL_TX_BCAST_SLOTS - 1u)) * K3_CTRL_BCAST_SLOT_BYTES;
+            memcpy(tx, buf, n_bytes);
+            const bool ok0 = ctrl_rdma_post_wimm(ctx, 0, tx, ctx->ctrl_remote[0].rx_addr + off, (uint32_t)n_bytes, imm);
+            const bool ok1 = ok0 && ctrl_rdma_post_wimm(ctx, 1, tx, ctx->ctrl_remote[1].rx_addr + off, (uint32_t)n_bytes, imm);
+            if (ok1) {
+                return true;
+            }
+            ctx->ctrl_rdma_ok = false;
+            return false;
+        } else {
+            const int idx = find_peer_idx(ctx->peers, 0);
+            if (idx < 0 || !ctrl_rdma_wait_imm(ctx, idx, imm, 50, /*allow_idle_wait=*/true)) {
+                ctx->ctrl_rdma_ok = false;
+                return false;
+            }
+            memcpy(buf, ctx->ctrl_rx_buf[idx] + off, n_bytes);
+            return true;
+        }
+    }
     if (ctx->cfg.rank == root) {
         const uint8_t * p = (const uint8_t *)buf;
         if (n_bytes <= 65536) {
@@ -4409,9 +4769,50 @@ bool ggml_cuda_k3_gather_topk(
         memcpy(send_buf.data() + ids_b + vals_b, local_nan, nan_b);
     }
 
-    std::vector<uint8_t> recv_buf(3 * send_b);
-    if (!ggml_cuda_k3_allgather_bytes(ctx, send_buf.data(), send_b, recv_buf.data(), -1)) {
-        return false;
+    std::vector<uint8_t> recv_buf(ctx->cfg.rank == 0 ? 3 * send_b : 0);
+    bool got_all = false;
+    if (send_b <= K3_CTRL_TOPK_SLOT_BYTES) {
+        std::lock_guard<std::mutex> lock(ctx->ctrl_mu);
+        if (ctx->ctrl_rdma_ok) {
+            const uint32_t seq = ++ctx->ctrl_topk_seq;
+            const size_t   off = K3_CTRL_BCAST_RX_BYTES + (size_t)(seq & (K3_CTRL_TOPK_SLOTS - 1u)) * K3_CTRL_TOPK_SLOT_BYTES;
+            const uint32_t imm = K3_CTRL_IMM_TOPK_TAG | (seq & K3_CTRL_IMM_MASK);
+            if (ctx->cfg.rank == 0) {
+                memcpy(recv_buf.data(), send_buf.data(), send_b);
+                const bool ok0 = ctrl_rdma_wait_imm(ctx, 0, imm, 10, /*allow_idle_wait=*/false);
+                const bool ok1 = ok0 && ctrl_rdma_wait_imm(ctx, 1, imm, 10, /*allow_idle_wait=*/false);
+                if (!ok1) {
+                    ctx->ctrl_rdma_ok = false;
+                    return false;
+                }
+                memcpy(recv_buf.data() + (size_t)ctx->peers[0] * send_b, ctx->ctrl_rx_buf[0] + off, send_b);
+                memcpy(recv_buf.data() + (size_t)ctx->peers[1] * send_b, ctx->ctrl_rx_buf[1] + off, send_b);
+                got_all = true;
+            } else {
+                const int idx = find_peer_idx(ctx->peers, 0);
+                if (idx < 0) {
+                    return false;
+                }
+                uint8_t * tx = ctx->ctrl_tx_buf + K3_CTRL_TX_BCAST_BYTES + (size_t)(seq & (K3_CTRL_TX_TOPK_SLOTS - 1u)) * K3_CTRL_TOPK_SLOT_BYTES;
+                memcpy(tx, send_buf.data(), send_b);
+                if (!ctrl_rdma_post_wimm(ctx, idx, tx, ctx->ctrl_remote[idx].rx_addr + off, (uint32_t)send_b, imm)) {
+                    ctx->ctrl_rdma_ok = false;
+                    return false;
+                }
+                return true;
+            }
+        }
+    }
+    if (!got_all) {
+        if (ctx->cfg.rank == 0) {
+            recv_buf.resize(3 * send_b);
+        }
+        if (!ggml_cuda_k3_allgather_bytes(ctx, send_buf.data(), send_b, ctx->cfg.rank == 0 ? recv_buf.data() : nullptr, 0)) {
+            return false;
+        }
+        if (ctx->cfg.rank != 0) {
+            return true;
+        }
     }
 
     if (out_ids && out_vals) {

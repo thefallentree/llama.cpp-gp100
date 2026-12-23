@@ -630,6 +630,25 @@ static cublasGemmAlgo_t ggml_cuda_sm60_hgemm_algo(const int64_t M, const int64_t
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+static size_t ggml_cuda_q5_0_cache_secondary_budget_bytes() {
+    static const size_t budget = []() -> size_t {
+        const char * v = getenv("GGML_CUDA_Q5_0_F16_CACHE_SECONDARY_MB");
+        const long long mb = v != nullptr ? atoll(v) : 32;
+        return mb > 0 ? (size_t) mb * (1024ull * 1024ull) : 0;
+    }();
+    return budget;
+}
+
+static bool ggml_cuda_q5_0_cache_has_other_slab_on_device(const ggml_cuda_q5_0_f16_cache_state * self) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_q5_0_cache_mutex());
+    for (const ggml_cuda_q5_0_f16_cache_state * s : ggml_cuda_q5_0_cache_registry()) {
+        if (s != nullptr && s != self && s->device == self->device && s->slab_ptr != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static size_t ggml_cuda_q5_0_cache_budget_bytes() {
     static const size_t budget = []() -> size_t {
         const char * v = getenv("GGML_CUDA_Q5_0_F16_CACHE_MB");
@@ -672,7 +691,9 @@ static void ggml_cuda_q5_0_cache_alloc_slot(
         char * & reuse_ptr,
         size_t & reuse_cap,
         bool   & reuse_from_slab) {
-    const size_t q5_0_cache_budget_bytes   = ggml_cuda_q5_0_cache_budget_bytes();
+    const size_t q5_0_cache_budget_bytes   = ggml_cuda_q5_0_cache_has_other_slab_on_device(&ctx.q5_0_f16_cache)
+        ? std::min(ggml_cuda_q5_0_cache_budget_bytes(), ggml_cuda_q5_0_cache_secondary_budget_bytes())
+        : ggml_cuda_q5_0_cache_budget_bytes();
     const size_t q5_0_cache_min_free_bytes = ggml_cuda_q5_0_cache_min_free_bytes();
     const bool   q5_0_cache_slab_enabled   = ggml_cuda_q5_0_cache_slab_enabled();
     auto & cache = ctx.q5_0_f16_cache;

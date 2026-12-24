@@ -4935,10 +4935,12 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
+                spmd_leader_set_spinning(false);
 
                 return; // skip further processing
 
             } else {
+                spmd_leader_set_spinning(true);
                 SRV_DBG("%s", "posting NEXT_RESPONSE\n");
 
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
@@ -7577,6 +7579,7 @@ void server_context::start_loop() {
         }
         spmd_prefill_warmup(impl->ctx_tgt);
         spmd_warm_buckets(impl->ctx_tgt, impl->ctx_dft, impl->spec.get());
+        spmd_leader_set_spinning(false);
     }
     if (impl->pp_cfg.is_worker()) {
         pp_serve(impl->pp_cfg, impl->ctx_tgt, impl->ctx_dft, impl->spec.get(), &impl->pp_stop);

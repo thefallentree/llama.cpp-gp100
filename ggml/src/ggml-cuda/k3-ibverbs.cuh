@@ -42,6 +42,7 @@ struct ggml_cuda_k3_large_req {
 //   GGML_CUDA_K3_SMALL_DUAL_NUMA 0 (default) or 1 (split-NUMA direct2: TX/r2 on R2_CPU, RX/RDMA/r3 on CPU)
 //   GGML_CUDA_K3_R2_CPU          NUMA 1 CPU core for dedicated r2 thread when dual_numa=1 (default 53)
 //   GGML_CUDA_K3_DUAL_NUMA_R2_NT 1 (default, NT stores in dual_numa r2) or 0 (normal stores)
+//   GGML_CUDA_K3_AUTO_IDLE       1 (default, park spin/r2 threads & block ctrl CQ when idle) or 0 (always spin)
 
 GGML_BACKEND_API bool ggml_cuda_k3_enabled(void);
 GGML_BACKEND_API int  ggml_cuda_k3_rank(void);
@@ -127,6 +128,11 @@ GGML_BACKEND_API bool ggml_cuda_k3_allgather_bytes(
     int root_or_neg1);
 
 GGML_BACKEND_API bool ggml_cuda_k3_barrier(struct ggml_cuda_k3_ctx * ctx);
+
+// Hint K3 host spinning threads (k3_spin_main, k3_r2_main) and idle ctrl_rdma wait to enter/exit
+// zero-CPU idle parking when GGML_CUDA_K3_AUTO_IDLE=1 (default). Safe to call from any thread.
+GGML_BACKEND_API void ggml_cuda_k3_set_spin_active(struct ggml_cuda_k3_ctx * ctx, bool active);
+GGML_BACKEND_API void ggml_cuda_k3_set_spin_active_global(bool active);
 
 // Gathers per-rank top-k candidates (ids, vals, optional nan flags) onto rank 0
 // and writes the merged descending-value (tie-break ascending-id) top-k on rank 0.

@@ -35,6 +35,7 @@ enum spmd_op : uint32_t {
     SPMD_OP_DFT_PROCESS    = 11,
     SPMD_OP_DFT_MEM_SEQ_RM = 12,
     SPMD_OP_DFT_MEM_CLEAR  = 13,
+    SPMD_OP_IDLE           = 14,
 };
 
 enum spmd_dft_embd_mode : uint8_t {
@@ -138,7 +139,23 @@ static void reset_kv_valid_hint() {
     }
 }
 
+using k3_set_spin_active_global_t = void (*)(bool active);
+
+static void set_k3_spin_active(bool active) {
+    static k3_set_spin_active_global_t fn = []() -> k3_set_spin_active_global_t {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        if (!reg) {
+            return nullptr;
+        }
+        return (k3_set_spin_active_global_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_k3_set_spin_active_global");
+    }();
+    if (fn != nullptr) {
+        fn(active);
+    }
+}
+
 static std::atomic<bool> g_leader_active{false};
+static std::atomic<bool> g_leader_spinning{true};
 static std::mutex        g_leader_mu;
 static int32_t           g_tp_topk_k     = 0;
 static float             g_tp_topk_min_p = 0.0f;
@@ -262,6 +279,29 @@ void spmd_leader_set_active(bool active) {
     }
 }
 
+void spmd_leader_set_spinning(bool active) {
+    if (!spmd_is_leader_env() || !g_leader_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (active) {
+        if (g_leader_spinning.load(std::memory_order_acquire)) {
+            return;
+        }
+        g_leader_spinning.store(true, std::memory_order_release);
+        set_k3_spin_active(true);
+        return;
+    }
+    if (!g_leader_spinning.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_leader_mu);
+        spmd_msg_hdr hdr = make_hdr(SPMD_OP_IDLE);
+        send_hdr_locked(hdr);
+    }
+    set_k3_spin_active(false);
+}
+
 void spmd_leader_shutdown() {
     if (!spmd_is_leader_env()) {
         return;
@@ -288,6 +328,7 @@ bool spmd_leader_process(llama_context * ctx_tgt, const common_batch & view, enu
     if (!g_leader_active.load(std::memory_order_acquire)) {
         return true;
     }
+    spmd_leader_set_spinning(true);
     std::lock_guard<std::mutex> lock(g_leader_mu);
 
     const uint32_t n_tok = (uint32_t) view.tokens.size();
@@ -486,6 +527,7 @@ bool spmd_leader_dft_configure(bool dev_h_chain, int32_t top_k, bool host_embd, 
     if (!g_leader_active.load(std::memory_order_acquire)) {
         return true;
     }
+    spmd_leader_set_spinning(true);
     std::lock_guard<std::mutex> lock(g_leader_mu);
     spmd_msg_hdr hdr = make_hdr(SPMD_OP_DFT_CONFIG);
     hdr.i0     = dev_h_chain ? 1 : 0;
@@ -522,6 +564,7 @@ bool spmd_leader_dft_step1(
     if (!g_leader_active.load(std::memory_order_acquire)) {
         return true;
     }
+    spmd_leader_set_spinning(true);
     std::lock_guard<std::mutex> lock(g_leader_mu);
     spmd_msg_hdr hdr = make_hdr(SPMD_OP_DFT_STEP1);
     hdr.i0 = (int32_t) tok;
@@ -546,6 +589,7 @@ bool spmd_leader_dft_process(
     if (!g_leader_active.load(std::memory_order_acquire)) {
         return true;
     }
+    spmd_leader_set_spinning(true);
     std::lock_guard<std::mutex> lock(g_leader_mu);
 
     const uint32_t n_tok = (uint32_t) view.tokens.size();
@@ -847,6 +891,8 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
         return nullptr;
     };
 
+    bool w_spinning = true;
+
     while (!(stop && stop->load(std::memory_order_relaxed))) {
         spmd_msg_hdr hdr{};
         if (!bcast_bytes(&hdr, sizeof(hdr))) {
@@ -864,11 +910,22 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
         }
 
         switch ((spmd_op) hdr.op) {
+            case SPMD_OP_IDLE:
+                if (w_spinning) {
+                    w_spinning = false;
+                    set_k3_spin_active(false);
+                }
+                break;
+
             case SPMD_OP_SHUTDOWN:
                 LOG_INF("server-spmd: worker rank %d received SHUTDOWN\n", rank);
                 return;
 
             case SPMD_OP_PROCESS: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
                 const uint32_t n_tok = (uint32_t) hdr.i0;
                 const size_t rec_bytes   = (size_t) n_tok * sizeof(spmd_tok_rec);
                 const size_t extra_bytes = (size_t) hdr.n_extra_seqs * sizeof(int32_t);
@@ -1087,6 +1144,10 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
                 break;
 
             case SPMD_OP_DFT_CONFIG: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
                 if (ctx_dft == nullptr || batch_dft == nullptr) {
                     LOG_ERR("server-spmd: worker rank %d received DFT_CONFIG but ctx_dft is null (pass -md <mtp.gguf> --spec-type draft-mtp with LLAMA_MTP_TP6=1)\n",
                             rank);
@@ -1153,6 +1214,10 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
             } break;
 
             case SPMD_OP_DFT_STEP1: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
                 if (ctx_dft == nullptr || batch_dft == nullptr) {
                     LOG_ERR("server-spmd: worker rank %d received DFT_STEP1 with null ctx_dft\n", rank);
                     fflush(nullptr);
@@ -1205,6 +1270,10 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
             } break;
 
             case SPMD_OP_DFT_PROCESS: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
                 if (ctx_dft == nullptr || batch_dft == nullptr) {
                     LOG_ERR("server-spmd: worker rank %d received DFT_PROCESS with null ctx_dft\n", rank);
                     fflush(nullptr);

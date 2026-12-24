@@ -9315,8 +9315,8 @@ static bool ggml_backend_cuda_comm_k3_sg_capture_launch(
     ctx0->sync_kv_valid_hint_async(ctx0->stream());
     ggml_cuda_set_device(ctx1->device);
     ctx1->sync_kv_valid_hint_async(ctx1->stream());
-    k3_par_submit_graph_launch(comm_ctx, ctx0, ctx1, exec0, exec1);
     ggml_cuda_k3_advance_small_seq(comm_ctx->k3_ctx, n_ars);
+    k3_par_submit_graph_launch(comm_ctx, ctx0, ctx1, exec0, exec1);
 
     fprintf(stderr, "[K3_SG_OV] sg=%zu ars=%u ov_ars=%u\n", n_sg, n_ars, n_ov_ars);
 
@@ -9356,8 +9356,8 @@ static int ggml_backend_cuda_comm_k3_sg_replay(
     ctx0->sync_kv_valid_hint_async(ctx0->stream());
     ggml_cuda_set_device(ctx1->device);
     ctx1->sync_kv_valid_hint_async(ctx1->stream());
-    k3_par_submit_graph_launch(comm_ctx, ctx0, ctx1, (cudaGraphExec_t) exec0, (cudaGraphExec_t) exec1);
     ggml_cuda_k3_advance_small_seq(comm_ctx->k3_ctx, n_ars);
+    k3_par_submit_graph_launch(comm_ctx, ctx0, ctx1, (cudaGraphExec_t) exec0, (cudaGraphExec_t) exec1);
     return 1;
 #else
     GGML_UNUSED(comm_ctx_v); GGML_UNUSED(exec0); GGML_UNUSED(exec1);
@@ -9942,6 +9942,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_k3_barrier_global") == 0) {
         return (void *)ggml_cuda_k3_barrier_global;
+    }
+    if (strcmp(name, "ggml_cuda_k3_set_spin_active_global") == 0) {
+        return (void *)ggml_cuda_k3_set_spin_active_global;
     }
     if (strcmp(name, "ggml_backend_comm_k3_sg_check") == 0) {
         return (void *)ggml_backend_cuda_comm_k3_sg_check;

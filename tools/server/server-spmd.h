@@ -23,6 +23,7 @@ bool spmd_mtp_tp6_env();
 
 // Enable leader broadcasts only after load_model() completes (when workers enter spmd_serve).
 void spmd_leader_set_active(bool active);
+void spmd_leader_set_spinning(bool active);
 void spmd_leader_shutdown();
 
 void spmd_leader_set_tp_gpu_topk(int32_t k, float min_p);

@@ -1581,6 +1581,8 @@ bool ggml_cuda_k3_allgather_rows_i32(
 bool ggml_cuda_k3_broadcast_bytes(struct ggml_cuda_k3_ctx *, void *, size_t, int) { return false; }
 bool ggml_cuda_k3_allgather_bytes(struct ggml_cuda_k3_ctx *, const void *, size_t, void *, int) { return false; }
 bool ggml_cuda_k3_barrier(struct ggml_cuda_k3_ctx *) { return false; }
+void ggml_cuda_k3_set_spin_active(struct ggml_cuda_k3_ctx *, bool) {}
+void ggml_cuda_k3_set_spin_active_global(bool) {}
 bool ggml_cuda_k3_gather_topk(
         struct ggml_cuda_k3_ctx *, int, int,
         const int32_t *, const float *, const int32_t *,

@@ -4,6 +4,7 @@
 #include <immintrin.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -248,6 +250,7 @@ struct k3_env_cfg {
     bool                     ctrl_rdma              = true;
     int                      r2_cpu                 = 53;
     bool                     dual_numa_r2_nt        = true;
+    bool                     auto_idle              = true;
 };
 
 static double now_us() {
@@ -373,6 +376,9 @@ static k3_env_cfg read_env_cfg() {
     }
     if (const char * s = getenv("GGML_CUDA_K3_DUAL_NUMA_R2_NT"); s && s[0] != '\0') {
         cfg.dual_numa_r2_nt = (atoi(s) != 0);
+    }
+    if (const char * s = getenv("GGML_CUDA_K3_AUTO_IDLE"); s && s[0] != '\0') {
+        cfg.auto_idle = (atoi(s) != 0);
     }
     return cfg;
 }
@@ -1888,6 +1894,7 @@ struct ggml_cuda_k3_ctx {
 
     // Dedicated RoCEv2 control/topk RDMA QPs (separate from spin_thread's hca[k].qp/cq)
     bool            ctrl_rdma_ok = false;
+    ibv_comp_channel * ctrl_rch[2]{ nullptr, nullptr };
     ibv_cq *        ctrl_scq[2]{ nullptr, nullptr };
     ibv_cq *        ctrl_rcq[2]{ nullptr, nullptr };
     ibv_qp *        ctrl_qp[2]{ nullptr, nullptr };
@@ -1907,17 +1914,38 @@ struct ggml_cuda_k3_ctx {
     uint32_t        ctrl_topk_seq  = 0;
 
     // Host <-> spin_thread coordination (single producer host, single consumer spin_thread)
-    std::atomic<bool>     stop{ false };
-    std::atomic<bool>     failed{ false };
-    std::atomic<uint32_t> large_req_seq{ 0 };
-    std::atomic<uint32_t> large_done_seq{ 0 };
-    k3_large_desc         large_desc{};
-    uint32_t              host_small_seq = 0;
-    uint32_t              host_large_seq = 0;
-    bool                  large_active   = false;
-    std::thread           spin_thread;
-    std::thread           r2_thread;
+    std::atomic<bool>       stop{ false };
+    std::atomic<bool>       failed{ false };
+    std::atomic<bool>       spin_want_active{ true };
+    std::atomic<bool>       spin_parked{ false };
+    std::atomic<bool>       r2_parked{ false };
+    std::mutex              spin_mu;
+    std::condition_variable spin_cv;
+    std::atomic<uint32_t>   large_req_seq{ 0 };
+    std::atomic<uint32_t>   large_done_seq{ 0 };
+    k3_large_desc           large_desc{};
+    std::atomic<uint32_t>   host_small_seq{ 0 };
+    uint32_t                host_large_seq = 0;
+    bool                    large_active   = false;
+    std::thread             spin_thread;
+    std::thread             r2_thread;
 };
+
+static inline void k3_wake_threads(ggml_cuda_k3_ctx * ctx) {
+    if (!ctx) {
+        return;
+    }
+    if (ctx->spin_want_active.load(std::memory_order_relaxed) &&
+        !ctx->spin_parked.load(std::memory_order_acquire) &&
+        !ctx->r2_parked.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx->spin_mu);
+        ctx->spin_want_active.store(true, std::memory_order_release);
+    }
+    ctx->spin_cv.notify_all();
+}
 
 static std::mutex          g_k3_singleton_mu;
 static ggml_cuda_k3_ctx *  g_k3_singleton = nullptr;
@@ -2750,6 +2778,19 @@ static void k3_r2_main(ggml_cuda_k3_ctx * ctx) {
         uint32_t gf0 = __atomic_load_n((const uint32_t *)&d2_slot.gf0, __ATOMIC_ACQUIRE);
         uint32_t gf1 = __atomic_load_n((const uint32_t *)&d2_slot.gf1, __ATOMIC_ACQUIRE);
         if (gf0 != r2_seq && gf1 != r2_seq) {
+            if (ctx->cfg.auto_idle &&
+                !ctx->spin_want_active.load(std::memory_order_acquire) &&
+                ctx->host_small_seq.load(std::memory_order_acquire) == (r2_seq - 1u)) {
+                std::unique_lock<std::mutex> lock(ctx->spin_mu);
+                ctx->r2_parked.store(true, std::memory_order_release);
+                ctx->spin_cv.wait(lock, [&]() {
+                    return ctx->stop.load(std::memory_order_acquire) ||
+                           ctx->spin_want_active.load(std::memory_order_acquire) ||
+                           ctx->host_small_seq.load(std::memory_order_acquire) != (r2_seq - 1u);
+                });
+                ctx->r2_parked.store(false, std::memory_order_release);
+                continue;
+            }
             _mm_pause();
             continue;
         }
@@ -3050,6 +3091,22 @@ static void k3_spin_main(ggml_cuda_k3_ctx * ctx) {
             continue;
         }
 
+        if (ctx->cfg.auto_idle &&
+            !ctx->spin_want_active.load(std::memory_order_acquire) &&
+            ctx->host_small_seq.load(std::memory_order_acquire) == (cpu_seq - 1u) &&
+            ctx->large_req_seq.load(std::memory_order_acquire) == large_done) {
+            std::unique_lock<std::mutex> lock(ctx->spin_mu);
+            ctx->spin_parked.store(true, std::memory_order_release);
+            ctx->spin_cv.wait(lock, [&]() {
+                return ctx->stop.load(std::memory_order_acquire) ||
+                       ctx->spin_want_active.load(std::memory_order_acquire) ||
+                       ctx->host_small_seq.load(std::memory_order_acquire) != (cpu_seq - 1u) ||
+                       ctx->large_req_seq.load(std::memory_order_acquire) != large_done;
+            });
+            ctx->spin_parked.store(false, std::memory_order_release);
+            continue;
+        }
+
         _mm_pause();
     }
 }
@@ -3083,7 +3140,15 @@ static void ctrl_rdma_destroy(ggml_cuda_k3_ctx * ctx) {
         if (ctx->ctrl_mr_tx[k]) { ibv_dereg_mr(ctx->ctrl_mr_tx[k]);   ctx->ctrl_mr_tx[k] = nullptr; }
         if (ctx->ctrl_mr_rx[k]) { ibv_dereg_mr(ctx->ctrl_mr_rx[k]);   ctx->ctrl_mr_rx[k] = nullptr; }
         if (ctx->ctrl_scq[k])   { ibv_destroy_cq(ctx->ctrl_scq[k]);   ctx->ctrl_scq[k] = nullptr; }
+        if (ctx->ctrl_rch[k]) {
+            ibv_cq * ev_cq = nullptr;
+            void *   ev_ctx = nullptr;
+            while (ibv_get_cq_event(ctx->ctrl_rch[k], &ev_cq, &ev_ctx) == 0) {
+                ibv_ack_cq_events(ev_cq, 1);
+            }
+        }
         if (ctx->ctrl_rcq[k])   { ibv_destroy_cq(ctx->ctrl_rcq[k]);   ctx->ctrl_rcq[k] = nullptr; }
+        if (ctx->ctrl_rch[k])   { ibv_destroy_comp_channel(ctx->ctrl_rch[k]); ctx->ctrl_rch[k] = nullptr; }
         if (ctx->ctrl_rx_buf[k]) { free(ctx->ctrl_rx_buf[k]);         ctx->ctrl_rx_buf[k] = nullptr; }
         ctx->ctrl_rx_posted[k] = 0;
         ctx->ctrl_tx_posted[k] = 0;
@@ -3187,6 +3252,27 @@ static bool ctrl_rdma_wait_imm(ggml_cuda_k3_ctx * ctx, int k, uint32_t want_imm,
     ibv_wc wc{};
     uint64_t spins = 0;
     const double t0 = now_us();
+    int cur_sleep_us = sleep_us;
+
+    auto handle_wc = [&]() -> bool {
+        if (wc.status != IBV_WC_SUCCESS) {
+            fprintf(stderr, "[k3] ctrl RCQ error on %s: status=%d (%s)\n",
+                    ctx->hca[k].name, (int)wc.status, ibv_wc_status_str(wc.status));
+            return false;
+        }
+        if (--ctx->ctrl_rx_posted[k] < 96) {
+            if (!ctrl_rdma_post_recvs(ctx, k, 96)) {
+                return false;
+            }
+        }
+        if (wc.imm_data != want_imm) {
+            fprintf(stderr, "[k3] ctrl RCQ imm mismatch on %s: got=0x%08x want=0x%08x\n",
+                    ctx->hca[k].name, wc.imm_data, want_imm);
+            return false;
+        }
+        return true;
+    };
+
     while (true) {
         const int n = ibv_poll_cq(ctx->ctrl_rcq[k], 1, &wc);
         if (n < 0) {
@@ -3194,30 +3280,56 @@ static bool ctrl_rdma_wait_imm(ggml_cuda_k3_ctx * ctx, int k, uint32_t want_imm,
             return false;
         }
         if (n == 1) {
-            if (wc.status != IBV_WC_SUCCESS) {
-                fprintf(stderr, "[k3] ctrl RCQ error on %s: status=%d (%s)\n",
-                        ctx->hca[k].name, (int)wc.status, ibv_wc_status_str(wc.status));
-                return false;
-            }
-            if (--ctx->ctrl_rx_posted[k] < 96) {
-                if (!ctrl_rdma_post_recvs(ctx, k, 96)) {
-                    return false;
-                }
-            }
-            if (wc.imm_data != want_imm) {
-                fprintf(stderr, "[k3] ctrl RCQ imm mismatch on %s: got=0x%08x want=0x%08x\n",
-                        ctx->hca[k].name, wc.imm_data, want_imm);
-                return false;
-            }
-            return true;
+            return handle_wc();
         }
         if (allow_idle_wait && ctx->stop.load(std::memory_order_relaxed)) {
             return false;
         }
-        if (++spins < 200000ULL) {
+        const uint64_t spin_limit = (allow_idle_wait && ctx->cfg.auto_idle && !ctx->spin_want_active.load(std::memory_order_acquire))
+            ? 2000ULL
+            : 200000ULL;
+        if (++spins < spin_limit) {
             _mm_pause();
+        } else if (allow_idle_wait) {
+            if (ctx->ctrl_rch[k] != nullptr && ctx->cfg.auto_idle) {
+                if (ibv_req_notify_cq(ctx->ctrl_rcq[k], 0) == 0) {
+                    const int n2 = ibv_poll_cq(ctx->ctrl_rcq[k], 1, &wc);
+                    if (n2 < 0) {
+                        fprintf(stderr, "[k3] ctrl ibv_poll_cq(rcq %s) failed\n", ctx->hca[k].name);
+                        return false;
+                    }
+                    if (n2 == 1) {
+                        return handle_wc();
+                    }
+                    struct pollfd pfd{};
+                    pfd.fd = ctx->ctrl_rch[k]->fd;
+                    pfd.events = POLLIN;
+                    const int pr = poll(&pfd, 1, 200);
+                    if (pr > 0) {
+                        ibv_cq * ev_cq = nullptr;
+                        void *   ev_ctx = nullptr;
+                        while (ibv_get_cq_event(ctx->ctrl_rch[k], &ev_cq, &ev_ctx) == 0) {
+                            ibv_ack_cq_events(ev_cq, 1);
+                        }
+                        spins = 0;
+                        continue;
+                    }
+                    if (pr == 0 || errno == EINTR) {
+                        if (ctx->stop.load(std::memory_order_relaxed)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
+                usleep(2000);
+            } else {
+                usleep((useconds_t)cur_sleep_us);
+                if (ctx->cfg.auto_idle && cur_sleep_us < 2000) {
+                    cur_sleep_us = std::min(2000, cur_sleep_us * 2);
+                }
+            }
         } else {
-            if (!allow_idle_wait && now_us() - t0 > (double)K3_CTRL_TIMEOUT_S * 1.0e6) {
+            if (now_us() - t0 > (double)K3_CTRL_TIMEOUT_S * 1.0e6) {
                 fprintf(stderr, "[k3] ctrl RCQ wait timeout on %s (want=0x%08x)\n", ctx->hca[k].name, want_imm);
                 return false;
             }
@@ -3243,8 +3355,19 @@ static bool ctrl_rdma_init(ggml_cuda_k3_ctx * ctx) {
         }
         memset(ctx->ctrl_rx_buf[k], 0, K3_CTRL_RX_TOTAL_BYTES);
         k3_hca & h = ctx->hca[k];
+        ctx->ctrl_rch[k] = ibv_create_comp_channel(h.ctx);
+        if (ctx->ctrl_rch[k]) {
+            const int fl = fcntl(ctx->ctrl_rch[k]->fd, F_GETFL);
+            if (fl >= 0 && fcntl(ctx->ctrl_rch[k]->fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+                fprintf(stderr, "[k3] warn: ctrl comp_channel fcntl O_NONBLOCK(%s) failed: %s\n", h.name, strerror(errno));
+                ibv_destroy_comp_channel(ctx->ctrl_rch[k]);
+                ctx->ctrl_rch[k] = nullptr;
+            }
+        } else {
+            fprintf(stderr, "[k3] warn: ctrl ibv_create_comp_channel(%s) failed: %s\n", h.name, strerror(errno));
+        }
         ctx->ctrl_scq[k] = ibv_create_cq(h.ctx, 128, nullptr, nullptr, 0);
-        ctx->ctrl_rcq[k] = ibv_create_cq(h.ctx, 256, nullptr, nullptr, 0);
+        ctx->ctrl_rcq[k] = ibv_create_cq(h.ctx, 256, nullptr, ctx->ctrl_rch[k], 0);
         if (!ctx->ctrl_scq[k] || !ctx->ctrl_rcq[k]) {
             ctrl_rdma_destroy(ctx);
             return false;
@@ -3703,7 +3826,7 @@ ggml_cuda_k3_ctx * ggml_cuda_k3_init(int dev0, int dev1) {
     else if (ctx->cfg.small_mode == K3_SMALL_P2P_PUSH) smode_str = "p2p_push";
 
     fprintf(stderr,
-            "[k3] init OK rank=%d dev=(%d,%d) hca=(%s->r%d, %s->r%d) cpu=%d fp16_wire=%d q8_wire=%d dual_dma=%d small_mode=%s small_max=%zu r3_nt=%d dual_numa=%d dual_numa_mblk=%d r2_cpu=%d r2_nt=%d direct2_mblk=%d(%d@>=%zu) sub=%zu ctrl_rdma=%d port=%d/%d\n",
+            "[k3] init OK rank=%d dev=(%d,%d) hca=(%s->r%d, %s->r%d) cpu=%d fp16_wire=%d q8_wire=%d dual_dma=%d small_mode=%s small_max=%zu r3_nt=%d dual_numa=%d dual_numa_mblk=%d r2_cpu=%d r2_nt=%d direct2_mblk=%d(%d@>=%zu) sub=%zu ctrl_rdma=%d auto_idle=%d port=%d/%d\n",
             cfg.rank, dev0, dev1,
             ctx->hca[0].name, ctx->hca[0].peer_rank,
             ctx->hca[1].name, ctx->hca[1].peer_rank,
@@ -3711,7 +3834,7 @@ ggml_cuda_k3_ctx * ggml_cuda_k3_init(int dev0, int dev1) {
             (int)ctx->cfg.small_r3_nt,
             (int)ctx->cfg.small_dual_numa, (int)ctx->cfg.dual_numa_mblk, ctx->cfg.r2_cpu, (int)ctx->cfg.dual_numa_r2_nt,
             (int)cfg.direct2_mblk, cfg.direct2_mblk_blocks, cfg.direct2_mblk_min_bytes,
-            cfg.sub_bytes, (int)ctx->ctrl_rdma_ok,
+            cfg.sub_bytes, (int)ctx->ctrl_rdma_ok, (int)ctx->cfg.auto_idle,
             cfg.base_port, cfg.base_port + 10);
 
     restore_device(prev_dev);
@@ -3741,7 +3864,11 @@ void ggml_cuda_k3_free(ggml_cuda_k3_ctx * ctx) {
     int prev_dev = -1;
     cudaGetDevice(&prev_dev);
 
-    ctx->stop.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(ctx->spin_mu);
+        ctx->stop.store(true, std::memory_order_release);
+    }
+    ctx->spin_cv.notify_all();
     if (ctx->spin_thread.joinable()) {
         ctx->spin_thread.join();
     }
@@ -3839,8 +3966,31 @@ bool ggml_cuda_k3_fp16_wire(const ggml_cuda_k3_ctx * ctx) {
 }
 
 void ggml_cuda_k3_advance_small_seq(ggml_cuda_k3_ctx * ctx, uint32_t delta) {
-    if (ctx) {
-        ctx->host_small_seq += delta;
+    if (ctx && delta > 0u) {
+        ctx->host_small_seq.fetch_add(delta, std::memory_order_release);
+        k3_wake_threads(ctx);
+    }
+}
+
+void ggml_cuda_k3_set_spin_active(ggml_cuda_k3_ctx * ctx, bool active) {
+    if (!ctx || !ctx->cfg.auto_idle) {
+        return;
+    }
+    if (active) {
+        k3_wake_threads(ctx);
+        return;
+    }
+    if (!ctx->spin_want_active.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ctx->spin_mu);
+    ctx->spin_want_active.store(false, std::memory_order_release);
+}
+
+void ggml_cuda_k3_set_spin_active_global(bool active) {
+    std::lock_guard<std::mutex> lock(g_k3_singleton_mu);
+    if (g_k3_singleton) {
+        ggml_cuda_k3_set_spin_active(g_k3_singleton, active);
     }
 }
 
@@ -4116,7 +4266,7 @@ bool ggml_cuda_k3_allreduce_large_submit(
     ctx->large_desc.p2p_reduced    = use_p2p_reduce ? 1u : 0u;
     ctx->large_desc.is_allgather   = 0u;
     ctx->large_desc.ag_use_u16     = 0u;
-    ctx->large_desc.wait_small_seq = ctx->host_small_seq;
+    ctx->large_desc.wait_small_seq = ctx->host_small_seq.load(std::memory_order_relaxed);
     ctx->large_desc.req_seq        = next_seq;
     ctx->large_active              = true;
 
@@ -4130,6 +4280,7 @@ bool ggml_cuda_k3_allreduce_large_submit(
 
     // Wake NUMA 0 spin thread
     ctx->large_req_seq.store(next_seq, std::memory_order_release);
+    k3_wake_threads(ctx);
     restore_cur_dev();
     return true;
 }
@@ -4443,11 +4594,12 @@ bool ggml_cuda_k3_allgather_rows_i32(
         ctx->large_desc.ag_peer_bytes[k]   = pcnt * row_bytes;
         ctx->large_desc.ag_peer_tmp_off[k] = (size_t)pr * tmp_stride;
     }
-    ctx->large_desc.wait_small_seq = ctx->host_small_seq;
+    ctx->large_desc.wait_small_seq = ctx->host_small_seq.load(std::memory_order_relaxed);
     ctx->large_desc.req_seq        = next_seq;
     ctx->large_active              = true;
 
     ctx->large_req_seq.store(next_seq, std::memory_order_release);
+    k3_wake_threads(ctx);
     while (ctx->large_done_seq.load(std::memory_order_acquire) != next_seq) {
         if (ctx->stop.load(std::memory_order_relaxed)) {
             ctx->large_active = false;
@@ -4519,6 +4671,15 @@ bool ggml_cuda_k3_allreduce_launch(
         // Small path: CUDA-Graph capture safe!
         int prev_dev = -1;
         cudaGetDevice(&prev_dev);
+
+        // Update host_small_seq and wake spinning threads BEFORE launching non-captured GPU kernels.
+        cudaStreamCaptureStatus cap0 = cudaStreamCaptureStatusNone;
+        cudaSetDevice(ctx->dev0);
+        cudaStreamIsCapturing(cs0, &cap0);
+        if (cap0 == cudaStreamCaptureStatusNone) {
+            ctx->host_small_seq.fetch_add(1u, std::memory_order_release);
+            k3_wake_threads(ctx);
+        }
 
         const int mode = !is_f32 ? K3_MODE_F16 : (use_f16_wire ? K3_MODE_F32_TO_F16 : K3_MODE_F32);
         const bool use_p2p_push = (ctx->cfg.small_mode == K3_SMALL_P2P_PUSH) &&
@@ -4597,12 +4758,6 @@ bool ggml_cuda_k3_allreduce_launch(
                 ctx->d0_peer_ready_dev, ctx->d1_done_dev, ctx->d1_seq, cs1);
         }
 
-        cudaStreamCaptureStatus cap0 = cudaStreamCaptureStatusNone;
-        cudaSetDevice(ctx->dev0);
-        cudaStreamIsCapturing(cs0, &cap0);
-        if (cap0 == cudaStreamCaptureStatusNone) {
-            ctx->host_small_seq++;
-        }
         restore_device(prev_dev);
         return true;
     }

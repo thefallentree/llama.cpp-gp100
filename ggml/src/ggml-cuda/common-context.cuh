@@ -377,26 +377,57 @@ struct ggml_backend_cuda_context {
     const void *        mmid16_pcache_ids  = nullptr;
     int64_t             mmid16_pcache_key  = -1;
 
-    // sm_60 fused engine (fn-engine.cuh): the fp16 activations of the vectors that mat-vecs read, by tensor. The keys
-    // are tensor pointers, so they are cleared at the top of every graph compute (of every window when the graph is
-    // computed in parts, see window_active); the buffers are kept.
+    // sm_60 fused engine (fn-engine.cuh) & Native Planar Dense Engine (fn-nemochonk.cuh) activation cache:
+    // Pre-allocated once in ggml_cuda_fn_planes_optimize() before CUDA graph capture so graph_compute / capture
+    // never calls cudaMalloc. Cleared at the top of every graph compute (of every window when window_active).
     struct fn_act_slot {
-        const ggml_tensor * key      = nullptr;
-        int                 n        = 0;
-        int                 nt       = 0;
-        bool                full     = false; // the activations are (or will be, in stream order) written, not only the scales
-        uint64_t            last_use = 0;
-        char *              mem      = nullptr;
-        size_t              cap      = 0;
+        const ggml_tensor * key       = nullptr;
+        const void *        data      = nullptr;
+        size_t              src_bytes = 0;
+        int64_t             stride_t  = 0;
+        int                 n         = 0;
+        int                 nt        = 0;
+        bool                full      = false;
+        uint64_t            last_use  = 0;
+        char *              mem       = nullptr;
+        size_t              cap       = 0;
     };
-    fn_act_slot fn_act[4];
-    uint64_t    fn_act_clock = 0;
+    fn_act_slot fn_act[8];
+    uint64_t    fn_act_clock      = 0;
+    int         fn_act_prealloc_n = 0;
 
     void fn_act_clear() {
         for (auto & s : fn_act) {
-            s.key = nullptr;
+            s.key       = nullptr;
+            s.data      = nullptr;
+            s.src_bytes = 0;
+            s.stride_t  = 0;
+            s.full      = false;
         }
     }
+
+    void fn_act_invalidate_overlap(const void * dst_data, const size_t dst_bytes) {
+        if (dst_data == nullptr || dst_bytes == 0) {
+            return;
+        }
+        const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst_data);
+        const uintptr_t d1 = d0 + dst_bytes;
+        for (auto & s : fn_act) {
+            if (s.key == nullptr || s.data == nullptr || s.src_bytes == 0) {
+                continue;
+            }
+            const uintptr_t s0 = reinterpret_cast<uintptr_t>(s.data);
+            const uintptr_t s1 = s0 + s.src_bytes;
+            if (d0 < s1 && s0 < d1) {
+                s.key       = nullptr;
+                s.data      = nullptr;
+                s.src_bytes = 0;
+                s.stride_t  = 0;
+                s.full      = false;
+            }
+        }
+    }
+
     void fn_act_free() {
         for (auto & s : fn_act) {
             if (s.mem != nullptr) {
@@ -405,6 +436,7 @@ struct ggml_backend_cuda_context {
             }
             s.cap = 0;
         }
+        fn_act_prealloc_n = 0;
         fn_act_clear();
     }
 
@@ -514,14 +546,24 @@ struct ggml_backend_cuda_context {
         cap = 0;
     }
 
+    // cached grouping buffer for mmid_iq_vec_grp (reused across gate/up/down sharing the same ids)
+    const ggml_tensor * mmid_iq_grp_ids      = nullptr;
+    const void *        mmid_iq_grp_ids_data = nullptr;
+    int                 mmid_iq_grp_nhot     = 0;
+    int                 mmid_iq_grp_n_all    = 0;
+
     void mmid16_cache_clear() {
-        mmid16_cache_src1  = nullptr;
-        mmid16_cache_data  = nullptr;
-        mmid16_cache_key   = -1;
-        mmid16_pcache_src1 = nullptr;
-        mmid16_pcache_data = nullptr;
-        mmid16_pcache_ids  = nullptr;
-        mmid16_pcache_key  = -1;
+        mmid16_cache_src1    = nullptr;
+        mmid16_cache_data    = nullptr;
+        mmid16_cache_key     = -1;
+        mmid16_pcache_src1   = nullptr;
+        mmid16_pcache_data   = nullptr;
+        mmid16_pcache_ids    = nullptr;
+        mmid16_pcache_key    = -1;
+        mmid_iq_grp_ids      = nullptr;
+        mmid_iq_grp_ids_data = nullptr;
+        mmid_iq_grp_nhot     = 0;
+        mmid_iq_grp_n_all    = 0;
     }
     void mmid16_cache_free() {
         if (mmid16_cache_mem != nullptr) {
@@ -778,77 +820,6 @@ struct ggml_backend_cuda_context {
     void      sync_kv_valid_hint_async(cudaStream_t s);
     void      kv_valid_hint_free();
 
-    // Native Planar Dense Engine activation cache (fn-nemochonk.cuh).
-    // Pre-allocated once in ggml_cuda_fn_planes_optimize() before CUDA graph capture so
-    // graph_compute / capture never calls cudaMalloc.
-    struct fn_act_slot {
-        const ggml_tensor * key       = nullptr;
-        const void *        data      = nullptr;
-        size_t              src_bytes = 0;
-        int64_t             stride_t  = 0;
-        int                 n         = 0;
-        int                 nt        = 0;
-        bool                full      = false;
-        uint64_t            last_use  = 0;
-        char *              mem       = nullptr;
-        size_t              cap       = 0;
-    };
-    fn_act_slot fn_act[8];
-    uint64_t    fn_act_clock      = 0;
-    int         fn_act_prealloc_n = 0;
-
-    std::unordered_set<uint64_t> fn_planes_uids;
-    bool fn_planes_seen(const uint64_t uid) {
-        if (fn_planes_uids.size() > 4096) {
-            fn_planes_uids.clear();
-        }
-        return fn_planes_uids.insert(uid).second;
-    }
-
-    void fn_act_clear() {
-        for (auto & s : fn_act) {
-            s.key       = nullptr;
-            s.data      = nullptr;
-            s.src_bytes = 0;
-            s.stride_t  = 0;
-            s.full      = false;
-        }
-    }
-
-    void fn_act_invalidate_overlap(const void * dst_data, const size_t dst_bytes) {
-        if (dst_data == nullptr || dst_bytes == 0) {
-            return;
-        }
-        const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst_data);
-        const uintptr_t d1 = d0 + dst_bytes;
-        for (auto & s : fn_act) {
-            if (s.key == nullptr || s.data == nullptr || s.src_bytes == 0) {
-                continue;
-            }
-            const uintptr_t s0 = reinterpret_cast<uintptr_t>(s.data);
-            const uintptr_t s1 = s0 + s.src_bytes;
-            if (d0 < s1 && s0 < d1) {
-                s.key       = nullptr;
-                s.data      = nullptr;
-                s.src_bytes = 0;
-                s.stride_t  = 0;
-                s.full      = false;
-            }
-        }
-    }
-
-    void fn_act_free() {
-        for (auto & s : fn_act) {
-            if (s.mem != nullptr) {
-                cudaFree(s.mem);
-                s.mem = nullptr;
-            }
-            s.cap = 0;
-        }
-        fn_act_prealloc_n = 0;
-        fn_act_clear();
-    }
-
     // Declared before cuda_graphs so CUDA graph instances are destroyed before fn_act buffers are freed.
     struct fn_act_raii_cleanup {
         ggml_backend_cuda_context * owner = nullptr;
@@ -872,89 +843,6 @@ struct ggml_backend_cuda_context {
     using q5_0_f16_cache_state = ggml_cuda_q5_0_f16_cache_state;
 
     q5_0_f16_cache_state q5_0_f16_cache;
-
-    // Hot/cold MoE expert cache, host tier (moe-host.cuh), and sm_60 IQ/Q2_0 cold-expert prefetch (mmid-f16-sm60.cu)
-    bool mmid_no_mmq         = false;
-    int  mmid_skip_from      = -1;
-    int  mmid_part_h         = 0;
-    int  mmid_part_k         = 0;
-    const char * mmid_cold_data = nullptr;
-    int  mmid_n_cold         = 0;
-    bool mmid_force_fallback = false;
-    bool mmid_cold_stage     = false;
-
-    ggml_cuda_cold_prefetch   cold_pf;
-    ggml_cuda_moe_host_triple moe_host;
-    mh_mailbox *              moe_host_mb     = nullptr;
-    uint32_t *                moe_host_dstate = nullptr;
-
-    // converted activations of the sm_60 MUL_MAT_ID mat-vec and prompt GEMM (mmid-f16-sm60.cu)
-    char *              mmid16_cache_mem   = nullptr;
-    size_t              mmid16_cache_cap   = 0;
-    const ggml_tensor * mmid16_cache_src1  = nullptr;
-    const void *        mmid16_cache_data  = nullptr;
-    int64_t             mmid16_cache_key   = -1;
-    char *              mmid16_pcache_mem  = nullptr;
-    size_t              mmid16_pcache_cap  = 0;
-    const ggml_tensor * mmid16_pcache_src1 = nullptr;
-    const void *        mmid16_pcache_data = nullptr;
-    const void *        mmid16_pcache_ids  = nullptr;
-    int64_t             mmid16_pcache_key  = -1;
-
-    // cached grouping buffer for mmid_iq_vec_grp (reused across gate/up/down sharing the same ids)
-    const ggml_tensor * mmid_iq_grp_ids      = nullptr;
-    const void *        mmid_iq_grp_ids_data = nullptr;
-    int                 mmid_iq_grp_nhot     = 0;
-    int                 mmid_iq_grp_n_all    = 0;
-
-    // expert cache (expert-cache.cuh)
-    const ggml_tensor * ec_last_ids = nullptr;
-    bool                ec_pending  = false;
-    cudaEvent_t         ec_event    = nullptr;
-    bool                ec_wait     = false;
-    bool                ec_pend     = false;
-    std::future<void>   ec_future;
-
-    // retired device buffers freed on context teardown (graphs may still reference earlier pointers)
-    std::vector<void *> retired_mem;
-
-    void retire_mem(char *& mem, size_t & cap) {
-        if (mem != nullptr) {
-            retired_mem.push_back(mem);
-            mem = nullptr;
-        }
-        cap = 0;
-    }
-
-    void mmid16_cache_clear() {
-        mmid16_cache_src1  = nullptr;
-        mmid16_cache_data  = nullptr;
-        mmid16_cache_key   = -1;
-        mmid16_pcache_src1 = nullptr;
-        mmid16_pcache_data = nullptr;
-        mmid16_pcache_ids  = nullptr;
-        mmid16_pcache_key  = -1;
-        mmid_iq_grp_ids      = nullptr;
-        mmid_iq_grp_ids_data = nullptr;
-        mmid_iq_grp_nhot     = 0;
-        mmid_iq_grp_n_all    = 0;
-    }
-
-    void mmid16_cache_free() {
-        if (mmid16_cache_mem != nullptr) {
-            cudaFree(mmid16_cache_mem);
-            mmid16_cache_mem = nullptr;
-        }
-        mmid16_cache_cap = 0;
-        if (mmid16_pcache_mem != nullptr) {
-            cudaFree(mmid16_pcache_mem);
-            mmid16_pcache_mem = nullptr;
-        }
-        mmid16_pcache_cap = 0;
-        mmid16_cache_clear();
-    }
-
-    unsigned long long * fn_dbg_get() { return nullptr; }
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

@@ -1,4 +1,5 @@
 #include "fn-nemochonk.cuh"
+#include "fn-engine.cuh"
 #include "common-arch.cuh"
 #include "common-fastdiv.cuh"
 #include "convert.cuh"
@@ -24,7 +25,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // Env kill-switches
 
-bool ggml_cuda_fn_enabled() {
+bool ggml_cuda_fn_nm_enabled() {
     static const bool enabled = getenv("GGML_CUDA_FN") != nullptr && atoi(getenv("GGML_CUDA_FN")) != 0;
     return enabled;
 }
@@ -67,7 +68,7 @@ static bool fn_debug() {
 bool ggml_cuda_fn_act_producer_fuse_enabled() {
     static const bool enabled = getenv("GGML_CUDA_FN_ACT_PRODUCER_FUSE") == nullptr ||
                                 atoi(getenv("GGML_CUDA_FN_ACT_PRODUCER_FUSE")) != 0;
-    return ggml_cuda_fn_enabled() && enabled;
+    return ggml_cuda_fn_nm_enabled() && enabled;
 }
 
 static bool fn_is_sm60(const int cc) {
@@ -234,7 +235,7 @@ static bool fn_dense_geometry(const int64_t cols, fn_dense_geom * gm = nullptr, 
 // Planar weight registry
 
 struct fn_plane_entry {
-    ggml_cuda_fn_plane plane;
+    ggml_cuda_fn_nm_plane plane;
     int                device = 0;
 };
 
@@ -242,7 +243,7 @@ static std::mutex                                       g_fn_mutex;
 static std::unordered_map<const void *, fn_plane_entry> g_fn_planes;
 static std::atomic<int>                                 g_fn_n_planes { 0 };
 
-bool ggml_cuda_fn_planar(const ggml_tensor * t, ggml_cuda_fn_plane * plane) {
+bool ggml_cuda_fn_nm_planar(const ggml_tensor * t, ggml_cuda_fn_nm_plane * plane) {
     if (t == nullptr || t->data == nullptr || g_fn_n_planes.load(std::memory_order_relaxed) == 0 ||
         (t->type != GGML_TYPE_Q5_0 && t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0)) {
         return false;
@@ -258,7 +259,7 @@ bool ggml_cuda_fn_planar(const ggml_tensor * t, ggml_cuda_fn_plane * plane) {
     return true;
 }
 
-void ggml_cuda_fn_planes_release(const void * base, const size_t size) {
+void ggml_cuda_fn_nm_planes_release(const void * base, const size_t size) {
     if (base == nullptr || size == 0 || g_fn_n_planes.load(std::memory_order_relaxed) == 0) {
         return;
     }
@@ -449,6 +450,9 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
     if (w == nullptr) {
         return false;
     }
+    if (ggml_cuda_fn_planar(w)) {
+        return false;
+    }
     const bool type_ok = (w->type == GGML_TYPE_Q5_0 && fn_p5_enabled()) ||
                          (w->type == GGML_TYPE_Q8_0 && fn_p8_enabled()) ||
                          (w->type == GGML_TYPE_Q4_0 && fn_p4_enabled());
@@ -518,12 +522,12 @@ static void fn_act_prealloc(ggml_backend_cuda_context & ctx) {
 // Defined in mm.cu (prewarms pinned small Q8_0 -> F16 weight cache before CUDA graph capture).
 void ggml_cuda_q8_0_small_f16_cache_prewarm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 
-void ggml_cuda_fn_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
+void ggml_cuda_fn_nm_planes_optimize(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph) {
     if (cgraph == nullptr) {
         return;
     }
     ggml_cuda_q8_0_small_f16_cache_prewarm(ctx, cgraph);
-    if (!ggml_cuda_fn_enabled()) {
+    if (!ggml_cuda_fn_nm_enabled()) {
         return;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -807,9 +811,9 @@ fn_p4_dequantize(const uint2 * __restrict__ W, const half * __restrict__ D,
     fn_store16<dst_t>(y + i * 16, s, q);
 }
 
-void ggml_cuda_fn_dequantize(const ggml_tensor * src0, void * dst, const ggml_type dst_type, cudaStream_t stream) {
-    ggml_cuda_fn_plane plane;
-    GGML_ASSERT(ggml_cuda_fn_planar(src0, &plane));
+void ggml_cuda_fn_nm_dequantize(const ggml_tensor * src0, void * dst, const ggml_type dst_type, cudaStream_t stream) {
+    ggml_cuda_fn_nm_plane plane;
+    GGML_ASSERT(ggml_cuda_fn_nm_planar(src0, &plane));
     const int64_t rows    = src0->ne[1];
     const int64_t cols    = src0->ne[0];
     const int     tpr     = (int) (cols / 16);
@@ -2109,8 +2113,8 @@ static bool fn_weight_info(const ggml_tensor * w, int * out_q, const float ** ou
     if (w == nullptr || w->data == nullptr) {
         return false;
     }
-    ggml_cuda_fn_plane plane;
-    if (ggml_cuda_fn_planar(w, &plane)) {
+    ggml_cuda_fn_nm_plane plane;
+    if (ggml_cuda_fn_nm_planar(w, &plane)) {
         if (out_q != nullptr) {
             *out_q = (plane.kind == GGML_CUDA_FN_PLANE_P5) ? 5 :
                      (plane.kind == GGML_CUDA_FN_PLANE_P4) ? 4 : 8;
@@ -2183,8 +2187,8 @@ static void fn_dense_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * w
 // ---------------------------------------------------------------------------------------------------------------
 // Public MUL_MAT & epilogue APIs
 
-bool ggml_cuda_fn_mul_mat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    if (!ggml_cuda_fn_enabled() || src0 == nullptr || src1 == nullptr || dst == nullptr) {
+bool ggml_cuda_fn_nm_mul_mat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (!ggml_cuda_fn_nm_enabled() || src0 == nullptr || src1 == nullptr || dst == nullptr) {
         return false;
     }
     int           q        = 0;
@@ -2274,12 +2278,12 @@ static void fn_mul_mat_impl(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
 }
 
-void ggml_cuda_fn_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+void ggml_cuda_fn_nm_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     fn_mul_mat_impl(ctx, src0, src1, dst, FN_EPI_NONE, 0.0f, 0.0f);
 }
 
 bool ggml_cuda_fn_mul_mat_relu_sqr_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    return ggml_cuda_fn_mul_mat_supported(src0, src1, dst);
+    return ggml_cuda_fn_nm_mul_mat_supported(src0, src1, dst);
 }
 
 void ggml_cuda_fn_mul_mat_relu_sqr(ggml_backend_cuda_context & ctx,
@@ -2289,7 +2293,7 @@ void ggml_cuda_fn_mul_mat_relu_sqr(ggml_backend_cuda_context & ctx,
 }
 
 bool ggml_cuda_fn_mul_mat_concat_supported(const ggml_tensor * mm, const ggml_tensor * prefix, const ggml_tensor * comb) {
-    if (!ggml_cuda_fn_enabled() || mm == nullptr || prefix == nullptr || comb == nullptr) {
+    if (!ggml_cuda_fn_nm_enabled() || mm == nullptr || prefix == nullptr || comb == nullptr) {
         return false;
     }
     if (mm->op != GGML_OP_MUL_MAT || comb->op != GGML_OP_CONCAT ||
@@ -2308,7 +2312,7 @@ bool ggml_cuda_fn_mul_mat_concat_supported(const ggml_tensor * mm, const ggml_te
         src1->ne[2] != 1 || src1->ne[3] != 1) {
         return false;
     }
-    if (!ggml_cuda_fn_mul_mat_supported(src0, src1, mm)) {
+    if (!ggml_cuda_fn_nm_mul_mat_supported(src0, src1, mm)) {
         return false;
     }
     if (prefix->type != GGML_TYPE_F32 || comb->type != GGML_TYPE_F32 ||
@@ -2423,8 +2427,8 @@ static bool fn_mm_has_fused_consumer(const ggml_cgraph * cgraph, const int mm_id
     return false;
 }
 
-int ggml_cuda_fn_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
-    if (!ggml_cuda_fn_enabled() || cgraph == nullptr || i < 0 || i >= cgraph->n_nodes) {
+int ggml_cuda_fn_nm_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_cuda_fn_nm_enabled() || cgraph == nullptr || i < 0 || i >= cgraph->n_nodes) {
         return 0;
     }
     const ggml_tensor * first = cgraph->nodes[i];
@@ -2437,7 +2441,7 @@ int ggml_cuda_fn_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
         return 0;
     }
     fn_dense_geom gm;
-    if (!ggml_cuda_fn_mul_mat_supported(first->src[0], src1, first) ||
+    if (!ggml_cuda_fn_nm_mul_mat_supported(first->src[0], src1, first) ||
         !fn_dense_geometry(first->src[0]->ne[0], &gm) || gm.s != 1) {
         return 0;
     }
@@ -2461,7 +2465,7 @@ int ggml_cuda_fn_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
             cand->src[1] != src1 || cand->src[0]->ne[0] != first->src[0]->ne[0] ||
             cand->flags != first->flags || ggml_is_empty(cand) ||
             ggml_get_src_scale(cand, 0) != nullptr || ggml_get_src_scale(cand, 1) != nullptr ||
-            !ggml_cuda_fn_mul_mat_supported(cand->src[0], cand->src[1], cand)) {
+            !ggml_cuda_fn_nm_mul_mat_supported(cand->src[0], cand->src[1], cand)) {
             break;
         }
         bool hazard = false;
@@ -2510,7 +2514,7 @@ int ggml_cuda_fn_mul_mat_run_match(const ggml_cgraph * cgraph, const int i) {
     return idxs[count - 1] - i + 1;
 }
 
-void ggml_cuda_fn_mul_mat_run(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
+void ggml_cuda_fn_nm_mul_mat_run(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, const int n) {
     GGML_ASSERT(n >= 2 && nodes != nullptr && nodes[0] != nullptr);
     const ggml_tensor * src1 = nodes[0]->src[1];
     const int           cols = (int) src1->ne[0];
@@ -2607,8 +2611,8 @@ static bool fn_can_hoist_mm(const ggml_cgraph * cgraph, const int insert_pos, co
     return true;
 }
 
-void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
-    if (!ggml_cuda_fn_enabled() || !fn_reorder_enabled() || cgraph == nullptr) {
+void ggml_cuda_fn_nm_reorder(ggml_cgraph * cgraph) {
+    if (!ggml_cuda_fn_nm_enabled() || !fn_reorder_enabled() || cgraph == nullptr) {
         return;
     }
     const int max_dist = 96;

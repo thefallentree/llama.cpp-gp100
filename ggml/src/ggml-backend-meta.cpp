@@ -687,7 +687,6 @@ struct ggml_backend_meta_buffer_type_context {
     bool all_standard_nbytes    = false;
     bool all_std_or_cuda_nbytes = false;
     bool has_null_alloc_size    = false;
-    bool host_split             = false;
 
     std::string name;
     bool        host_split = false;
@@ -880,46 +879,6 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
         simple_bufts.push_back(ggml_backend_dev_buffer_type(ggml_backend_meta_dev_simple_dev(dev, i)));
     }
     ggml_backend_meta_buffer_type_context * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
-
-    struct ggml_backend_buffer_type meta_buft = {
-        /*iface  =*/ ggml_backend_meta_buffer_type_iface,
-        /*device =*/ dev,
-        /*ctx    =*/ buft_ctx,
-    };
-    auto result = meta_bufts.emplace(dev, meta_buft);
-    return &result.first->second;
-}
-
-ggml_backend_buffer_type_t ggml_backend_meta_device_host_split_buffer_type(ggml_backend_dev_t dev, ggml_backend_buffer_type_t host_buft) {
-    static std::map<ggml_backend_dev_t, struct ggml_backend_buffer_type> meta_bufts;
-    if (!ggml_backend_dev_is_meta(dev) || host_buft == nullptr) {
-        return nullptr;
-    }
-    {
-        auto it = meta_bufts.find(dev);
-        if (it != meta_bufts.end()) {
-            return strcmp(ggml_backend_buft_name(ggml_backend_meta_buft_simple_buft(&it->second, 0)), ggml_backend_buft_name(host_buft)) == 0 ? &it->second : nullptr;
-        }
-    }
-
-    const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
-    std::vector<ggml_backend_buffer_type_t> simple_bufts;
-    simple_bufts.reserve(n_devs);
-    for (size_t i = 0; i < n_devs; i++) {
-        ggml_backend_dev_t         simple_dev = ggml_backend_meta_dev_simple_dev(dev, i);
-        ggml_backend_reg_t         simple_reg = ggml_backend_dev_backend_reg(simple_dev);
-        typedef ggml_backend_buffer_type_t (*cold_host_buft_t)(ggml_backend_dev_t);
-        cold_host_buft_t           cold_fn    = simple_reg != nullptr ?
-            (cold_host_buft_t) ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_dev_cold_host_buffer_type") : nullptr;
-        ggml_backend_buffer_type_t simple_host_buft = cold_fn != nullptr ? cold_fn(simple_dev) : ggml_backend_dev_host_buffer_type(simple_dev);
-        if (simple_host_buft == nullptr || strcmp(ggml_backend_buft_name(simple_host_buft), ggml_backend_buft_name(host_buft)) != 0) {
-            return nullptr;
-        }
-        simple_bufts.push_back(simple_host_buft);
-    }
-    ggml_backend_meta_buffer_type_context * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
-    buft_ctx->host_split = true;
-    buft_ctx->name = std::string("Meta_") + ggml_backend_buft_name(host_buft);
 
     struct ggml_backend_buffer_type meta_buft = {
         /*iface  =*/ ggml_backend_meta_buffer_type_iface,
@@ -3993,20 +3952,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         if (cg.backend_nodes.size() != n_backends) {
             cg.backend_nodes.resize(n_backends);
             cg.backend_cgraphs.resize(n_backends);
-        }
-        for (int i = 0; i < cgraph->n_nodes; i++) {
-            const ggml_tensor * node = cgraph->nodes[i];
-            if (ggml_backend_buffer_is_meta(node->buffer)) {
-                used_buffers.emplace(node->buffer);
-            }
-            // The sources also need to be considered: the scheduler can allocate views of them that are not nodes of this graph,
-            //     e.g. the alloc_dep nodes for the weights, which would otherwise never be freed.
-            for (int j = 0; j < GGML_MAX_SRC; j++) {
-                const ggml_tensor * src = node->src[j];
-                if (src != nullptr && ggml_backend_buffer_is_meta(src->buffer)) {
-                    used_buffers.emplace(src->buffer);
-                }
-            }
         }
 
         if (cgraph->n_nodes > cg.max_nnodes) {

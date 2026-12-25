@@ -256,50 +256,28 @@ static bool ggml_cuda_pinned_memory_disabled() {
     return disabled;
 }
 
-static __global__ void k_fill_bytes(uint4 * dst, uint32_t pat, int n16, uint8_t * tail, uint8_t val, int ntail) {
-    const uint4 v = make_uint4(pat, pat, pat, pat);
-    for (int i = threadIdx.x; i < n16; i += blockDim.x) {
-        dst[i] = v;
-    }
-    for (int i = threadIdx.x; i < ntail; i += blockDim.x) {
-        tail[i] = val;
-    }
-}
-
-static __global__ void k_fill_bytes_unaligned(uint8_t * dst, uint8_t val, int n) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        dst[i] = val;
-    }
-}
-
-void ggml_cuda_fill_async(void * ptr, uint8_t value, size_t n, cudaStream_t stream) {
-    if (n == 0) {
-        return;
-    }
-    if (n > 65536) {
-        CUDA_CHECK(cudaMemsetAsync(ptr, value, n, stream));
-        return;
-    }
-    if (((uintptr_t) ptr) % 16 == 0) {
-        const int n16 = (int) (n / 16), ntail = (int) (n % 16);
-        k_fill_bytes<<<1, 256, 0, stream>>>((uint4 *) ptr, 0x01010101u * value, n16, (uint8_t *) ptr + (size_t) n16*16, value, ntail);
-    } else {
-        k_fill_bytes_unaligned<<<1, 256, 0, stream>>>((uint8_t *) ptr, value, (int) n);
-    }
-    CUDA_CHECK(cudaGetLastError());
-}
-
 #if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+// GGML_NUMA_SCAN_OFF=1: the calling thread (and the threads it creates later) allocates with MPOL_LOCAL instead of the
+// default policy. Placement is the same (first touch on the allocating CPU's node), but the kernel's automatic NUMA
+// balancing only scans the memory of tasks whose policy allows migrate-on-fault (MPOL_F_MOF, which the default policy
+// carries): with it on (kernel.numa_balancing=1, billions of failed migrations of pinned pages) the PLE table,
+// the host tier's buffers and the CUDA host buffers take NUMA hint faults (page-table updates and a fault per page and
+// scan period) in the decode loop. 0 when the call failed or is off; the mode that ggml_cuda_host_numa_bind restores.
 static int ggml_cuda_default_mempolicy() {
-    static int def = -1;
-    if (def < 0) {
-        int mode = 0;
-        if (syscall(SYS_get_mempolicy, &mode, nullptr, 0, nullptr, 0) != 0) {
-            mode = 0;
+    static const int mode = [] {
+        const char * e = getenv("GGML_NUMA_SCAN_OFF");
+        if (e != nullptr && atoi(e) != 0) {
+            if (syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0) == 0) {
+                GGML_LOG_WARN("%s: MPOL_LOCAL for this thread and its children (no automatic NUMA balancing scans)\n", __func__);
+                return 4;
+            }
+            GGML_LOG_WARN("%s: set_mempolicy(MPOL_LOCAL) failed\n", __func__);
         }
-        def = mode;
-    }
-    return def;
+        return 0;
+    }();
+    return mode;
 }
 
 static void ggml_cuda_host_numa_bind(const bool on, const int node_override = -1) {
@@ -828,29 +806,6 @@ static int ggml_cuda_parse_id(const char * devName) {
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
-
-// GGML_NUMA_SCAN_OFF=1: the calling thread (and the threads it creates later) allocates with MPOL_LOCAL instead of the
-// default policy. Placement is the same (first touch on the allocating CPU's node), but the kernel's automatic NUMA
-// balancing only scans the memory of tasks whose policy allows migrate-on-fault (MPOL_F_MOF, which the default policy
-// carries): with it on (kernel.numa_balancing=1, billions of failed migrations of pinned pages) the PLE table,
-// the host tier's buffers and the CUDA host buffers take NUMA hint faults (page-table updates and a fault per page and
-// scan period) in the decode loop. 0 when the call failed or is off; the mode that ggml_cuda_host_numa_bind restores.
-static int ggml_cuda_default_mempolicy() {
-    static const int mode = [] {
-#if defined(__linux__)
-        const char * e = getenv("GGML_NUMA_SCAN_OFF");
-        if (e != nullptr && atoi(e) != 0) {
-            if (syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0) == 0) {
-                GGML_LOG_WARN("%s: MPOL_LOCAL for this thread and its children (no automatic NUMA balancing scans)\n", __func__);
-                return 4;
-            }
-            GGML_LOG_WARN("%s: set_mempolicy(MPOL_LOCAL) failed\n", __func__);
-        }
-#endif
-        return 0;
-    }();
-    return mode;
-}
 
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
@@ -2004,6 +1959,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     if (ctx && ctx->dev_ptr != nullptr && buffer->size > 0) {
         ggml_cuda_fn_planes_release(ctx->dev_ptr, buffer->size);
+        ggml_cuda_fn_nm_planes_release(ctx->dev_ptr, buffer->size);
         ggml_cuda_pmx4_release(ctx->dev_ptr, buffer->size);
         ggml_cuda_expert_cache_release(ctx->dev_ptr, buffer->size);
     }
@@ -3313,69 +3269,6 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
 }
 
 #if defined(__linux__)
-#include <sys/syscall.h>
-#include <unistd.h>
-static void ggml_cuda_host_numa_bind(const bool on, const int node_override = -1) {
-    static const int node_env = getenv("GGML_CUDA_HOST_NUMA") != nullptr ? atoi(getenv("GGML_CUDA_HOST_NUMA")) : -1;
-    const int node = node_override >= 0 ? node_override : node_env;
-    if (node < 0 || node >= 64) {
-        return;
-    }
-    const bool inter = node == 7;
-    const unsigned long mask = on ? (inter ? 3ul : 1ul << node) : 0;
-    static const int mode_pref = getenv("GGML_CUDA_HOST_NUMA_STRICT") != nullptr && atoi(getenv("GGML_CUDA_HOST_NUMA_STRICT")) != 0 ? 2 : 1;
-    const int mode = inter ? 3 : mode_pref;
-    if (syscall(SYS_set_mempolicy, on ? mode : ggml_cuda_default_mempolicy(), on ? &mask : nullptr, on ? 64 : 0) != 0) {
-        GGML_LOG_WARN("%s: set_mempolicy failed for NUMA node %d\n", __func__, node);
-    }
-}
-#else
-static void ggml_cuda_host_numa_bind(const bool, const int = -1) {}
-#endif
-
-static bool ggml_cuda_host_numa_pools() {
-    static const bool on = getenv("GGML_CUDA_MOE_HOST_NUMA_POOLS") != nullptr && atoi(getenv("GGML_CUDA_MOE_HOST_NUMA_POOLS")) != 0;
-    return on;
-}
-
-int ggml_cuda_host_numa_node_of_device(const int device) {
-    if (getenv("GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE") != nullptr && atoi(getenv("GGML_CUDA_MOE_HOST_NUMA_INTERLEAVE")) != 0) {
-        return 7;
-    }
-    if (!ggml_cuda_host_numa_pools()) {
-        return -1;
-    }
-    static const std::vector<int> nodes = [] {
-        std::vector<int> v;
-        const char * e = getenv("GGML_CUDA_MOE_HOST_NUMA_NODES");
-        for (const char * p = e != nullptr ? e : "0,1"; *p != 0;) {
-            char * end = nullptr;
-            const long c = strtol(p, &end, 10);
-            if (end == p) {
-                break;
-            }
-            v.push_back((int) c);
-            p = *end == ',' ? end + 1 : end;
-        }
-        if (v.empty()) {
-            v = { 0, 1 };
-        }
-        return v;
-    }();
-    return nodes[(size_t) device % nodes.size()];
-}
-
-bool ggml_cuda_moe_host_mirror() {
-    static const bool on = ggml_cuda_host_numa_pools() && getenv("GGML_CUDA_MOE_HOST_MIRROR") != nullptr &&
-                           atoi(getenv("GGML_CUDA_MOE_HOST_MIRROR")) != 0;
-    return on;
-}
-
-void ggml_cuda_host_numa_bind_node(const bool on, const int node) {
-    ggml_cuda_host_numa_bind(on, node);
-}
-
-#if defined(__linux__)
 static void * ggml_cuda_host_malloc_huge(const size_t size, const int node) {
     static const bool huge = getenv("GGML_CUDA_HOST_HUGE") != nullptr && atoi(getenv("GGML_CUDA_HOST_HUGE")) != 0;
     const size_t align = (size_t) 2 << 20;
@@ -3586,7 +3479,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     // planar weights (fn-engine.cuh) keep their ggml type but only MUL_MAT can read them, as src0
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
         const ggml_tensor * src = dst->src[j];
-        if (src != nullptr && (src->type == GGML_TYPE_Q8_0 || src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q6_K) && !(dst->op == GGML_OP_MUL_MAT && j == 0) && ggml_cuda_fn_planar(src)) {
+        if (src != nullptr && !(dst->op == GGML_OP_MUL_MAT && j == 0) && (((src->type == GGML_TYPE_Q8_0 || src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q6_K) && ggml_cuda_fn_planar(src)) || ((src->type == GGML_TYPE_Q5_0 || src->type == GGML_TYPE_Q8_0 || src->type == GGML_TYPE_Q4_0) && ggml_cuda_fn_nm_planar(src)))) {
             GGML_ABORT("%s: %s reads the planar weight %s\n", __func__, ggml_op_name(dst->op), src->name);
         }
     }
@@ -6049,10 +5942,12 @@ static void ggml_cuda_prepare_planar_cgraph(ggml_backend_cuda_context * cuda_ctx
     }
     if (cgraph->uid == 0 || cuda_ctx->fn_planes_seen(cgraph->uid)) {
         ggml_cuda_fn_planes_optimize(*cuda_ctx, cgraph);
+        ggml_cuda_fn_nm_planes_optimize(*cuda_ctx, cgraph);
         ggml_cuda_pmx4_optimize(*cuda_ctx, cgraph);
     }
     if (allow_reorder) {
         ggml_cuda_fn_reorder(cgraph);
+        ggml_cuda_fn_nm_reorder(cgraph);
     }
 }
 
@@ -6150,6 +6045,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // weights are repacked before their first compute
     if (cgraph->uid == 0 || cuda_ctx->fn_planes_seen(cgraph->uid)) {
         ggml_cuda_fn_planes_optimize(*cuda_ctx, cgraph);
+        ggml_cuda_fn_nm_planes_optimize(*cuda_ctx, cgraph);
     }
     // prompt batches of a hot/cold MoE: one ubatch is thousands of kernels, more than the launch queue holds, so
     // launched one by one the host blocks in the launches and cannot feed another GPU of a pipeline meanwhile.

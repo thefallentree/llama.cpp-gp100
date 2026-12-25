@@ -812,7 +812,7 @@ struct engram_deq_pool {
 static bool dsv41_can_use_tok_direct(
         const llama_model_deepseek41 & pmodel,
         const llama_ubatch & ubatch,
-        const llama_adapter_lora_map * loras) {
+        const llama_adapter_loras * loras) {
     static const bool enabled = getenv("LLAMA_TOK_EMBD_DIRECT") == nullptr ||
                                 atoi(getenv("LLAMA_TOK_EMBD_DIRECT")) != 0;
     return enabled &&
@@ -878,7 +878,7 @@ public:
     llm_graph_input_engram_direct(const llama_model_deepseek41 & pmodel,
                                   const llama_kv_cache_dsv4_raw_context * mctx,
                                   std::vector<int> engram_layers)
-        : pmodel(pmodel), mctx(mctx), engram_layers(std::move(engram_layers)) {}
+        : engram_layers(std::move(engram_layers)), pmodel(pmodel), mctx(mctx) {}
     virtual ~llm_graph_input_engram_direct() = default;
 
     void set_input(const llama_ubatch * ubatch) override {

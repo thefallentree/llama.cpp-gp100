@@ -626,6 +626,13 @@ private:
         int64_t  cur_out_us         = 0;
         int32_t  cur_splits         = 0;
         bool     cur_hit            = false;
+        bool     cur_active         = false;
+        int64_t  cur_t_dec0         = 0;
+        int64_t  cur_t_ba0          = 0;
+        int64_t  cur_t_ba1          = 0;
+        int64_t  cur_t_mi0          = 0;
+        int64_t  cur_t_mi1          = 0;
+        uint32_t cur_n_tokens_all   = 0;
     };
     mtp_step_trace_state mtp_trace;
     ggml_backend_sched_t sched_active() const;

@@ -28,6 +28,18 @@
 #include "mmvq-f16-sm60.cuh"
 #include "fn-nemochonk.cuh"
 
+static inline bool ggml_cuda_any_fn_planar(const ggml_tensor * t) {
+    return ggml_cuda_fn_planar(t) || ggml_cuda_fn_nm_planar(t);
+}
+
+static inline void ggml_cuda_any_fn_dequantize(const ggml_tensor * src0, void * dst, ggml_type dst_type, cudaStream_t stream) {
+    if (ggml_cuda_fn_nm_planar(src0)) {
+        ggml_cuda_fn_nm_dequantize(src0, dst, dst_type, stream);
+    } else {
+        ggml_cuda_fn_dequantize(src0, dst, dst_type, stream);
+    }
+}
+
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
@@ -896,7 +908,7 @@ static const half * ggml_cuda_q8_0_small_f16_cache_get(
     if (!ggml_cuda_q8_0_small_f16_cache_enabled() ||
             ctx.curr_stream_no != 0 ||
             !ggml_cuda_q8_0_small_f16_weight_ok(w) ||
-            ggml_cuda_fn_planar(w)) {
+            ggml_cuda_any_fn_planar(w)) {
         return nullptr;
     }
     const size_t budget        = ggml_cuda_q5_0_cache_budget_bytes();
@@ -1132,7 +1144,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
-        const bool src0_planar = ggml_cuda_fn_planar(src0);
+        const bool src0_planar = ggml_cuda_any_fn_planar(src0);
         bool used_q5_0_cache = false;
         if constexpr (compute_type == GGML_TYPE_F16) {
             const size_t q5_0_cache_budget_bytes = ggml_cuda_q5_0_cache_budget_bytes();
@@ -1244,7 +1256,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(
             src0_alloc.alloc(ggml_nelements(src0));
 
             if (src0_planar) {
-                ggml_cuda_fn_dequantize(src0, src0_alloc.get(), compute_type, main_stream);
+                ggml_cuda_any_fn_dequantize(src0, src0_alloc.get(), compute_type, main_stream);
                 const size_t src0_bs = ggml_blck_size(src0->type);
                 s01 *= src0_bs;
                 s02 *= src0_bs;
@@ -1828,12 +1840,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    if (ggml_cuda_fn_mul_mat_supported(src0, src1, dst)) {
-        ggml_cuda_fn_mul_mat(ctx, src0, src1, dst);
+    if (ggml_cuda_fn_nm_mul_mat_supported(src0, src1, dst)) {
+        ggml_cuda_fn_nm_mul_mat(ctx, src0, src1, dst);
         return false;
     }
 
-    const bool src0_planar = ggml_cuda_fn_planar(src0);
+    const bool src0_planar = ggml_cuda_any_fn_planar(src0);
 
     if (!src0_planar && !use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -2825,7 +2837,7 @@ int ggml_cuda_try_cublas_f16_group(ggml_backend_cuda_context & ctx, const ggml_c
         if (s1->type != GGML_TYPE_F32 || s1->ne[1] <= MMVQ_MAX_BATCH_SIZE || !ggml_is_contiguously_allocated(s1)) {
             return false;
         }
-        if (!ggml_cuda_fn_planar(s0) || ggml_cuda_fn_mul_mat_supported(s0, s1, n)) {
+        if (!ggml_cuda_any_fn_planar(s0) || ggml_cuda_fn_mul_mat_supported(s0, s1, n) || ggml_cuda_fn_nm_mul_mat_supported(s0, s1, n)) {
             return false;
         }
         return ggml_cuda_cublas_compute_type(ctx, s0, s1, n) == GGML_TYPE_F16;
@@ -3135,7 +3147,7 @@ void ggml_cuda_op_multi_mul_mat_prefill(
 
     bool any_planar = false;
     for (int idx = 0; idx < k; ++idx) {
-        if (ggml_cuda_fn_planar(mms[idx]->src[0])) {
+        if (ggml_cuda_any_fn_planar(mms[idx]->src[0])) {
             any_planar = true;
             break;
         }
@@ -3209,8 +3221,8 @@ void ggml_cuda_op_multi_mul_mat_prefill(
             const ggml_tensor * w = mms[idx]->src[0];
             const int64_t nelem_i = w->ne[0] * w->ne[1];
             half * dst_h = stacked_w_tmp.get() + off_rows * K;
-            if (ggml_cuda_fn_planar(w)) {
-                ggml_cuda_fn_dequantize(w, dst_h, GGML_TYPE_F16, main_stream);
+            if (ggml_cuda_any_fn_planar(w)) {
+                ggml_cuda_any_fn_dequantize(w, dst_h, GGML_TYPE_F16, main_stream);
             } else if (w->type == GGML_TYPE_Q5_0 || w->type == GGML_TYPE_Q8_0) {
                 const auto convert_func = ggml_get_to_fp16_cuda(w->type);
                 GGML_ASSERT(convert_func != nullptr);
@@ -4458,7 +4470,7 @@ static void ggml_cuda_q8_0_f16_prefill_sm60_launch(
     const float * w_f32_ptr = nullptr;
     ggml_cuda_pool_alloc<float> w_tmp(ctx.pool());
 
-    const bool any_planar = ggml_cuda_fn_planar(w_a) || (w_b != nullptr && ggml_cuda_fn_planar(w_b));
+    const bool any_planar = ggml_cuda_any_fn_planar(w_a) || (w_b != nullptr && ggml_cuda_any_fn_planar(w_b));
 
     if (!any_planar &&
             q5_0_cache_budget_bytes > 0 &&
@@ -4529,16 +4541,16 @@ static void ggml_cuda_q8_0_f16_prefill_sm60_launch(
 
     if (w_f32_ptr == nullptr) {
         w_tmp.alloc((size_t) nelem_w);
-        if (ggml_cuda_fn_planar(w_a)) {
-            ggml_cuda_fn_dequantize(w_a, w_tmp.get(), GGML_TYPE_F32, main_stream);
+        if (ggml_cuda_any_fn_planar(w_a)) {
+            ggml_cuda_any_fn_dequantize(w_a, w_tmp.get(), GGML_TYPE_F32, main_stream);
         } else {
             const auto convert_func = ggml_get_to_fp32_cuda(GGML_TYPE_Q8_0);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(w_a->data, w_tmp.get(), K * m_a, main_stream);
         }
         if (w_b != nullptr) {
-            if (ggml_cuda_fn_planar(w_b)) {
-                ggml_cuda_fn_dequantize(w_b, w_tmp.get() + K * m_a, GGML_TYPE_F32, main_stream);
+            if (ggml_cuda_any_fn_planar(w_b)) {
+                ggml_cuda_any_fn_dequantize(w_b, w_tmp.get() + K * m_a, GGML_TYPE_F32, main_stream);
             } else {
                 const auto convert_func = ggml_get_to_fp32_cuda(GGML_TYPE_Q8_0);
                 GGML_ASSERT(convert_func != nullptr);
@@ -4631,7 +4643,7 @@ static void ggml_cuda_op_single_mm_q8_0_f16_prefill_sm60(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     ggml_cuda_q8_0_f16_prefill_sm60_launch(ctx, src0, nullptr, src1, dst, nullptr, [&]() {
-        if (ggml_cuda_fn_planar(src0)) {
+        if (ggml_cuda_any_fn_planar(src0)) {
             ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
         } else {
             ggml_cuda_mul_mat_q8_small_m_sm60(ctx, src0, src1, dst);
@@ -4729,7 +4741,7 @@ void ggml_cuda_op_dual_mm_q8_0_f16_prefill_sm60(
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     ggml_cuda_q8_0_f16_prefill_sm60_launch(
             ctx, mm_a->src[0], mm_b->src[0], mm_a->src[1], dst_a, dst_b, [&]() {
-                if (ggml_cuda_fn_planar(mm_a->src[0]) || ggml_cuda_fn_planar(mm_b->src[0])) {
+                if (ggml_cuda_any_fn_planar(mm_a->src[0]) || ggml_cuda_any_fn_planar(mm_b->src[0])) {
                     ggml_cuda_mul_mat_cublas(ctx, mm_a->src[0], mm_a->src[1], dst_a);
                     ggml_cuda_mul_mat_cublas(ctx, mm_b->src[0], mm_b->src[1], dst_b);
                 } else {

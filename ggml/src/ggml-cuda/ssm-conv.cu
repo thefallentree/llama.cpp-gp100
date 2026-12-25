@@ -178,8 +178,9 @@ static __device__ __forceinline__ void ssm_conv_resolve_x_seq(
 }
 
 // Piggybacked rs_replay GET_ROWS copy executed by extra CTAs (bidy >= args.conv_blocks_y).
+template <typename T>
 static __device__ __forceinline__ void ssm_conv_exec_rep_gather(
-        const ggml_cuda_ssm_conv_state<float> & args, const int bidx, const int bidy, const int tid, const int nthr) {
+        const ggml_cuda_ssm_conv_state<T> & args, const int bidx, const int bidy, const int tid, const int nthr) {
     const int r_cta = bidy - args.conv_blocks_y;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {

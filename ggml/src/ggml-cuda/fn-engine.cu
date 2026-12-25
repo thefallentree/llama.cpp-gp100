@@ -1,4 +1,5 @@
 #include "fn-engine.cuh"
+#include "fn-nemochonk.cuh"
 #include "common-fastdiv.cuh"
 #include "convert.cuh"
 #include "fattn-sel.cuh"
@@ -550,6 +551,9 @@ static bool fn_planar_eligible(const ggml_backend_cuda_context & ctx, const ggml
         return false;
     }
     const ggml_tensor * w = node->src[0];
+    if (ggml_cuda_fn_nm_planar(w)) {
+        return false;
+    }
     // Q4_0 weights as P4 (GGML_CUDA_FN_P4=0: they stay with the generic mat-vec)
     static const bool p4 = getenv("GGML_CUDA_FN_P4") == nullptr || atoi(getenv("GGML_CUDA_FN_P4")) != 0;
     const bool        p6 = fn_p6_enabled() && w->type == GGML_TYPE_Q6_K;

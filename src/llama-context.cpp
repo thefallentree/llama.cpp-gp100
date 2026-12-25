@@ -4095,7 +4095,13 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
 
     const bool mtp_tr = mtp_step_trace_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
-    const int64_t t_dec0 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_active = mtp_tr;
+    mtp_trace.cur_t_dec0 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_t_ba0  = 0;
+    mtp_trace.cur_t_ba1  = 0;
+    mtp_trace.cur_t_mi0  = 0;
+    mtp_trace.cur_t_mi1  = 0;
+    mtp_trace.cur_n_tokens_all = 0;
     if (mtp_tr) {
         mtp_trace.cur_mctx_apply_us  = 0;
         mtp_trace.cur_gfind_us       = 0;
@@ -4113,14 +4119,15 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
         sched_need_reserve = true;
     }
 
-    const int64_t t_ba0 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_t_ba0 = mtp_tr ? ggml_time_us() : 0;
     if (!balloc->init(batch_inp, vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
-    const int64_t t_ba1 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_t_ba1 = mtp_tr ? ggml_time_us() : 0;
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+    mtp_trace.cur_n_tokens_all = n_tokens_all;
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
     // TODO: avoid this workaround in the future
@@ -4210,7 +4217,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
     FN_PROF_T(t_d1);
     sched_reserve();
 
-    const int64_t t_mi0 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_t_mi0 = mtp_tr ? ggml_time_us() : 0;
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -4313,7 +4320,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, bool prepare) 
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
-    const int64_t t_mi1 = mtp_tr ? ggml_time_us() : 0;
+    mtp_trace.cur_t_mi1 = mtp_tr ? ggml_time_us() : 0;
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -4561,7 +4568,7 @@ void llama_context::decode_extract(const llm_graph_result * res, const llama_uba
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits (defer TP=2 GPU top-k until after t_h_nextn async D2H is queued)
-        const int64_t t_out0 = mtp_tr ? ggml_time_us() : 0;
+        const int64_t t_out0 = mtp_trace.cur_active ? ggml_time_us() : 0;
         const int64_t w6e_dh0 = w6e_prof_enabled() ? ggml_time_us() : 0;
         bool did_tp_topk_prof = false;
         const bool fast_all_sampled = sampling.samplers.size() == 1 &&
@@ -4840,7 +4847,7 @@ void llama_context::decode_extract(const llm_graph_result * res, const llama_uba
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sch, &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sch, &sampling.candidates_count);
         }
-        if (mtp_tr) {
+        if (mtp_trace.cur_active) {
             mtp_trace.cur_out_us += ggml_time_us() - t_out0;
         }
 
@@ -4954,12 +4961,12 @@ void llama_context::decode_finish(uint32_t n_outputs_all, int64_t t_d0) {
         }
     }
 
-    if (mtp_tr) {
+    if (mtp_trace.cur_active) {
         const int64_t t_dec1   = ggml_time_us();
-        const int64_t tot_us   = t_dec1 - t_dec0;
-        const int64_t ba_us    = t_ba1 - t_ba0;
-        const int64_t pre_us   = t_mi0 > t_ba1 ? (t_mi0 - t_ba1) : 0;
-        const int64_t mi_us    = (t_mi1 - t_mi0) + mtp_trace.cur_mctx_apply_us;
+        const int64_t tot_us   = t_dec1 - mtp_trace.cur_t_dec0;
+        const int64_t ba_us    = mtp_trace.cur_t_ba1 - mtp_trace.cur_t_ba0;
+        const int64_t pre_us   = mtp_trace.cur_t_mi0 > mtp_trace.cur_t_ba1 ? (mtp_trace.cur_t_mi0 - mtp_trace.cur_t_ba1) : 0;
+        const int64_t mi_us    = (mtp_trace.cur_t_mi1 - mtp_trace.cur_t_mi0) + mtp_trace.cur_mctx_apply_us;
         const int64_t known_us = ba_us + pre_us + mi_us + mtp_trace.cur_gfind_us + mtp_trace.cur_gbuild_us +
                                  mtp_trace.cur_sched_alloc_us + mtp_trace.cur_set_inp_us + mtp_trace.cur_compute_us +
                                  mtp_trace.cur_out_us;
@@ -4971,7 +4978,7 @@ void llama_context::decode_finish(uint32_t n_outputs_all, int64_t t_d0) {
         } else {
             mtp_trace.misses++;
         }
-        if (n_tokens_all == 1) {
+        if (mtp_trace.cur_n_tokens_all == 1) {
             mtp_trace.tok1_calls++;
             mtp_trace.sum_tok1_tot_us  += tot_us;
             mtp_trace.sum_tok1_comp_us += mtp_trace.cur_compute_us;

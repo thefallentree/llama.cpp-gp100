@@ -2558,8 +2558,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
             if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_backend_sched_input_from_host(split_backend, input, input_cpy) &&
                     !ggml_backend_sched_is_host_weight(input) && (sched_copy_unread || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id, &split_synced);
             }
         }
@@ -2586,8 +2584,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && ggml_backend_sched_is_host_weight(input) && (sched_copy_unread || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id, &split_synced);
             }
         }

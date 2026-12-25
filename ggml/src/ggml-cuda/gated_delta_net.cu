@@ -4130,7 +4130,7 @@ static void launch_gated_delta_net(
     ggml_cuda_fn_act_dst fn_out  = {};
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-    if constexpr (!KDA && !keep_rs_t) {
+    if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
         if (prologue) {
             GGML_ASSERT(S_k == 128 && S_v == 128);
             if (cols_per_warp == 1) {

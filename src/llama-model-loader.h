@@ -253,14 +253,6 @@ struct llama_model_loader {
 
     const llama_tensor_weight & require_weight(const char * name) const;
 
-    bool resplit(const std::string & first, const std::string & second, int64_t n_first, int axis);
-    bool pad_dim(const std::string & name, int axis, int64_t n_extra);
-    bool split_single(const std::string & first, const std::string & second, int64_t n_first, int axis);
-    bool gather_axis(const std::string & name, int axis, const std::vector<int64_t> & order);
-
-    ggml_context_ptr ctx_synth;
-    std::unordered_map<std::string, size_t> n_bytes_file;
-
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 
     // Moves the boundary between two tensors of the file that are one array cut in two along `axis` (the hot and the

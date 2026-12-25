@@ -1165,7 +1165,7 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
     if (spmd_is_leader_env() &&
             !(llama_model_has_encoder(llama_get_model(slot.ctx_tgt)) &&
               llama_model_has_decoder(llama_get_model(slot.ctx_tgt)))) {
-        float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+        float * embd = mtmd_batch_get_output_embd(mbatch.batch.get(), chunk.get());
         if (embd) {
             const int n_mmproj_embd = llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
             const bool is_mrope = mtmd_decode_use_mrope(mctx);
@@ -1254,14 +1254,14 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 
 // the embeddings of the image at row idx for a prefill split with peer servers, copied out of the encoder's batch (the next
 // encode reuses it while a sender thread may still read them); nullptr on an error
-static std::shared_ptr<const std::vector<float>> encode_peer_image(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+static std::shared_ptr<const std::vector<float>> encode_peer_image(const server_slot & slot, server_mbatch & mbatch, size_t idx) {
     const auto * chunk = slot.task->tokens.find_chunk(idx).get();
-    const float * embd = mbatch ? mtmd_batch_get_output_embd(mbatch.get(), chunk) : nullptr;
+    const float * embd = mbatch.batch ? mtmd_batch_get_output_embd(mbatch.batch.get(), chunk) : nullptr;
     if (embd == nullptr) {
         if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
             return nullptr;
         }
-        embd = mtmd_batch_get_output_embd(mbatch.get(), chunk);
+        embd = mtmd_batch_get_output_embd(mbatch.batch.get(), chunk);
         if (embd == nullptr) {
             return nullptr;
         }
@@ -4769,12 +4769,12 @@ private:
                         }
                         const size_t cidx = it->second;
                         const auto & chunk = inp.find_chunk(cidx);
-                        float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                        float * embd = slot.mbatch.batch ? mtmd_batch_get_output_embd(slot.mbatch.batch.get(), chunk.get()) : nullptr;
                         if (embd == nullptr) {
                             if (encode_mtmd_chunk(slot, slot.mbatch, cidx) != 0) {
                                 return nullptr;
                             }
-                            embd = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get());
+                            embd = mtmd_batch_get_output_embd(slot.mbatch.batch.get(), chunk.get());
                         }
                         if (embd == nullptr) {
                             return nullptr;
@@ -4830,7 +4830,7 @@ private:
                 slot.stats.n_prompt_cached    = (uint64_t) n_past;
                 slot.stats.n_prompt_processed = (uint64_t) n_eval;
                 slot.stats.update_prompt_last();
-                slot.mbatch.reset();
+                slot.mbatch = {};
 
                 if (res.n_emitted <= 0) {
                     send_error(slot, "server-pp prefill emitted 0 tokens", ERROR_TYPE_SERVER);

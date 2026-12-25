@@ -3310,6 +3310,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        if (arch == LLM_ARCH_DEEPSEEK41 && down_exps->ne[0] == 3072 && cur->ne[0] == 2304) {
+            cur = ggml_pad_ext(ctx0, cur, 0, 768, 0, 0, 0, 0, 0, 0);
+            cur->op_params[9] = 0x33383445;
+            cb(cur, "ffn_moe_even384_pad", il);
+        }
+
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         cb(experts, "ffn_moe_down", il);
 

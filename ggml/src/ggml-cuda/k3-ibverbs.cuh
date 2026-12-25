@@ -30,7 +30,7 @@ struct ggml_cuda_k3_large_req {
 //   GGML_CUDA_K3_CPU             NUMA 0 CPU core for spinning RDMA thread (default 54)
 //   GGML_CUDA_K3_FP16_WIRE       1 (default, F32->F16 on wire) or 0 (exact F32 wire)
 //   GGML_CUDA_K3_LARGE_Q8_WIRE   0 (default) or 1 (F32->block-32 Q8_0 on large wire)
-//   GGML_CUDA_K3_SMALL_MAX_BYTES small/large wire-byte threshold (default 65536, max 131072)
+//   GGML_CUDA_K3_SMALL_MAX_BYTES small/large wire-byte threshold (default 65536, max 524288)
 //   GGML_CUDA_K3_SUB_BYTES       large-path subchunk size in bytes (default 262144)
 //   GGML_CUDA_K3_DUAL_DMA        1 (default, dedicated H2D streams for full-duplex DMA) or 0 (share comm0/comm1)
 //   GGML_CUDA_K3_SMALL_MODE      "auto" (default: direct2), "direct2", "p2p_push", "1blk", or "mblk"

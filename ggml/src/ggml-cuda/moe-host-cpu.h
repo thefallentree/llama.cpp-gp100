@@ -106,7 +106,9 @@ struct mh_slot_desc {
     size_t down_nb1, down_nb2;
     int    n_embd;
     int    n_ff;
-    int    n_cold;     // experts in the cold tensors (a pair's expert index is < n_cold)
+    int    n_ff_down = 0;     // 0 => same as n_ff (e.g. 512 when n_ff=384 for even384)
+    int    down_pad_left = 0; // left zero-pad offset inside [0, n_ff_down) (0 or 128)
+    int    n_cold;            // experts in the cold tensors (a pair's expert index is < n_cold)
     int    wtype;      // gate/up: MH_W_*
     int    wtype_down; // down: MH_W_*
     float  clamp;      // > 0: swiglu_clamp(limit) between gate/up and down instead of swiglu

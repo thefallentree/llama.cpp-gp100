@@ -1404,6 +1404,7 @@ struct pool {
     int          dec_tok  = 4;           // ... and only in jobs of >= dec_tok tokens (GGML_CUDA_MOE_HOST_IQ_DEC_TOK): decode steps keep the plain kernels
     bool         dec_job  = false;       // this job decodes rows
     int          CH3k     = 64;          // down rows per chunk of the k path
+    int          blk_need[MH_MAX_FF / 256] = {};
     std::vector<kact_block> xk;          // the input rows in k format, [n_tokens][n_embd/256]
     std::vector<kact_block> hk;          // the swiglu outputs, [n_pairs][n_ff/256]
     size_t                 cap_blk = 0;
@@ -1618,8 +1619,10 @@ struct pool {
         const uint32_t job = job_id;
         const mh_slot_desc & s = *js;
         MH_TR(trace & T = tr[tr_id()]; const int64_t t_job = t_job_ns.load(); int64_t t_prev = tns(); T.seen += t_prev - t_job; T.n++;)
+        const int n_ff_d = s.n_ff_down > 0 ? s.n_ff_down : s.n_ff;
+        const int pad_l  = s.down_pad_left;
         const int nsb_e = s.n_embd/256;
-        const int nsb_f = s.n_ff/256;
+        const int nsb_f = n_ff_d/256;
         const int ch1 = CH1;
         const int rb1 = s.n_ff/ch1;
         const int n1  = n_groups*rb1;
@@ -1700,14 +1703,14 @@ struct pool {
                         }
                         hl[r - r0] = vg/(1.0f + expf(-vg))*vu;
                     }
-                    memcpy(hbase + (size_t) gp[i]*s.n_ff + r0, hl, ch1*sizeof(float));
+                    memcpy(hbase + (size_t) gp[i]*n_ff_d + pad_l + r0, hl, ch1*sizeof(float));
                 }
                 MH_TR({ const int64_t t = tns(); T.p1 += t - t_prev; t_prev = t; })
-                const int kb = r0/256;
-                if (blk_cnt[(size_t) gi*nsb_f + kb].fetch_add(1, std::memory_order_acq_rel) == 256/ch1 - 1) {
+                const int kb = (pad_l + r0)/256;
+                if (blk_cnt[(size_t) gi*nsb_f + kb].fetch_add(1, std::memory_order_acq_rel) == blk_need[kb] - 1) {
                     for (int i = 0; i < g.n; ++i) {
                         const int p = gp[i];
-                        kquant(hbase + (size_t) p*s.n_ff + (size_t) kb*256, hk[(size_t) p*nsb_f + kb]);
+                        kquant(hbase + (size_t) p*n_ff_d + (size_t) kb*256, hk[(size_t) p*nsb_f + kb]);
                     }
                     grp_ready[gi].fetch_add(1, std::memory_order_release);
                     if (stat_every > 0 && p1_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1823,8 +1826,12 @@ struct pool {
         }
         js = &g_slots.tab[slot];
         jm = m;
+        const int n_ff_d = js->n_ff_down > 0 ? js->n_ff_down : js->n_ff;
+        const int pad_l  = js->down_pad_left;
         jmode = knew && js->wtype >= MH_W_Q2K && js->wtype < MH_NW && js->wtype_down >= MH_W_Q2K && js->wtype_down < MH_NW &&
-                kd_w[js->wtype] != nullptr && kd_w[js->wtype_down] != nullptr && js->n_embd % 256 == 0 && js->n_ff % 256 == 0 ? 2 : 0;
+                kd_w[js->wtype] != nullptr && kd_w[js->wtype_down] != nullptr &&
+                js->n_embd % 256 == 0 && n_ff_d % 256 == 0 &&
+                js->n_ff % CH1 == 0 && pad_l >= 0 && pad_l % CH1 == 0 && pad_l + js->n_ff <= n_ff_d ? 2 : 0;
         // the old kernels know Q2_0 and Q2_K gate/up with a Q2_K / Q3_K down
         GGML_ASSERT((jmode == 2 || js->wtype == MH_W_Q2_0 || (js->wtype == MH_W_Q2K && (js->wtype_down == MH_W_Q2K || js->wtype_down == MH_W_Q3K))) &&
                     "Q3_K / Q4_0 / i-quant cold experts need the k kernels (GGML_CUDA_MOE_HOST_KERNEL, AVX2, n_embd and n_ff multiples of 256)");
@@ -1889,11 +1896,31 @@ struct pool {
             tok_of [g.first + g.n] = pidx[p]/n_used;
             g.n++;
         }
-        const int n_blk = jmode == 2 ? js->n_ff/256 : nb_f;   // blocks of h per expert: 256 rows (k path) or 64
-        if (h.size() < (size_t) n_pairs*js->n_ff + 16) {
-            h.resize((size_t) n_pairs*js->n_ff + 16);
+        const int n_blk = jmode == 2 ? n_ff_d/256 : nb_f;   // blocks of h per expert: 256 rows (k path) or 64
+        const size_t h_stride = jmode == 2 ? (size_t) n_ff_d : (size_t) js->n_ff;
+        if (h.size() < (size_t) n_pairs*h_stride + 16) {
+            h.resize((size_t) n_pairs*h_stride + 16);
         }
         if (jmode == 2) {
+            for (int kb = 0; kb < n_blk; ++kb) {
+                const int lo = std::max(kb * 256, pad_l);
+                const int hi = std::min((kb + 1) * 256, pad_l + js->n_ff);
+                blk_need[kb] = hi > lo ? (hi - lo) / CH1 : 0;
+                GGML_ASSERT(blk_need[kb] > 0);
+            }
+            if (n_ff_d > js->n_ff) {
+                float * hbase = (float *) (((uintptr_t) h.data() + 63) & ~(uintptr_t) 63);
+                for (int p = 0; p < n_pairs; ++p) {
+                    float * hp = hbase + (size_t) p * n_ff_d;
+                    if (pad_l > 0) {
+                        memset(hp, 0, (size_t) pad_l * sizeof(float));
+                    }
+                    const int pad_r = n_ff_d - pad_l - js->n_ff;
+                    if (pad_r > 0) {
+                        memset(hp + pad_l + js->n_ff, 0, (size_t) pad_r * sizeof(float));
+                    }
+                }
+            }
             if (hk.size() < (size_t) n_pairs*n_blk) {
                 hk.resize((size_t) n_pairs*n_blk);
             }
@@ -1905,8 +1932,9 @@ struct pool {
                 hqn.resize((size_t) n_pairs*nb_f);
             }
         }
-        if (cap_blk < (size_t) n_groups*nb_f) {
-            cap_blk = (size_t) n_groups*nb_f;
+        const size_t need_blk = (size_t) n_groups * (size_t) std::max(nb_f, n_blk);
+        if (cap_blk < need_blk) {
+            cap_blk = need_blk;
             blk_cnt.reset(new std::atomic<int>[cap_blk]);
             grp_ready.reset(new std::atomic<int>[cap_blk]);
         }

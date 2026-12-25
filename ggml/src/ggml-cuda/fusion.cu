@@ -3919,8 +3919,8 @@ static int ggml_cuda_collect_multi_mul_mat(const ggml_cgraph * cgraph, int i, in
         ++count;
         ++j;
     }
-    // Do not steal MUL_MAT nodes feeding an immediately following GLU op.
-    if (count >= 2) {
+    // Do not steal MUL_MAT nodes feeding an immediately following GLU op on Volta+ (sm_60 skips mul_mat_vec_q GLU fusion).
+    if (count >= 2 && ggml_cuda_info().devices[ggml_cuda_get_device()].cc >= GGML_CUDA_CC_VOLTA) {
         int next = idxs[count - 1] + 1;
         while (next < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[next])) {
             ++next;
@@ -3991,12 +3991,31 @@ static int ggml_cuda_try_fuse_multi_mul_mat(ggml_backend_cuda_context * cuda_ctx
         if (overlap) {
             continue;
         }
+        const char * path_name = nullptr;
         if (use_prefill) {
             ggml_cuda_op_multi_mul_mat_prefill(*cuda_ctx, mms, k);
+            path_name = "prefill";
         } else if (use_decode_mm) {
             ggml_cuda_op_multi_mul_mat_decode_sm60(*cuda_ctx, mms, k);
+            path_name = "decode_mm";
         } else {
             ggml_cuda_mul_mat_vec_q5_0_a16_multi(*cuda_ctx, mms, k);
+            path_name = "a16_multi";
+        }
+        static const bool w6e_prof_mm = getenv("LLAMA_W6E_PROF") != nullptr && atoi(getenv("LLAMA_W6E_PROF")) != 0;
+        if (w6e_prof_mm) {
+            static int n_logged_mm = 0;
+            if (n_logged_mm < 16) {
+                ++n_logged_mm;
+                fprintf(stderr, "[FUSED_MULTI_MM] path=%s k=%d T=%lld mms=[",
+                        path_name, k, (long long) mms[0]->src[1]->ne[1]);
+                for (int a = 0; a < k; ++a) {
+                    fprintf(stderr, "%s%s:%s(%lld)", a > 0 ? "," : "",
+                            mms[a]->src[0]->name, ggml_type_name(mms[a]->src[0]->type),
+                            (long long) mms[a]->src[0]->ne[1]);
+                }
+                fprintf(stderr, "]\n");
+            }
         }
         return idxs[k - 1] - i;
     }

@@ -65,7 +65,7 @@ void ggml_cuda_k3_gpu_u16_to_i32(const void * src, void * dst, size_t n_elem, cu
 namespace {
 
 static constexpr size_t K3_SMALL_SLOTS          = 8;
-static constexpr size_t K3_SMALL_SLOT_MAX_BYTES = 131072;
+static constexpr size_t K3_SMALL_SLOT_MAX_BYTES = 524288;
 static constexpr size_t K3_SMALL_RX_RING        = 4;
 static constexpr size_t K3_SMALL_RX_BYTES       = K3_SMALL_RX_RING * K3_SMALL_SLOT_MAX_BYTES;
 

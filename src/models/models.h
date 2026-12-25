@@ -1659,7 +1659,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
                 ggml_tensor * qr,
                 ggml_tensor * cur,
                 ggml_tensor * inp_pos,
-                int il) const;
+                int il,
+                ggml_tensor * iq_mm = nullptr,
+                ggml_tensor * iw_mm = nullptr) const;
 
         // what an index source picked, kept for the layers that read it
         struct comp_pick {

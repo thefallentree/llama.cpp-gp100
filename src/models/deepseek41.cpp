@@ -5,12 +5,18 @@
 #include "llama-kv-cache-dsv4.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // DeepSeek-V4.1.
@@ -683,6 +689,190 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+struct engram_deq_pool {
+    struct job_desc {
+        int64_t hd = 0;
+        ggml_to_float_t to_float = nullptr;
+        const std::pair<const char *, float *> * items = nullptr;
+        size_t n_items = 0;
+    };
+
+    int n_threads = 1;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::atomic<uint64_t> epoch{0};
+    std::atomic<int> done{0};
+    std::atomic<bool> stop{false};
+    job_desc cur_job;
+    std::vector<std::thread> workers;
+
+    static engram_deq_pool & get() {
+        static engram_deq_pool pool;
+        return pool;
+    }
+
+    engram_deq_pool() {
+        const char * e = getenv("LLAMA_ENGRAM_DEQ_THREADS");
+        int nt = e ? atoi(e) : 4;
+        if (nt < 1) {
+            nt = 1;
+        }
+        if (nt > 8) {
+            nt = 8;
+        }
+        n_threads = nt;
+        workers.reserve((size_t) (n_threads - 1));
+        for (int t = 1; t < n_threads; ++t) {
+            workers.emplace_back([this, t]() { worker_loop(t); });
+        }
+    }
+
+    ~engram_deq_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+        for (auto & th : workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+    }
+
+    void exec_chunk(const job_desc & j, int tid) const {
+        const size_t n = j.n_items;
+        const size_t chunk = (n + (size_t) n_threads - 1) / (size_t) n_threads;
+        const size_t beg = (size_t) tid * chunk;
+        const size_t end = std::min(n, beg + chunk);
+        for (size_t k = beg; k < end; ++k) {
+            const auto & it = j.items[k];
+            j.to_float(it.first, it.second, j.hd);
+        }
+    }
+
+    void worker_loop(int tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            uint64_t ep = epoch.load(std::memory_order_acquire);
+            if (ep == seen) {
+                for (int s = 0; s < 5000; ++s) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#endif
+                    ep = epoch.load(std::memory_order_acquire);
+                    if (ep != seen || stop.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                }
+            }
+            if (ep == seen && !stop.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv.wait(lk, [&]() {
+                    return epoch.load(std::memory_order_acquire) != seen || stop.load(std::memory_order_acquire);
+                });
+                ep = epoch.load(std::memory_order_acquire);
+            }
+            if (stop.load(std::memory_order_acquire) && ep == seen) {
+                return;
+            }
+            seen = ep;
+            exec_chunk(cur_job, tid);
+            done.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    void run(int64_t hd, ggml_to_float_t to_float,
+             const std::pair<const char *, float *> * items, size_t n_items) {
+        if (n_items == 0) {
+            return;
+        }
+        if (n_threads <= 1 || n_items < 16) {
+            for (size_t k = 0; k < n_items; ++k) {
+                to_float(items[k].first, items[k].second, hd);
+            }
+            return;
+        }
+        cur_job = { hd, to_float, items, n_items };
+        done.store(0, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+        cv.notify_all();
+        exec_chunk(cur_job, 0);
+        while (done.load(std::memory_order_acquire) != n_threads - 1) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
+};
+
+static bool dsv41_can_use_tok_direct(
+        const llama_model_deepseek41 & pmodel,
+        const llama_ubatch & ubatch,
+        const llama_adapter_lora_map * loras) {
+    static const bool enabled = getenv("LLAMA_TOK_EMBD_DIRECT") == nullptr ||
+                                atoi(getenv("LLAMA_TOK_EMBD_DIRECT")) != 0;
+    return enabled &&
+           ubatch.token != nullptr && !ubatch.has_embd() &&
+           ubatch.n_tokens <= 16 &&
+           (loras == nullptr || loras->empty()) &&
+           pmodel.hdmd.inv.empty() &&
+           pmodel.hparams.n_embd_inp() == pmodel.hparams.n_embd &&
+           pmodel.tok_embd != nullptr && pmodel.tok_embd->data != nullptr &&
+           pmodel.tok_embd->buffer != nullptr &&
+           ggml_backend_buffer_is_host(pmodel.tok_embd->buffer) &&
+           ggml_get_type_traits(pmodel.tok_embd->type)->to_float != nullptr;
+}
+
+class llm_graph_input_tok_direct : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_tok_direct(const llama_model_deepseek41 & pmodel)
+        : pmodel(pmodel) {}
+    virtual ~llm_graph_input_tok_direct() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (tok_direct_rows == nullptr || tok_direct_rows->buffer == nullptr || ubatch->token == nullptr) {
+            return;
+        }
+        static const bool w6e_prof = getenv("LLAMA_W6E_PROF") != nullptr && atoi(getenv("LLAMA_W6E_PROF")) != 0;
+        static int w6e_tok_logs = 0;
+        const bool do_log = w6e_prof && ubatch->n_tokens <= 16 && (w6e_tok_logs < 12);
+        const int64_t t0 = do_log ? ggml_time_us() : 0;
+
+        const ggml_tensor * tbl = pmodel.tok_embd;
+        const auto to_float = ggml_get_type_traits(tbl->type)->to_float;
+        const int64_t ne0 = tbl->ne[0];
+        const size_t row_nb = tbl->nb[1];
+        const char * base = (const char *) tbl->data;
+        static thread_local std::vector<float> tbuf;
+        tbuf.resize((size_t) ne0 * ubatch->n_tokens);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            const llama_token r = ubatch->token[i];
+            GGML_ASSERT(r >= 0 && r < tbl->ne[1]);
+            to_float(base + (size_t) r * row_nb, tbuf.data() + (size_t) i * ne0, ne0);
+        }
+        ggml_backend_tensor_set(tok_direct_rows, tbuf.data(), 0, tbuf.size() * sizeof(float));
+
+        if (do_log) {
+            ++w6e_tok_logs;
+            fprintf(stderr, "[W6E_INP_DS41] nt=%u tok=%.2fms\n",
+                    ubatch->n_tokens, (ggml_time_us() - t0) / 1000.0);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return tok_direct_rows != nullptr &&
+               tok_direct_rows->ne[1] == (int64_t) params.ubatch.n_tokens &&
+               dsv41_can_use_tok_direct(pmodel, params.ubatch, params.loras);
+    }
+
+    ggml_tensor * tok_direct_rows = nullptr; // F32 [n_embd, n_tokens]
+    const llama_model_deepseek41 & pmodel;
+};
+
 class llm_graph_input_engram_direct : public llm_graph_input_i {
 public:
     llm_graph_input_engram_direct(const llama_model_deepseek41 & pmodel,
@@ -692,6 +882,11 @@ public:
     virtual ~llm_graph_input_engram_direct() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
+        static const bool w6e_prof = getenv("LLAMA_W6E_PROF") != nullptr && atoi(getenv("LLAMA_W6E_PROF")) != 0;
+        static int w6e_eng_logs = 0;
+        const bool do_log = w6e_prof && ubatch->n_tokens <= 16 && (w6e_eng_logs < 12);
+        const int64_t ti0 = do_log ? ggml_time_us() : 0;
+
         const auto & hp = pmodel.hparams;
         const int64_t n_tokens = ubatch->n_tokens;
         const int64_t n_gram   = hp.engram_max_ngram_size;
@@ -712,28 +907,73 @@ public:
         const size_t per_layer = (size_t) n_cols * (size_t) n_tokens;
         static thread_local std::vector<float> buf;
         buf.resize((size_t) key_len * per_layer * engram_layers.size());
+
+        static const bool shard_engram = getenv("LLAMA_DS41_SHARD_ENGRAM_KV") == nullptr ||
+                                         atoi(getenv("LLAMA_DS41_SHARD_ENGRAM_KV")) != 0;
+        static const int k3_rank = []() -> int {
+            const char * e = getenv("GGML_CUDA_K3_RANK");
+            return e ? atoi(e) : -1;
+        }();
+        const bool partial_heads = shard_engram && k3_rank >= 0 && k3_rank < 3 && (n_cols % 6 == 0) &&
+                                   (n_cols * key_len == 6144);
+        const int64_t h0 = partial_heads ? (int64_t) k3_rank * (n_cols / 3) : 0;
+        const int64_t h1 = partial_heads ? (int64_t) (k3_rank + 1) * (n_cols / 3) : n_cols;
+
+        static thread_local std::vector<std::pair<const char *, float *>> work;
+        work.clear();
+        work.reserve((size_t) (h1 - h0) * (size_t) n_tokens * engram_layers.size());
+
         std::vector<int32_t> idx;
+        ggml_to_float_t to_float = nullptr;
+        int64_t hash_us_acc = 0;
 
         for (size_t e_idx = 0; e_idx < engram_layers.size(); ++e_idx) {
             const int il = engram_layers[e_idx];
             const int eg = pmodel.engram_index(il);
+            const int64_t th0 = do_log ? ggml_time_us() : 0;
             dsv41_engram_hash_layer(pmodel, *ubatch, prev, eg, idx);
+            if (do_log) {
+                hash_us_acc += ggml_time_us() - th0;
+            }
             GGML_ASSERT(idx.size() == per_layer);
 
             const ggml_tensor * tbl = pmodel.layers[il].engram_embd;
-            const auto to_float = ggml_get_type_traits(tbl->type)->to_float;
+            if (to_float == nullptr) {
+                to_float = ggml_get_type_traits(tbl->type)->to_float;
+            }
             const size_t row_nb = tbl->nb[1];
             const char * base   = (const char *) tbl->data;
             float * dst_e       = buf.data() + e_idx * per_layer * (size_t) key_len;
 
             for (size_t k = 0; k < idx.size(); ++k) {
+                const int64_t b = (int64_t) (k % (size_t) n_cols);
+                if (b < h0 || b >= h1) {
+                    continue;
+                }
                 const int32_t r = idx[k];
                 GGML_ASSERT(r >= 0 && r < tbl->ne[1]);
-                to_float(base + (size_t) r * row_nb, dst_e + k * (size_t) key_len, key_len);
+                work.emplace_back(base + (size_t) r * row_nb, dst_e + k * (size_t) key_len);
             }
         }
 
+        const int64_t td0 = do_log ? ggml_time_us() : 0;
+        if (to_float != nullptr) {
+            engram_deq_pool::get().run(key_len, to_float, work.data(), work.size());
+        }
+        const int64_t td1 = do_log ? ggml_time_us() : 0;
+
         ggml_backend_tensor_set(engram_direct_rows, buf.data(), 0, buf.size() * sizeof(float));
+
+        if (do_log) {
+            const int64_t ti_end = ggml_time_us();
+            ++w6e_eng_logs;
+            fprintf(stderr, "[W6E_INP_DS41] nt=%u eng_hash=%.2fms eng_deq=%.2fms eng_h2d=%.2fms tot=%.2fms\n",
+                    ubatch->n_tokens,
+                    hash_us_acc / 1000.0,
+                    (td1 - td0) / 1000.0,
+                    (ti_end - td1) / 1000.0,
+                    (ti_end - ti0) / 1000.0);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -935,7 +1175,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
         ggml_tensor * qr,
         ggml_tensor * cur,
         ggml_tensor * inp_pos,
-        int il) const {
+        int il,
+        ggml_tensor * iq_mm,
+        ggml_tensor * iw_mm) const {
     const auto & layer = model.layers[il];
 
     const int64_t n_idx_head      = hparams.indexer_n_head;
@@ -947,7 +1189,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
     GGML_ASSERT(inp_comp.kq_mask);
     GGML_ASSERT(n_idx_head_dim >= n_idx_head_rope);
 
-    ggml_tensor * idx_q = build_lora_mm(layer.indexer_attn_q_b, qr);
+    ggml_tensor * idx_q = iq_mm ? iq_mm : build_lora_mm(layer.indexer_attn_q_b, qr);
     idx_q = ggml_reshape_3d(ctx0, idx_q, n_idx_head_dim, n_idx_head, nt);
     idx_q = ggml_rope_ext(ctx0, idx_q, inp_pos, nullptr, n_idx_head_rope, rope_type, n_ctx_orig,
             hparams.dsv4_compress_rope_base, freq_scale, ext_factor,
@@ -963,7 +1205,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
 
     // one weight per head, scaled so the score matches the reference's
     // softmax_scale * n_heads**-0.5
-    ggml_tensor * idx_w = build_lora_mm(layer.indexer_proj, cur);
+    ggml_tensor * idx_w = iw_mm ? iw_mm : build_lora_mm(layer.indexer_proj, cur);
     idx_w = ggml_scale(ctx0, idx_w, 1.0f/sqrtf(float(n_idx_head_dim*n_idx_head)));
     cb(idx_w, "idx_weights", il);
 
@@ -1063,12 +1305,62 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
 
     const dsv41_rope_cfg rc = rope_cfg(il);
 
+    // The plan slot follows the ratio, since a plan encodes how many tokens make a row. The rows
+    // themselves always live in the CSA cache, and the index keys in the indexer cache, whichever
+    // plan produced them.
+    const bool use_csa = ratio != 0 && (uint32_t) ratio == inp_dsv4->mctx->get_csa_state()->get_ratio();
+    const llm_graph_input_dsv4::comp_input * inp_comp_ptr = ratio != 0
+        ? (use_csa ? &inp_dsv4->get_csa() : &inp_dsv4->get_hca())
+        : nullptr;
+    const llama_dsv4_comp_state * comp_state = ratio != 0
+        ? (use_csa ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state())
+        : nullptr;
+
+    static const bool hoist_attn_mm = getenv("LLAMA_DS41_HOIST_ATTN_MM") == nullptr ||
+                                      atoi(getenv("LLAMA_DS41_HOIST_ATTN_MM")) != 0;
+    const bool has_comp_write = ratio != 0 && hparams.dsv41_is_kv_source(il) && inp_comp_ptr->state_pos != nullptr;
+    const bool has_idx_q      = ratio != 0 && !kv_only && hparams.dsv41_is_index_source(il) && inp_comp_ptr->kq_mask != nullptr;
+
+    ggml_tensor * wq_a_mm        = nullptr;
+    ggml_tensor * wkv_mm         = nullptr;
+    ggml_tensor * state_kv_mm    = nullptr;
+    ggml_tensor * state_score_mm = nullptr;
+    ggml_tensor * iw_mm          = nullptr;
+    ggml_tensor * wq_b_mm        = nullptr;
+    ggml_tensor * iq_mm          = nullptr;
+
+    if (hoist_attn_mm) {
+        wq_a_mm = build_lora_mm(layer.wq_a, cur);
+        wkv_mm  = build_lora_mm(layer.wkv, cur);
+        ggml_build_forward_expand(gf, wq_a_mm);
+        ggml_build_forward_expand(gf, wkv_mm);
+        if (has_comp_write) {
+            state_kv_mm = build_lora_mm(layer.attn_comp_wkv, cur);
+            ggml_build_forward_expand(gf, state_kv_mm);
+            if (layer.attn_comp_wgate) {
+                state_score_mm = build_lora_mm(layer.attn_comp_wgate, cur);
+                ggml_build_forward_expand(gf, state_score_mm);
+            }
+        }
+        if (has_idx_q) {
+            iw_mm = build_lora_mm(layer.indexer_proj, cur);
+            ggml_build_forward_expand(gf, iw_mm);
+        }
+    }
+
     // Query. V4 normalizes again after wq_b; V4.1 normalizes only the low rank part.
-    ggml_tensor * qr = build_lora_mm(layer.wq_a, cur);
+    ggml_tensor * qr = wq_a_mm ? wq_a_mm : build_lora_mm(layer.wq_a, cur);
     qr = build_norm(qr, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(qr, "qr", il);
 
-    ggml_tensor * q = build_lora_mm(layer.wq_b, qr);
+    if (hoist_attn_mm && has_idx_q) {
+        wq_b_mm = build_lora_mm(layer.wq_b, qr);
+        iq_mm   = build_lora_mm(layer.indexer_attn_q_b, qr);
+        ggml_build_forward_expand(gf, wq_b_mm);
+        ggml_build_forward_expand(gf, iq_mm);
+    }
+
+    ggml_tensor * q = wq_b_mm ? wq_b_mm : build_lora_mm(layer.wq_b, qr);
     q = ggml_reshape_3d(ctx0, q, n_embd_head, n_head, nt);
     q = ggml_rope_ext(ctx0, q, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
             rc.base, rc.scale, rc.ext_factor, rc.attn_factor, rc.beta_fast, rc.beta_slow);
@@ -1076,7 +1368,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     cb(q, "q", il);
 
     // the sliding window KV, which every layer keeps for itself
-    ggml_tensor * kv = build_lora_mm(layer.wkv, cur);
+    ggml_tensor * kv = wkv_mm ? wkv_mm : build_lora_mm(layer.wkv, cur);
     kv = build_norm(kv, layer.attn_kv_norm, nullptr, LLM_NORM_RMS, il);
     kv = ggml_reshape_3d(ctx0, kv, n_embd_head, 1, nt);
     kv = ggml_rope_ext(ctx0, kv, inp_pos, nullptr, n_embd_head_rope, rope_type, rc.n_ctx_orig,
@@ -1095,28 +1387,19 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         return build_attention_tail(model, out, inp_pos, nt, il);
     }
 
-    // The plan slot follows the ratio, since a plan encodes how many tokens make a row. The rows
-    // themselves always live in the CSA cache, and the index keys in the indexer cache, whichever
-    // plan produced them.
-    const bool use_csa = (uint32_t) ratio == inp_dsv4->mctx->get_csa_state()->get_ratio();
-
-    const auto & inp_comp = use_csa ? inp_dsv4->get_csa() : inp_dsv4->get_hca();
-
-    const llama_dsv4_comp_state * comp_state = use_csa
-        ? inp_dsv4->mctx->get_csa_state()
-        : inp_dsv4->mctx->get_hca_state();
+    const auto & inp_comp = *inp_comp_ptr;
 
     GGML_ASSERT(inp_comp.kq_mask && "a compressed layer needs a plan for its ratio");
 
     if (hparams.dsv41_is_kv_source(il) && inp_comp.state_pos) {
-        ggml_tensor * state_kv = build_lora_mm(layer.attn_comp_wkv, cur);
+        ggml_tensor * state_kv = state_kv_mm ? state_kv_mm : build_lora_mm(layer.attn_comp_wkv, cur);
         cb(state_kv, "comp_state_kv", il);
 
         // At ratio 1 there is nothing to pool and the file carries no gate. The softmax below
         // then runs over a single element and returns 1.0 whatever the score holds, so the
         // values reach the cache unweighted, which is what a plain projection means.
         ggml_tensor * state_score = layer.attn_comp_wgate
-            ? build_lora_mm(layer.attn_comp_wgate, cur)
+            ? (state_score_mm ? state_score_mm : build_lora_mm(layer.attn_comp_wgate, cur))
             : state_kv;
         cb(state_score, "comp_state_score", il);
 
@@ -1205,7 +1488,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
 
     if (hparams.dsv41_is_index_source(il)) {
-        ggml_tensor * top_k = build_indexer_top_k(model, inp_dsv4, inp_comp, qr, cur, inp_pos, il);
+        ggml_tensor * top_k = build_indexer_top_k(model, inp_dsv4, inp_comp, qr, cur, inp_pos, il, iq_mm, iw_mm);
 
         ggml_tensor * comp_mask = build_top_k_mask(inp_comp.kq_mask, top_k, "comp_top_k_mask", il);
 
@@ -1358,7 +1641,19 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         }
     }
 
-    ggml_tensor * inp = il_begin == 0 ? build_inp_embd(model.tok_embd) : nullptr;
+    ggml_tensor * inp = nullptr;
+    if (il_begin == 0) {
+        if (dsv41_can_use_tok_direct(pmodel, ubatch, loras)) {
+            auto inp_tok = std::make_unique<llm_graph_input_tok_direct>(pmodel);
+            inp_tok->tok_direct_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(inp_tok->tok_direct_rows, "tok_embd_direct");
+            ggml_set_input(inp_tok->tok_direct_rows);
+            inp = inp_tok->tok_direct_rows;
+            res->add_input(std::move(inp_tok));
+        } else {
+            inp = build_inp_embd(model.tok_embd);
+        }
+    }
     ggml_tensor * inp_pos = build_inp_pos();
     // the first parts of a pipelined prefill have no outputs: an unused input would get no buffer
     ggml_tensor * inp_out_ids = skip || il_end < n_layer ? nullptr : build_inp_out_ids();

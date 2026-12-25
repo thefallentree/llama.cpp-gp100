@@ -2457,7 +2457,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     static const bool w6e_prof = getenv("LLAMA_W6E_PROF") != nullptr && atoi(getenv("LLAMA_W6E_PROF")) != 0;
     static int w6e_split_logs = 0;
-    const bool log_splits = w6e_prof && sched->n_splits >= 2 && w6e_split_logs < 10;
+    const bool log_splits = w6e_prof && sched->n_splits >= 1 && w6e_split_logs < 16;
     if (log_splits) {
         ++w6e_split_logs;
     }

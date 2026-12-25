@@ -553,6 +553,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_dflash2_gather_dev("dflash2_gather_(eye|off)");
     static const std::regex pattern_dspark_markov_w2_weight("markov_w2\\.weight");
     static const std::regex pattern_dspark_markov_w2_bias  ("markov_w2\\.bias");
+    static const std::regex pattern_engram_kv_weight("blk\\.\\d*\\.engram_w?kv\\.weight");
 
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
@@ -633,6 +634,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
         if (is_dsv4) {
+            static const bool ds41_shard_engram_kv = getenv("LLAMA_DS41_SHARD_ENGRAM_KV") == nullptr ||
+                atoi(getenv("LLAMA_DS41_SHARD_ENGRAM_KV")) != 0;
+            if (ds41_shard_engram_kv && ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices > 1 &&
+                    std::regex_match(tensor_name, pattern_engram_kv_weight) &&
+                    tensor->ne[0] % (256 * ud->n_devices) == 0) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+                cfg.rotation = 0;
+                return cfg;
+            }
+            if (ds41_shard_engram_kv && ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices == 6 &&
+                    tensor_name == "engram_rows_direct" && tensor->ne[0] == 6144) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+                cfg.rotation = 0;
+                return cfg;
+            }
             if (std::regex_match(tensor_name, pattern_kv_cache) ||
                     std::regex_match(tensor_name, pattern_dsv4_state)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -805,6 +821,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // FFN
+        static const bool ds41_moe_even384 = getenv("LLAMA_DS41_MOE_EVEN384") != nullptr &&
+            atoi(getenv("LLAMA_DS41_MOE_EVEN384")) != 0;
+        const bool is_ds41_even384 = ds41_moe_even384 &&
+            ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices == 6;
+        if (is_ds41_even384) {
+            const bool is_exps = tensor_name.find("_exps.weight") != std::string::npos ||
+                                 tensor_name.find("_exps_cold.weight") != std::string::npos;
+            if (is_exps && (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+                            std::regex_match(tensor_name, pattern_ffn_gate_weight)) && tensor->ne[1] == 2304) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+                cfg.rotation = 0;
+                return cfg;
+            }
+            if (is_exps && std::regex_match(tensor_name, pattern_ffn_down_weight) && tensor->ne[0] == 3072) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+                cfg.rotation = 0;
+                return cfg;
+            }
+        }
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
         }
@@ -1303,6 +1338,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // FFN
+        static const bool ds41_moe_even384 = getenv("LLAMA_DS41_MOE_EVEN384") != nullptr &&
+            atoi(getenv("LLAMA_DS41_MOE_EVEN384")) != 0;
+        if (ds41_moe_even384 && ud->model->arch == LLM_ARCH_DEEPSEEK41 && ud->n_devices == 6) {
+            const bool is_exps = tensor_name.find("_exps.weight") != std::string::npos ||
+                                 tensor_name.find("_exps_cold.weight") != std::string::npos;
+            if (is_exps && (std::regex_match(tensor_name, pattern_ffn_up_weight) ||
+                            std::regex_match(tensor_name, pattern_ffn_gate_weight)) && tensor->ne[1] == 2304) {
+                GGML_ASSERT(segments.size() == 1);
+                return {384};
+            }
+            if (is_exps && std::regex_match(tensor_name, pattern_ffn_down_weight) && tensor->ne[0] == 3072) {
+                GGML_ASSERT(segments.size() == 1);
+                return {512};
+            }
+        }
         if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_up_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
@@ -1359,6 +1409,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
                 return {hparams.n_head(il) / hparams.n_head_kv(il)};
             }
+        }
+
+        if (ud->model->arch == LLM_ARCH_DEEPSEEK41 && std::regex_match(tensor_name, pattern_engram_kv_weight)) {
+            GGML_ASSERT(segments.size() == 1);
+            return {256};
+        }
+        if (ud->model->arch == LLM_ARCH_DEEPSEEK41 && tensor_name == "engram_rows_direct") {
+            GGML_ASSERT(segments.size() == 1);
+            return {1024};
         }
 
         if (is_nemochonk && tensor_name.find(".ffn_latent_up.weight") != std::string::npos) {

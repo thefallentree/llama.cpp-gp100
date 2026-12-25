@@ -222,13 +222,15 @@ IQ_DEV float iq3s_lane(const char * __restrict__ row, const int nsb, const int l
 // IQ2_XXS: 66 bytes = d, then per 32 weights two u32: 4 grid index bytes (iq2xxs_grid, 8 weights each) and 4 x 7-bit sign
 // indices with the scale in bits 28..31; weight = d*0.125*(2s + 1)*grid*sign. sgn7: the 128-entry table (by ksigns_iq2xs).
 IQ_DEV float iq2xxs_lane(const char * __restrict__ row, const int nsb, const int l, const char * __restrict__ x, const uint4 * __restrict__ sgn7,
-        const uint64_t * __restrict__ grid) {
+        const uint64_t * __restrict__ grid, const int half_mask = 0) {
     const int   p0 = 2*(l >> 1);
     const int   k0 = 2*(l & 1);
-    const char * blk = row;
-    const char * rec = x;
+    const int   sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int   sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0*66;
+    const char * rec = x + sb0*KQ_REC_BYTES;
     float sum = 0.0f;
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
         half2 P[2] = { kq_h2(0u), kq_h2(0u) };
 #pragma unroll
@@ -261,13 +263,15 @@ IQ_DEV float iq2xxs_lane(const char * __restrict__ row, const int nsb, const int
 // IQ2_XS: 74 bytes = d, qs[32] u16 (9-bit grid index into iq2xs_grid, 7-bit sign index), scales[8] (a nibble per 16
 // weights); weight = d*0.125*(2s + 1)*grid*sign. sgn7: the 128-entry table.
 IQ_DEV float iq2xs_lane(const char * __restrict__ row, const int nsb, const int l, const char * __restrict__ x, const uint4 * __restrict__ sgn7,
-        const uint64_t * __restrict__ grid) {
+        const uint64_t * __restrict__ grid, const int half_mask = 0) {
     const int   p0 = 2*(l >> 1);
     const int   k0 = 2*(l & 1);
-    const char * blk = row;
-    const char * rec = x;
+    const int   sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int   sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0*74;
+    const char * rec = x + sb0*KQ_REC_BYTES;
     float sum = 0.0f;
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
         const uint32_t sc  = (uint32_t) *((const uint16_t *) (blk + 66 + 2*l));   // the scale bytes of ib32 2l, 2l + 1
         half2 P[2] = { kq_h2(0u), kq_h2(0u) };
@@ -371,17 +375,19 @@ IQ_DEV float iq1s_lane(const char * __restrict__ row, const int nsb, const int l
 #define IQ1M_DELTA 0.125f
 #endif
 IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l, const char * __restrict__ x,
-        const uint32_t * __restrict__ grid) {
+        const uint32_t * __restrict__ grid, const int half_mask = 0) {
     const int   p0 = 2*(l >> 1);
     const int   k0 = 2*(l & 1);
-    const char * blk = row;
-    const char * rec = x;
+    const int   sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int   sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0*56;
+    const char * rec = x + sb0*KQ_REC_BYTES;
     const uint4    m0   = make_uint4(0u, 0u, 0u, 0u);
     const uint32_t dadd = (uint32_t) (32.0f*IQ1M_DELTA)*0x01010101u;
     const float    bias = 1.0f + IQ1M_DELTA;
     float sum = 0.0f;
     const bool aligned8 = ((uintptr_t) row & 7u) == 0;
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint2    sc2 = aligned8 ? *(const uint2 *) (blk + 48) : make_uint2(iq_ld32(blk + 48), iq_ld32(blk + 52));
         const uint32_t s01 = sc2.x;
         const uint32_t s23 = sc2.y;
@@ -438,7 +444,7 @@ template <int IQ_T, int ROWS = KQ_ROWS>
 IQ_DEV bool iq_vec_lane(const char * __restrict__ w, const char * __restrict__ x, const int32_t * __restrict__ ids,
         const int bx, const int c, const int warp, const int lane, const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
         const int ne11, const int n_used, const int si1, const int n_hot, const uint4 * __restrict__ sgn, const void * __restrict__ grid,
-        float & sum, int & t, int & s, int & row0) {
+        float & sum, int & t, int & s, int & row0, const int half_mask = 0) {
     t = c / n_used;
     s = c % n_used;
     const int e = ids[t*si1 + s];
@@ -453,10 +459,10 @@ IQ_DEV bool iq_vec_lane(const char * __restrict__ w, const char * __restrict__ x
     sum = IQ_T == 0 ? iq2s_lane(wr, nsb, lane & 3, xr, sgn, (const uint64_t *) grid) :
           IQ_T == 1 ? iq3xxs_lane(wr, nsb, lane & 3, xr, sgn, (const uint32_t *) grid) :
           IQ_T == 2 ? iq3s_lane(wr, nsb, lane & 3, xr, sgn, (const uint32_t *) grid) :
-          IQ_T == 3 ? iq2xxs_lane(wr, nsb, lane & 3, xr, sgn, (const uint64_t *) grid) :
-          IQ_T == 4 ? iq2xs_lane(wr, nsb, lane & 3, xr, sgn, (const uint64_t *) grid) :
+          IQ_T == 3 ? iq2xxs_lane(wr, nsb, lane & 3, xr, sgn, (const uint64_t *) grid, half_mask) :
+          IQ_T == 4 ? iq2xs_lane(wr, nsb, lane & 3, xr, sgn, (const uint64_t *) grid, half_mask) :
           IQ_T == 5 ? iq1s_lane(wr, nsb, lane & 3, xr, (const uint32_t *) grid) :
-                      iq1m_lane(wr, nsb, lane & 3, xr, (const uint32_t *) grid);
+                      iq1m_lane(wr, nsb, lane & 3, xr, (const uint32_t *) grid, half_mask);
     return true;
 }
 
@@ -467,17 +473,19 @@ template <int K>
 IQ_DEV void iq2xxs_lane_grp(
         const char * __restrict__ row, const int nsb, const int l,
         const char * const (&xr)[K], const uint4 * __restrict__ sgn7,
-        const uint64_t * __restrict__ grid, float (&sum)[K]) {
+        const uint64_t * __restrict__ grid, float (&sum)[K], const int half_mask = 0) {
     const int p0 = 2 * (l >> 1);
     const int k0 = 2 * (l & 1);
-    const char * blk = row;
+    const int sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0 * 66;
     const char * rec[K];
 #pragma unroll
     for (int m = 0; m < K; ++m) {
-        rec[m] = xr[m];
+        rec[m] = xr[m] + sb0 * KQ_REC_BYTES;
         sum[m] = 0.0f;
     }
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
         half2 P[K][2];
 #pragma unroll
@@ -528,17 +536,19 @@ template <int K>
 IQ_DEV void iq2xs_lane_grp(
         const char * __restrict__ row, const int nsb, const int l,
         const char * const (&xr)[K], const uint4 * __restrict__ sgn7,
-        const uint64_t * __restrict__ grid, float (&sum)[K]) {
+        const uint64_t * __restrict__ grid, float (&sum)[K], const int half_mask = 0) {
     const int p0 = 2 * (l >> 1);
     const int k0 = 2 * (l & 1);
-    const char * blk = row;
+    const int sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0 * 74;
     const char * rec[K];
 #pragma unroll
     for (int m = 0; m < K; ++m) {
-        rec[m] = xr[m];
+        rec[m] = xr[m] + sb0 * KQ_REC_BYTES;
         sum[m] = 0.0f;
     }
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
         const uint32_t sc  = (uint32_t) *((const uint16_t *) (blk + 66 + 2 * l));
         half2 P[K][2];
@@ -592,21 +602,23 @@ template <int K>
 IQ_DEV void iq1m_lane_grp(
         const char * __restrict__ row, const int nsb, const int l,
         const char * const (&xr)[K], const uint32_t * __restrict__ grid,
-        float (&sum)[K]) {
+        float (&sum)[K], const int half_mask = 0) {
     const int p0 = 2 * (l >> 1);
     const int k0 = 2 * (l & 1);
-    const char * blk = row;
+    const int sb0 = (half_mask == 2 && l < 2) ? 1 : 0;
+    const int sb1 = (half_mask == 1 && l >= 2) ? 1 : nsb;
+    const char * blk = row + sb0 * 56;
     const char * rec[K];
 #pragma unroll
     for (int m = 0; m < K; ++m) {
-        rec[m] = xr[m];
+        rec[m] = xr[m] + sb0 * KQ_REC_BYTES;
         sum[m] = 0.0f;
     }
     const uint4    m0   = make_uint4(0u, 0u, 0u, 0u);
     const uint32_t dadd = (uint32_t) (32.0f * IQ1M_DELTA) * 0x01010101u;
     const float    bias = 1.0f + IQ1M_DELTA;
     const bool aligned8 = ((uintptr_t) row & 7u) == 0;
-    for (int sb = 0; sb < nsb; ++sb) {
+    for (int sb = sb0; sb < sb1; ++sb) {
         const uint2    sc2 = aligned8 ? *(const uint2 *) (blk + 48) : make_uint2(iq_ld32(blk + 48), iq_ld32(blk + 52));
         const uint32_t s01 = sc2.x;
         const uint32_t s23 = sc2.y;

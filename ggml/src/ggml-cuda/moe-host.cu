@@ -720,7 +720,7 @@ bool ggml_cuda_moe_host_partitions(const int n_tokens) {
 // The gate/up/swiglu/down triple of a hot/cold Q2_0 layer that the MUL_MAT_ID node i opens: the other two
 // MUL_MAT_IDs on the same ids and the swiglu between gate/up and down.
 static bool mh_triple(const ggml_cgraph * cgraph, const int i, const ggml_tensor *& up, const ggml_tensor *& gate,
-                      const ggml_tensor *& down, const ggml_tensor ** glu_out = nullptr) {
+                      const ggml_tensor *& down, const ggml_tensor ** glu_out = nullptr, const ggml_tensor ** pad_out = nullptr) {
     const ggml_tensor * node = cgraph->nodes[i];
     const ggml_tensor * ids  = node->src[2];
     if (ids->type != GGML_TYPE_I32 || !mh_is_cold_q2(node)) {
@@ -760,17 +760,34 @@ static bool mh_triple(const ggml_cgraph * cgraph, const int i, const ggml_tensor
             down = m;
         }
     }
-    if (!has_gate || !has_up || gate == up || down == nullptr || down->src[1] != glu) {
+    if (!has_gate || !has_up || gate == up || down == nullptr) {
         return false;
+    }
+    const ggml_tensor * even384_pad = nullptr;
+    if (down->src[1] != glu) {
+        const ggml_tensor * s1 = down->src[1];
+        if (s1 != nullptr && s1->op == GGML_OP_PAD &&
+                ggml_get_op_params_i32(s1, 9) == 0x33383445 && s1->src[0] == glu) {
+            even384_pad = s1;
+        } else {
+            return false;
+        }
+    }
+    if (pad_out != nullptr) {
+        *pad_out = even384_pad;
     }
     const int n_tokens = (int) ids->ne[1];
     const ggml_tensor * x = up->src[1];
     const int64_t n_embd = up->src[0]->ne[0];
     const int64_t n_ff   = up->src[0]->ne[1];
     const int64_t n_hot  = up->src[0]->ne[2];
+    const bool down_ne0_ok = (even384_pad == nullptr)
+        ? (down->src[0]->ne[0] == n_ff)
+        : (down->src[0]->ne[0] == even384_pad->ne[0] && down->src[0]->ne[0] == n_ff + 128 &&
+           down->src[0]->ne[0] % 64 == 0 && down->src[0]->ne[0] <= MH_MAX_FF);
     if (gate->src[1] != x || x->ne[0] != n_embd || x->ne[1] != 1 || x->ne[2] != n_tokens || x->nb[0] != sizeof(float) ||
         x->nb[2] % 16 != 0 || !ggml_are_same_shape(gate->src[0], up->src[0]) ||
-        down->src[0]->ne[0] != n_ff || down->src[0]->ne[1] != n_embd || down->src[0]->ne[2] != n_hot ||
+        !down_ne0_ok || down->src[0]->ne[1] != n_embd || down->src[0]->ne[2] != n_hot ||
         !ggml_is_contiguous(down) || n_embd % 64 != 0 || n_ff % 64 != 0 || n_embd > MH_MAX_EMBD || n_ff > MH_MAX_FF) {
         return false;
     }
@@ -994,8 +1011,8 @@ static bool mh_open(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const
     if (ctx.moe_host_mb != nullptr && (n_tokens > ctx.moe_host_mb->cap_tok || n_tokens*n_used > ctx.moe_host_mb->cap_pairs)) {
         return false;
     }
-    const ggml_tensor * up = nullptr, * gate = nullptr, * down = nullptr, * glu = nullptr;
-    if (!mh_triple(cgraph, i, up, gate, down, &glu)) {
+    const ggml_tensor * up = nullptr, * gate = nullptr, * down = nullptr, * glu = nullptr, * even384_pad = nullptr;
+    if (!mh_triple(cgraph, i, up, gate, down, &glu, &even384_pad)) {
         return false;
     }
     const ggml_tensor * x = up->src[1];
@@ -1037,8 +1054,10 @@ static bool mh_open(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const
     d.gate_nb2 = gate->src[0]->nb[2];
     d.down_nb1 = down->src[0]->nb[1];
     d.down_nb2 = down->src[0]->nb[2];
-    d.n_embd   = (int) n_embd;
-    d.n_ff     = (int) n_ff;
+    d.n_embd        = (int) n_embd;
+    d.n_ff          = (int) n_ff;
+    d.n_ff_down     = (int) down->src[0]->ne[0];
+    d.down_pad_left = even384_pad ? ggml_get_op_params_i32(even384_pad, 0) : 0;
     d.wtype      = mh_wtype(up->src[0]->type);
     d.wtype_down = mh_wtype(down->src[0]->type);
     GGML_ASSERT((d.wtype == MH_W_Q2_0) == (d.wtype_down == MH_W_Q2_0) && "gate/up and down of a layer are Q2_0 together, or types of the k kernels");
@@ -1200,9 +1219,15 @@ void ggml_cuda_moe_host_reorder(ggml_cgraph * cgraph) {
         int d = -1;
         for (int j = i + 1; j < std::min(n_nodes, i + 32); ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
-            if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] == ids && n->src[1]->op == GGML_OP_GLU) {
-                d = j;
-                break;
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] == ids) {
+                const ggml_tensor * s1 = n->src[1];
+                const bool src1_is_glu = s1 != nullptr && (s1->op == GGML_OP_GLU ||
+                    (s1->op == GGML_OP_PAD && ggml_get_op_params_i32(s1, 9) == 0x33383445 &&
+                     s1->src[0] != nullptr && s1->src[0]->op == GGML_OP_GLU));
+                if (src1_is_glu) {
+                    d = j;
+                    break;
+                }
             }
         }
         if (d < 0) {
@@ -1254,6 +1279,15 @@ void ggml_cuda_moe_host_reorder(ggml_cgraph * cgraph) {
         for (int j = d; j <= mv.back(); ++j) {
             if (!mvset.count(cgraph->nodes[j])) {
                 seg.push_back(cgraph->nodes[j]);
+            }
+        }
+        static const bool w6e_prof_mh = getenv("LLAMA_W6E_PROF") != nullptr && atoi(getenv("LLAMA_W6E_PROF")) != 0;
+        if (w6e_prof_mh) {
+            static bool logged_reorder = false;
+            if (!logged_reorder) {
+                logged_reorder = true;
+                fprintf(stderr, "[MH_REORDER] i=%d d=%d moved=%zu first=%s last=%s\n",
+                        i, d, mv.size(), cgraph->nodes[mv.front()]->name, cgraph->nodes[mv.back()]->name);
             }
         }
         std::copy(seg.begin(), seg.end(), cgraph->nodes + d);

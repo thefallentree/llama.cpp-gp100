@@ -2519,7 +2519,7 @@ struct ggml_backend_cuda_comm_context {
     bool                        k3_sg_ov_ok        = false;
 
     // Persistent PCIe P2P swap counters/flags for graph-captured 2-GPU local indexer sharding.
-    static constexpr int        K3_P2P_IDX_SLOTS   = 16;
+    static constexpr int        K3_P2P_IDX_SLOTS   = 32;
     uint32_t *                  k3_p2p_idx_gen[2]  = { nullptr, nullptr };
     uint32_t *                  k3_p2p_idx_flag[2] = { nullptr, nullptr };
     int                         k3_p2p_idx_dev[2]  = { -1, -1 };
@@ -5518,14 +5518,43 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                     !ggml_cuda_tensors_overlap(glu, gate_n->src[1]) &&
                                     !ggml_cuda_tensors_overlap(glu, gate_n->src[2]) &&
                                     ggml_cuda_mmid_iq_gate_up_glu_supported(gate_n, up_n, glu)) {
-                                ggml_cuda_mmid_iq_gate_up_glu(*cuda_ctx, gate_n, up_n, glu);
-                                nodes_to_skip = j2 - i;
+                                ggml_tensor * pad_n = nullptr;
+                                int j3 = j2 + 1;
+                                while (j3 < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j3])) {
+                                    ++j3;
+                                }
+                                if (j3 < cgraph->n_nodes &&
+                                        cgraph->nodes[j3]->op == GGML_OP_PAD &&
+                                        ggml_get_op_params_i32(cgraph->nodes[j3], 9) == 0x33383445 &&
+                                        cgraph->nodes[j3]->src[0] == glu &&
+                                        (glu->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                                        !k3_tensor_used_after(cgraph, j3 + 1, glu)) {
+                                    bool pad_view_ok = true;
+                                    for (int jv = j2 + 1; jv < j3 && pad_view_ok; ++jv) {
+                                        ggml_tensor * vn = cgraph->nodes[jv];
+                                        if ((vn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                                                k3_tensor_used_after(cgraph, j3 + 1, vn)) {
+                                            pad_view_ok = false;
+                                        }
+                                    }
+                                    ggml_tensor * cand_pad = cgraph->nodes[j3];
+                                    if (pad_view_ok &&
+                                            !ggml_cuda_tensors_overlap(cand_pad, gate_n->src[0]) &&
+                                            !ggml_cuda_tensors_overlap(cand_pad, up_n->src[0]) &&
+                                            !ggml_cuda_tensors_overlap(cand_pad, gate_n->src[1]) &&
+                                            !ggml_cuda_tensors_overlap(cand_pad, gate_n->src[2]) &&
+                                            ggml_cuda_mmid_iq_gate_up_glu_supported(gate_n, up_n, glu, cand_pad)) {
+                                        pad_n = cand_pad;
+                                    }
+                                }
+                                ggml_cuda_mmid_iq_gate_up_glu(*cuda_ctx, gate_n, up_n, glu, pad_n);
+                                nodes_to_skip = (pad_n != nullptr ? j3 : j2) - i;
                                 matched_gug = true;
                                 static bool logged_gug = false;
                                 if (!logged_gug) {
                                     logged_gug = true;
-                                    fprintf(stderr, "[FUSED_MMID_IQ_GLU] matched j1=%d j2=%d type=%s shape=[%lld,%lld,%lld] T=%lld used=%lld glu=%d\n",
-                                            j1 - i, j2 - i, ggml_type_name(gate_n->src[0]->type),
+                                    fprintf(stderr, "[FUSED_MMID_IQ_GLU] matched j1=%d j2=%d pad=%d type=%s shape=[%lld,%lld,%lld] T=%lld used=%lld glu=%d\n",
+                                            j1 - i, j2 - i, pad_n != nullptr ? (j3 - i) : 0, ggml_type_name(gate_n->src[0]->type),
                                             (long long) gate_n->src[0]->ne[0], (long long) gate_n->src[0]->ne[1],
                                             (long long) gate_n->src[0]->ne[2], (long long) gate_n->src[1]->ne[2],
                                             (long long) gate_n->src[2]->ne[0], (int) ggml_get_glu_op(glu));
@@ -10078,6 +10107,7 @@ static bool ggml_backend_cuda_memset_tensor_async(
 }
 
 static void ggml_backend_cuda_meta_graph_optimize(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_cuda_moe_host_reorder(cgraph);
     if (!ggml_cuda_fusion_disabled()) {
         ggml_cuda_meta_graph_optimize(cgraph, params);
     }

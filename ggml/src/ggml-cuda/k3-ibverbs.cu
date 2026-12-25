@@ -12,7 +12,7 @@
 namespace {
 
 static constexpr size_t K3_SMALL_SLOTS          = 8;
-static constexpr size_t K3_SMALL_SLOT_MAX_BYTES = 131072;
+static constexpr size_t K3_SMALL_SLOT_MAX_BYTES = 524288;
 static constexpr size_t K3_SMALL_GF_OFF         = 0;
 static constexpr size_t K3_SMALL_WB_OFF         = 4;
 static constexpr size_t K3_SMALL_F16_OFF        = 8;

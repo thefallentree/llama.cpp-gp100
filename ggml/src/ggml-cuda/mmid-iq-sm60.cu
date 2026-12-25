@@ -28,7 +28,8 @@ static __global__ void __launch_bounds__(WARP_SIZE*NWARPS, 8)
 mmid_iq_vec(
         const char * __restrict__ w, const char * __restrict__ x,
         const int32_t * __restrict__ ids, float * __restrict__ dst, const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
-        const int ne11, const int n_used, const int si1, const int n_hot, const int64_t dst_nb1, const int64_t dst_nb2) {
+        const int ne11, const int n_used, const int si1, const int n_hot, const int64_t dst_nb1, const int64_t dst_nb2,
+        const int half_mask) {
 #if defined(FP16_AVAILABLE)
     constexpr int ROWS = 8*NWARPS;
     const int c = blockIdx.y;
@@ -61,7 +62,7 @@ mmid_iq_vec(
     {
         int t_out, s_out;
         if (!iq_vec_lane<IQ_T, ROWS>(w, x, ids, blockIdx.x, c, threadIdx.y, threadIdx.x, nsb, ne01, nb01, nb02,
-                ne11, n_used, si1, n_hot, sgn, grid, sum, t_out, s_out, row0)) {
+                ne11, n_used, si1, n_hot, sgn, grid, sum, t_out, s_out, row0, half_mask)) {
             return;
         }
     }
@@ -71,7 +72,7 @@ mmid_iq_vec(
         *((float *) ((char *) dst + (int64_t) t*dst_nb2 + (int64_t) s*dst_nb1) + row0) = sum;
     }
 #else
-    GGML_UNUSED_VARS(w, x, ids, dst, nsb, ne01, nb01, nb02, ne11, n_used, si1, n_hot, dst_nb1, dst_nb2);
+    GGML_UNUSED_VARS(w, x, ids, dst, nsb, ne01, nb01, nb02, ne11, n_used, si1, n_hot, dst_nb1, dst_nb2, half_mask);
     NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
 }
@@ -227,13 +228,29 @@ static __global__ void mmid_iq_group_pairs(
     }
 }
 
+static int mmid_iq_half_mask(const ggml_tensor * src1, const int nsb) {
+    if (nsb == 2 && src1 != nullptr && src1->op == GGML_OP_PAD &&
+            ggml_get_op_params_i32(src1, 9) == 0x33383445) {
+        const int lp0 = ggml_get_op_params_i32(src1, 0);
+        const int rp0 = ggml_get_op_params_i32(src1, 1);
+        if (lp0 == 0 && rp0 == 128) {
+            return 1;
+        }
+        if (lp0 == 128 && rp0 == 0) {
+            return 2;
+        }
+    }
+    return 0;
+}
+
 template <int IQ_T, int NWARPS>
 static __global__ void __launch_bounds__(WARP_SIZE * NWARPS, NWARPS == 1 ? 12 : 3)
 mmid_iq_vec_grp(
         const char * __restrict__ w, const char * __restrict__ x,
         const mmid_iq_grp_buf * __restrict__ buf, float * __restrict__ dst,
         const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
-        const int ne11, const int n_used, const int64_t dst_nb1, const int64_t dst_nb2) {
+        const int ne11, const int n_used, const int64_t dst_nb1, const int64_t dst_nb2,
+        const int half_mask) {
 #if defined(FP16_AVAILABLE)
     constexpr int ROWS = 8 * NWARPS;
     const int g = blockIdx.y;
@@ -285,9 +302,9 @@ mmid_iq_vec_grp(
     }
 
     if (cnt == 1) {
-        float s0 = IQ_T == 3 ? iq2xxs_lane(wr, nsb, l, xr[0], sgn, (const uint64_t *) grid) :
-                   IQ_T == 4 ? iq2xs_lane (wr, nsb, l, xr[0], sgn, (const uint64_t *) grid) :
-                               iq1m_lane  (wr, nsb, l, xr[0], (const uint32_t *) grid);
+        float s0 = IQ_T == 3 ? iq2xxs_lane(wr, nsb, l, xr[0], sgn, (const uint64_t *) grid, half_mask) :
+                   IQ_T == 4 ? iq2xs_lane (wr, nsb, l, xr[0], sgn, (const uint64_t *) grid, half_mask) :
+                               iq1m_lane  (wr, nsb, l, xr[0], (const uint32_t *) grid, half_mask);
         s0 += __shfl_xor_sync(0xffffffff, s0, 1);
         s0 += __shfl_xor_sync(0xffffffff, s0, 2);
         if ((threadIdx.x & 3) == 0 && row0 < ne01) {
@@ -297,11 +314,11 @@ mmid_iq_vec_grp(
         const char * xk[2] = { xr[0], xr[1] };
         float sum[2];
         if constexpr (IQ_T == 3) {
-            iq2xxs_lane_grp<2>(wr, nsb, l, xk, sgn, (const uint64_t *) grid, sum);
+            iq2xxs_lane_grp<2>(wr, nsb, l, xk, sgn, (const uint64_t *) grid, sum, half_mask);
         } else if constexpr (IQ_T == 4) {
-            iq2xs_lane_grp<2>(wr, nsb, l, xk, sgn, (const uint64_t *) grid, sum);
+            iq2xs_lane_grp<2>(wr, nsb, l, xk, sgn, (const uint64_t *) grid, sum, half_mask);
         } else {
-            iq1m_lane_grp<2>(wr, nsb, l, xk, (const uint32_t *) grid, sum);
+            iq1m_lane_grp<2>(wr, nsb, l, xk, (const uint32_t *) grid, sum, half_mask);
         }
 #pragma unroll
         for (int m = 0; m < 2; ++m) {
@@ -313,7 +330,7 @@ mmid_iq_vec_grp(
         }
     }
 #else
-    GGML_UNUSED_VARS(w, x, buf, dst, nsb, ne01, nb01, nb02, ne11, n_used, dst_nb1, dst_nb2);
+    GGML_UNUSED_VARS(w, x, buf, dst, nsb, ne01, nb01, nb02, ne11, n_used, dst_nb1, dst_nb2, half_mask);
     NO_DEVICE_CODE;
 #endif
 }
@@ -344,9 +361,10 @@ void ggml_cuda_mmid_vec_iq_sm60(
     const int64_t ne11   = src1->ne[1];
     const int64_t ne12   = src1->ne[2];
     const int     n_used = ids->ne[0];
-    const int     nsb    = src0->ne[0]/256;
-    const int     si1    = ids->nb[1]/sizeof(int32_t);
-    const int     iq_t   = mmid_iq_type(src0->type);
+    const int     nsb       = src0->ne[0]/256;
+    const int     si1       = ids->nb[1]/sizeof(int32_t);
+    const int     iq_t      = mmid_iq_type(src0->type);
+    const int     half_mask = mmid_iq_half_mask(src1, nsb);
 
     bool hit = false;
     const char * x = ggml_cuda_mmid_kq_rows(ctx, src1, nsb, hit);
@@ -376,7 +394,7 @@ void ggml_cuda_mmid_vec_iq_sm60(
                 const dim3 block(WARP_SIZE, 1, 1);
 #define MMID_IQ_GRP_1W(T) mmid_iq_vec_grp<T, 1><<<grid, block, 0, stream>>>( \
                         (const char *) src0->data, x, grp_buf, (float *) dst->data, nsb, (int) ne01, \
-                        src0->nb[1], src0->nb[2], (int) ne11, n_used, dst->nb[1], dst->nb[2])
+                        src0->nb[1], src0->nb[2], (int) ne11, n_used, dst->nb[1], dst->nb[2], half_mask)
                 if (iq_t == 3)      { MMID_IQ_GRP_1W(3); }
                 else if (iq_t == 4) { MMID_IQ_GRP_1W(4); }
                 else                { MMID_IQ_GRP_1W(6); }
@@ -386,7 +404,7 @@ void ggml_cuda_mmid_vec_iq_sm60(
                 const dim3 block(WARP_SIZE, KQ_NWARPS, 1);
 #define MMID_IQ_GRP_NW(T) mmid_iq_vec_grp<T, KQ_NWARPS><<<grid, block, 0, stream>>>( \
                         (const char *) src0->data, x, grp_buf, (float *) dst->data, nsb, (int) ne01, \
-                        src0->nb[1], src0->nb[2], (int) ne11, n_used, dst->nb[1], dst->nb[2])
+                        src0->nb[1], src0->nb[2], (int) ne11, n_used, dst->nb[1], dst->nb[2], half_mask)
                 if (iq_t == 3)      { MMID_IQ_GRP_NW(3); }
                 else if (iq_t == 4) { MMID_IQ_GRP_NW(4); }
                 else                { MMID_IQ_GRP_NW(6); }
@@ -404,7 +422,7 @@ void ggml_cuda_mmid_vec_iq_sm60(
         const dim3 block(WARP_SIZE, 1, 1);
 #define MMID_IQ_LAUNCH_1W(T) mmid_iq_vec<T, 1><<<grid, block, 0, stream>>>( \
                 (const char *) src0->data, x, (const int32_t *) ids->data, (float *) dst->data, nsb, (int) ne01, \
-                src0->nb[1], src0->nb[2], (int) ne11, n_used, si1, (int) src0->ne[2], dst->nb[1], dst->nb[2])
+                src0->nb[1], src0->nb[2], (int) ne11, n_used, si1, (int) src0->ne[2], dst->nb[1], dst->nb[2], half_mask)
         switch (iq_t) {
             case 0:  MMID_IQ_LAUNCH_1W(0); break;
             case 1:  MMID_IQ_LAUNCH_1W(1); break;
@@ -420,7 +438,7 @@ void ggml_cuda_mmid_vec_iq_sm60(
         const dim3 block(WARP_SIZE, KQ_NWARPS, 1);
 #define MMID_IQ_LAUNCH(T) mmid_iq_vec<T, KQ_NWARPS><<<grid, block, 0, stream>>>( \
                 (const char *) src0->data, x, (const int32_t *) ids->data, (float *) dst->data, nsb, (int) ne01, \
-                src0->nb[1], src0->nb[2], (int) ne11, n_used, si1, (int) src0->ne[2], dst->nb[1], dst->nb[2])
+                src0->nb[1], src0->nb[2], (int) ne11, n_used, si1, (int) src0->ne[2], dst->nb[1], dst->nb[2], half_mask)
         switch (mmid_iq_type(src0->type)) {
             case 0:  MMID_IQ_LAUNCH(0); break;
             case 1:  MMID_IQ_LAUNCH(1); break;
@@ -444,19 +462,28 @@ mmid_iq_vec_grp_gate_up_glu(
         const int64_t g_nb01, const int64_t g_nb02,
         const int64_t u_nb01, const int64_t u_nb02,
         const int ne11, const int n_used, const int64_t dst_nb1, const int64_t dst_nb2,
-        const ggml_glu_op glu_op, const float glu_limit) {
+        const ggml_glu_op glu_op, const float glu_limit,
+        const int pad_left, const int pad_right) {
 #if defined(FP16_AVAILABLE)
     constexpr int ROWS = 8 * NWARPS;
     const int g = blockIdx.y;
     const int ng = buf->n_grp;
     const int row0 = blockIdx.x * ROWS + threadIdx.y * 8 + (threadIdx.x >> 2);
+    const int pad_n = pad_left + pad_right;
+    const int pad_off = pad_left == 0 ? ne01 : 0;
     if (g >= ng) {
         const int zi = g - ng;
-        if (zi < buf->n_zero && (threadIdx.x & 3) == 0 && row0 < ne01) {
+        if (zi < buf->n_zero && (threadIdx.x & 3) == 0) {
             const int c = buf->zero_pairs[zi];
             const int t = c / n_used;
             const int s = c % n_used;
-            *((float *) ((char *) dst + (int64_t) t * dst_nb2 + (int64_t) s * dst_nb1) + row0) = 0.0f;
+            float * drow = (float *) ((char *) dst + (int64_t) t * dst_nb2 + (int64_t) s * dst_nb1);
+            if (row0 < ne01) {
+                drow[pad_left + row0] = 0.0f;
+            }
+            if (row0 < pad_n) {
+                drow[pad_off + row0] = 0.0f;
+            }
         }
         return;
     }
@@ -509,9 +536,14 @@ mmid_iq_vec_grp_gate_up_glu(
         us += __shfl_xor_sync(0xffffffff, us, 1);
         us += __shfl_xor_sync(0xffffffff, us, 2);
 
-        if ((threadIdx.x & 3) == 0 && row0 < ne01) {
-            *((float *) ((char *) dst + (int64_t) ts[0] * dst_nb2 + (int64_t) ss[0] * dst_nb1) + row0) =
-                ggml_cuda_op_glu_single(glu_op, gs, us, glu_limit);
+        if ((threadIdx.x & 3) == 0) {
+            float * drow = (float *) ((char *) dst + (int64_t) ts[0] * dst_nb2 + (int64_t) ss[0] * dst_nb1);
+            if (row0 < ne01) {
+                drow[pad_left + row0] = ggml_cuda_op_glu_single(glu_op, gs, us, glu_limit);
+            }
+            if (row0 < pad_n) {
+                drow[pad_off + row0] = 0.0f;
+            }
         }
     } else {
         const char * xk[2] = { xr[0], xr[1] };
@@ -541,21 +573,26 @@ mmid_iq_vec_grp_gate_up_glu(
         for (int m = 0; m < 2; ++m) {
             usum[m] += __shfl_xor_sync(0xffffffff, usum[m], 1);
             usum[m] += __shfl_xor_sync(0xffffffff, usum[m], 2);
-            if ((threadIdx.x & 3) == 0 && row0 < ne01) {
-                *((float *) ((char *) dst + (int64_t) ts[m] * dst_nb2 + (int64_t) ss[m] * dst_nb1) + row0) =
-                    ggml_cuda_op_glu_single(glu_op, gsum[m], usum[m], glu_limit);
+            if ((threadIdx.x & 3) == 0) {
+                float * drow = (float *) ((char *) dst + (int64_t) ts[m] * dst_nb2 + (int64_t) ss[m] * dst_nb1);
+                if (row0 < ne01) {
+                    drow[pad_left + row0] = ggml_cuda_op_glu_single(glu_op, gsum[m], usum[m], glu_limit);
+                }
+                if (row0 < pad_n) {
+                    drow[pad_off + row0] = 0.0f;
+                }
             }
         }
     }
 #else
     GGML_UNUSED_VARS(w_gate, w_up, x, buf, dst, nsb, ne01, g_nb01, g_nb02, u_nb01, u_nb02,
-                     ne11, n_used, dst_nb1, dst_nb2, glu_op, glu_limit);
+                     ne11, n_used, dst_nb1, dst_nb2, glu_op, glu_limit, pad_left, pad_right);
     NO_DEVICE_CODE;
 #endif
 }
 
 bool ggml_cuda_mmid_iq_gate_up_glu_supported(
-        const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu) {
+        const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu, const ggml_tensor * pad) {
     static const bool enabled = getenv("GGML_CUDA_MMID_IQ_FUSE_GLU") == nullptr ||
                                 atoi(getenv("GGML_CUDA_MMID_IQ_FUSE_GLU")) != 0;
     if (!enabled || gate == nullptr || up == nullptr || glu == nullptr) {
@@ -618,11 +655,30 @@ bool ggml_cuda_mmid_iq_gate_up_glu_supported(
             wg->data == nullptr || wu->data == nullptr || x->data == nullptr || ids->data == nullptr) {
         return false;
     }
+    if (pad != nullptr) {
+        if (pad->op != GGML_OP_PAD || ggml_get_op_params_i32(pad, 9) != 0x33383445 ||
+                pad->src[0] != glu || pad->type != GGML_TYPE_F32 || pad->data == nullptr) {
+            return false;
+        }
+        const int lp0 = ggml_get_op_params_i32(pad, 0);
+        const int rp0 = ggml_get_op_params_i32(pad, 1);
+        if (!((lp0 == 0 && rp0 == 128) || (lp0 == 128 && rp0 == 0))) {
+            return false;
+        }
+        if (pad->ne[0] != glu->ne[0] + lp0 + rp0 || pad->ne[1] != glu->ne[1] ||
+                pad->ne[2] != glu->ne[2] || pad->ne[3] != glu->ne[3]) {
+            return false;
+        }
+        if (!ggml_is_contiguous(pad) || pad->nb[0] != sizeof(float) ||
+                pad->nb[1] % sizeof(float) != 0 || pad->nb[2] % sizeof(float) != 0) {
+            return false;
+        }
+    }
     return true;
 }
 
 void ggml_cuda_mmid_iq_gate_up_glu(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu, ggml_tensor * pad) {
     cudaStream_t stream = ctx.stream();
     const ggml_tensor * wg  = gate->src[0];
     const ggml_tensor * wu  = up->src[0];
@@ -661,14 +717,17 @@ void ggml_cuda_mmid_iq_gate_up_glu(
 
     const ggml_glu_op glu_op    = ggml_get_glu_op(glu);
     const float       glu_limit = ggml_get_op_params_f32(glu, 3);
+    ggml_tensor *     dst_t     = pad != nullptr ? pad : glu;
+    const int         pad_left  = pad != nullptr ? ggml_get_op_params_i32(pad, 0) : 0;
+    const int         pad_right = pad != nullptr ? ggml_get_op_params_i32(pad, 1) : 0;
     const bool        grp_1w    = ne01 <= 512;
     if (grp_1w) {
         const dim3 grid((unsigned int) ((ne01 + 7) / 8), (unsigned int) (ne12 * n_used), 1);
         const dim3 block(WARP_SIZE, 1, 1);
 #define MMID_IQ_GUG_1W(T) mmid_iq_vec_grp_gate_up_glu<T, 1><<<grid, block, 0, stream>>>( \
-                (const char *) wg->data, (const char *) wu->data, xr, grp_buf, (float *) glu->data, \
+                (const char *) wg->data, (const char *) wu->data, xr, grp_buf, (float *) dst_t->data, \
                 nsb, (int) ne01, wg->nb[1], wg->nb[2], wu->nb[1], wu->nb[2], \
-                (int) ne11, n_used, glu->nb[1], glu->nb[2], glu_op, glu_limit)
+                (int) ne11, n_used, dst_t->nb[1], dst_t->nb[2], glu_op, glu_limit, pad_left, pad_right)
         if (iq_t == 3)      { MMID_IQ_GUG_1W(3); }
         else if (iq_t == 4) { MMID_IQ_GUG_1W(4); }
         else                { MMID_IQ_GUG_1W(6); }
@@ -677,9 +736,9 @@ void ggml_cuda_mmid_iq_gate_up_glu(
         const dim3 grid((unsigned int) ((ne01 + KQ_ROWS - 1) / KQ_ROWS), (unsigned int) (ne12 * n_used), 1);
         const dim3 block(WARP_SIZE, KQ_NWARPS, 1);
 #define MMID_IQ_GUG_NW(T) mmid_iq_vec_grp_gate_up_glu<T, KQ_NWARPS><<<grid, block, 0, stream>>>( \
-                (const char *) wg->data, (const char *) wu->data, xr, grp_buf, (float *) glu->data, \
+                (const char *) wg->data, (const char *) wu->data, xr, grp_buf, (float *) dst_t->data, \
                 nsb, (int) ne01, wg->nb[1], wg->nb[2], wu->nb[1], wu->nb[2], \
-                (int) ne11, n_used, glu->nb[1], glu->nb[2], glu_op, glu_limit)
+                (int) ne11, n_used, dst_t->nb[1], dst_t->nb[2], glu_op, glu_limit, pad_left, pad_right)
         if (iq_t == 3)      { MMID_IQ_GUG_NW(3); }
         else if (iq_t == 4) { MMID_IQ_GUG_NW(4); }
         else                { MMID_IQ_GUG_NW(6); }

@@ -1913,11 +1913,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }();
         return v;
     };
+    const auto ds41_moe_even384 = []() -> bool {
+        static const bool v = []() {
+            const char * e = getenv("LLAMA_DS41_MOE_EVEN384");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        return v;
+    };
     bool type_overridden = false;
+    bool dim_overridden  = false;
     if (!is_lazy && arch_name == "deepseek41") {
         const std::string tname = tn.str();
         const bool is_blk = tname.rfind("blk.", 0) == 0;
         const bool is_routed_exps = tname.find("_exps.") != std::string::npos || tname.find("_exps_cold.") != std::string::npos;
+        const bool is_down_exps = tname.find(".ffn_down_exps.weight") != std::string::npos ||
+                                  tname.find(".ffn_down_exps_cold.weight") != std::string::npos;
+        const bool is_iq_256 = (t_meta.type == GGML_TYPE_IQ1_M || t_meta.type == GGML_TYPE_IQ2_XXS || t_meta.type == GGML_TYPE_IQ2_XS);
+        if (ds41_moe_even384() && is_down_exps && is_iq_256 && t_meta.ne[0] == 2304 && t_meta.ne[3] == 1) {
+            t_meta.ne[0] = 3072;
+            dim_overridden = true;
+        }
         const int q5_mode = ds41_q5k_to_q50_mode();
         const int f16_mode = ds41_fast_f16_mode();
         ggml_type new_type = t_meta.type;
@@ -1948,9 +1963,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             type_overridden = true;
         }
     }
-    if ((flags & TENSOR_ALLOW_RESHAPE) || type_overridden) {
+    if ((flags & TENSOR_ALLOW_RESHAPE) || type_overridden || dim_overridden) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            if (!dim_overridden || dim > 0) {
+                t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            }
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(t_meta.type);
             } else if (dim == 1) {
@@ -1961,7 +1978,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    if (!type_overridden) {
+    if (!type_overridden && !dim_overridden) {
         GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
     }
 
@@ -2349,6 +2366,89 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(!from_mapping && n_size == weight->host_data.size());
             ggml_backend_tensor_set(cur, weight->host_data.data(), 0, n_size);
             size_done += ggml_nbytes(cur);
+            continue;
+        }
+
+        if (cur->ne[0] == 3072 && weight->tensor->ne[0] == 2304 && cur->type == weight->tensor->type &&
+                (cur->type == GGML_TYPE_IQ1_M || cur->type == GGML_TYPE_IQ2_XXS || cur->type == GGML_TYPE_IQ2_XS)) {
+            GGML_ASSERT(!from_mapping);
+            const size_t blk_b    = ggml_type_size(cur->type);
+            const size_t src_rs   = 9 * blk_b;
+            const size_t dst_rs   = 12 * blk_b;
+            const int64_t nrows   = cur->ne[1];
+            const size_t src_eb   = (size_t) nrows * src_rs;
+            const size_t dst_eb   = (size_t) nrows * dst_rs;
+            GGML_ASSERT(weight->tensor->nb[1] == src_rs && weight->tensor->nb[2] == src_eb);
+            GGML_ASSERT(cur->nb[1] == dst_rs && cur->nb[2] == dst_eb);
+
+            size_t n_exp_file = (size_t) weight->tensor->ne[2];
+            if (!weight->slice_offs.empty()) {
+                n_exp_file = weight->slice_offs.size();
+                GGML_ASSERT(weight->slice_bytes == src_eb);
+            } else if (const auto it_pad = n_bytes_file.find(ggml_get_name(cur)); it_pad != n_bytes_file.end()) {
+                GGML_ASSERT(it_pad->second % src_eb == 0);
+                n_exp_file = it_pad->second / src_eb;
+            }
+            GGML_ASSERT(n_exp_file <= (size_t) cur->ne[2]);
+
+            const bool host = ggml_backend_buffer_is_host(cur->buffer);
+            const auto & file = files.at(weight->idx);
+            const size_t CH = 16;
+            std::vector<no_init<uint8_t>> src_chunk(std::min(CH, n_exp_file) * src_eb);
+            std::vector<no_init<uint8_t>> dst_chunk;
+            if (!host) {
+                dst_chunk.resize(std::min(CH, n_exp_file) * dst_eb);
+            }
+            auto expand_expert = [&](const uint8_t * sexp, uint8_t * dexp) {
+                for (int64_t r = 0; r < nrows; ++r) {
+                    const uint8_t * sr = sexp + (size_t) r * src_rs;
+                    uint8_t *       dr = dexp + (size_t) r * dst_rs;
+                    memcpy(dr +  0 * blk_b, sr + 0 * blk_b, 2 * blk_b);
+                    memcpy(dr +  2 * blk_b, sr + 1 * blk_b, 2 * blk_b);
+                    memcpy(dr +  4 * blk_b, sr + 3 * blk_b, 2 * blk_b);
+                    memcpy(dr +  6 * blk_b, sr + 4 * blk_b, 2 * blk_b);
+                    memcpy(dr +  8 * blk_b, sr + 6 * blk_b, 2 * blk_b);
+                    memcpy(dr + 10 * blk_b, sr + 7 * blk_b, 2 * blk_b);
+                }
+            };
+            for (size_t e0 = 0; e0 < n_exp_file; e0 += CH) {
+                const size_t cnt = std::min(CH, n_exp_file - e0);
+                uint8_t * sb = reinterpret_cast<uint8_t *>(src_chunk.data());
+                if (!weight->slice_offs.empty()) {
+                    slice_order.resize(cnt);
+                    for (size_t j = 0; j < cnt; ++j) {
+                        slice_order[j] = { weight->slice_offs[e0 + j], j };
+                    }
+                    std::sort(slice_order.begin(), slice_order.end());
+                    for (const auto & item : slice_order) {
+                        file->seek(item.first, SEEK_SET);
+                        file->read_raw(sb + item.second * src_eb, src_eb);
+                    }
+                } else {
+                    file->seek(weight->offs + e0 * src_eb, SEEK_SET);
+                    file->read_raw(sb, cnt * src_eb);
+                }
+                uint8_t * db = host ? ((uint8_t *) cur->data + e0 * dst_eb) : reinterpret_cast<uint8_t *>(dst_chunk.data());
+                for (size_t j = 0; j < cnt; ++j) {
+                    expand_expert(sb + j * src_eb, db + j * dst_eb);
+                }
+                if (check_tensors && !ggml_validate_row_data(cur->type, db, cnt * dst_eb)) {
+                    throw std::runtime_error(format("even384 tensor '%s' has invalid data", ggml_get_name(cur)));
+                }
+                if (!host) {
+                    ggml_backend_tensor_set(cur, db, e0 * dst_eb, cnt * dst_eb);
+                }
+            }
+            if ((size_t) cur->ne[2] > n_exp_file) {
+                const size_t z_off = n_exp_file * dst_eb;
+                const size_t z_len = ((size_t) cur->ne[2] - n_exp_file) * dst_eb;
+                if (host) {
+                    memset((uint8_t *) cur->data + z_off, 0, z_len);
+                } else {
+                    ggml_backend_tensor_memset(cur, 0, z_off, z_len);
+                }
+            }
+            size_done += n_exp_file * src_eb;
             continue;
         }
 

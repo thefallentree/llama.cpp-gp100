@@ -77,6 +77,7 @@ void ggml_cuda_moe_host_end(ggml_backend_cuda_context & ctx, const ggml_tensor *
 void ggml_cuda_moe_host_end_weighted(ggml_backend_cuda_context & ctx, const ggml_tensor * node, ggml_tensor * dst);
 
 void ggml_cuda_moe_host_free(ggml_backend_cuda_context & ctx);
+void ggml_cuda_moe_host_wait_stats_tick(int dev);
 
 // graph_optimize pass: moves work that only depends on a host triple's input (the shared expert) between the
 // triple's first node and its down projection, so the GPU computes it while the host threads compute the cold

@@ -167,3 +167,12 @@ bool ggml_cuda_mul_mat_vec_q5_0_a16_concat_supported(
 void ggml_cuda_mul_mat_vec_q5_0_a16_concat(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * mm, const ggml_tensor * prefix, ggml_tensor * comb);
+
+// Fast multi-row Q5_K HFMA2 mat-vec for sm_60 (reuses ctx.a16_cache aq/ads across ncols_dst=1..8).
+// Env kill-switch: GGML_CUDA_Q5_K_A16=0 disables.
+bool ggml_cuda_mul_mat_vec_q5_K_a16_supported(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
+
+void ggml_cuda_mul_mat_vec_q5_K_a16(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst);

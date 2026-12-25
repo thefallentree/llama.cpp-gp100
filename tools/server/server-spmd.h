@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 struct common_batch;
 
@@ -52,6 +53,13 @@ bool     spmd_leader_dft_process(llama_context * ctx_dft, const common_batch & v
 void     spmd_leader_dft_mem_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 void     spmd_leader_dft_mem_clear(bool data);
 uint64_t spmd_leader_get_tgt_gen();
+
+// TP=6 sharded DSpark/DFlash draft lockstep broadcast (active when LLAMA_MTP_TP6=1).
+bool     spmd_leader_dspark_configure(const std::vector<int32_t> & target_layers,
+                                      bool use_dev_features, bool causal_attn, bool nextn_masked);
+bool     spmd_leader_dspark_inject(llama_seq_id seq_id, const int32_t * rows, const llama_pos * poses,
+                                   int32_t n_rows, bool use_dev_features);
+bool     spmd_leader_dspark_draft(const common_batch & batch);
 
 // Blocking worker loop for Ranks 1 & 2 (ctx_dft non-null when LLAMA_MTP_TP6=1).
 void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop = nullptr, llama_context * ctx_dft = nullptr);

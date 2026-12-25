@@ -27,6 +27,20 @@
 #define IQ_LDG64(p) __ldg((const uint2 *) (p))
 #endif
 
+#ifndef IQ_LDG_U16
+#if defined(__CUDA_ARCH__)
+#define IQ_LDG_U16(p) __ldg((const uint16_t *) (p))
+#define IQ_LDG_U32(p) __ldg((const uint32_t *) (p))
+#define IQ_LDG_U2(p)  __ldg((const uint2 *)    (p))
+#define IQ_LDG_U4(p)  __ldg((const uint4 *)    (p))
+#else
+#define IQ_LDG_U16(p) (*((const uint16_t *) (p)))
+#define IQ_LDG_U32(p) (*((const uint32_t *) (p)))
+#define IQ_LDG_U2(p)  (*((const uint2 *)    (p)))
+#define IQ_LDG_U4(p)  (*((const uint4 *)    (p)))
+#endif
+#endif
+
 #define IQ_FIELD 0x003F003Fu   // the grid bytes are at most 62
 
 // a 4-byte field of a block at a 2-byte aligned address, without reading past it when it is aligned
@@ -68,7 +82,7 @@ IQ_DEV float iq_planes(const half2 (&P)[2]) {
 
 // d * the record's block scale * 2^9 * 4^k0 (2^9 undoes the products' 2^-9, 4^k0 the plane k0's 2^-2k0)
 IQ_DEV float iq_block_scale(const char * __restrict__ rec, const int p0, const uint32_t d16, const int k0) {
-    const uint4 xp = ((const uint4 *) (rec + 512))[p0];
+    const uint4 xp = IQ_LDG_U4(((const uint4 *) (rec + 512)) + p0);
     const float d  = __half22float2(kq_h2(d16)).x;
     return d*__uint_as_float(xp.z)*(float) ((1 << KQ_SCALE_SHIFT) << (2*k0));
 }
@@ -228,7 +242,7 @@ IQ_DEV float iq2xxs_lane(const char * __restrict__ row, const int nsb, const int
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
                     const int      j  = 2*h + e2;
-                    const uint4    xa = ((const uint4 *) rec)[(2*k + e2)*4 + p0 + h];
+                    const uint4    xa = IQ_LDG_U4(((const uint4 *) rec) + (2*k + e2)*4 + p0 + h);
                     const uint2    g  = IQ_LDG64(grid + ((qw >> (8*j)) & 0xFFu));
                     const uint4    m  = sgn7[(aux >> (7*j)) & 127u];
                     acc = iq_group8(acc, g.x, g.y, m, xa);
@@ -269,7 +283,7 @@ IQ_DEV float iq2xs_lane(const char * __restrict__ row, const int nsb, const int 
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
                     // group j = 2h + e2 of the ib32
-                    const uint4    xa = ((const uint4 *) rec)[(2*k + e2)*4 + p0 + h];
+                    const uint4    xa = IQ_LDG_U4(((const uint4 *) rec) + (2*k + e2)*4 + p0 + h);
                     const uint32_t q  = (qq >> (16*e2)) & 0xFFFFu;
                     const uint2    g  = IQ_LDG64(grid + (q & 511u));
                     const uint4    m  = sgn7[q >> 9];
@@ -378,8 +392,8 @@ IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l
                                       : (uint32_t) *((const uint16_t *) (blk + 48 + 2*l));
         const uint2    qw2 = aligned8 ? *(const uint2 *) (blk + 8*l) : make_uint2(0u, 0u);
         const uint32_t qh2 = aligned8 ? *(const uint32_t *) (blk + 32 + 4*l) : 0u;
-        const uint4    xp0 = ((const uint4 *) (rec + 512))[p0];
-        const uint4    xp1 = ((const uint4 *) (rec + 512))[p0 + 1];
+        const uint4    xp0 = IQ_LDG_U4(((const uint4 *) (rec + 512)) + p0);
+        const uint4    xp1 = IQ_LDG_U4(((const uint4 *) (rec + 512)) + p0 + 1);
         float t = 0.0f;
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
@@ -393,7 +407,7 @@ IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l
 #pragma unroll
                 for (int e2 = 0; e2 < 2; ++e2) {
                     const int      j  = 2*h + e2;
-                    const uint4    xa = ((const uint4 *) rec)[(2*k + e2)*4 + p0 + h];
+                    const uint4    xa = IQ_LDG_U4(((const uint4 *) rec) + (2*k + e2)*4 + p0 + h);
                     const uint32_t gw = IQ_LDG32(grid + (((qw >> (8*j)) & 0xFFu) | (((qh >> (4*j)) & 7u) << 8)));
                     const uint32_t dv = ((qh >> (4*j + 3)) & 1u) ? 0u : dadd;
                     acc = iq_group8(acc, ((gw << 4) & 0xF0F0F0F0u) | dv, (gw & 0xF0F0F0F0u) | dv, m0, xa);
@@ -420,7 +434,7 @@ IQ_DEV float iq1m_lane(const char * __restrict__ row, const int nsb, const int l
 // the mat-vec: a block is (rows, slot c = t*n_used + s) with KQ_NWARPS warps of 8 rows (4 lanes per row), as kq_vec_lane.
 // IQ_T: 0 = IQ2_S, 1 = IQ3_XXS, 2 = IQ3_S, 3 = IQ2_XXS, 4 = IQ2_XS, 5 = IQ1_S, 6 = IQ1_M. False: the block has nothing to do (the expert
 // is not in w: the host tier computes it).
-template <int IQ_T>
+template <int IQ_T, int ROWS = KQ_ROWS>
 IQ_DEV bool iq_vec_lane(const char * __restrict__ w, const char * __restrict__ x, const int32_t * __restrict__ ids,
         const int bx, const int c, const int warp, const int lane, const int nsb, const int ne01, const int64_t nb01, const int64_t nb02,
         const int ne11, const int n_used, const int si1, const int n_hot, const uint4 * __restrict__ sgn, const void * __restrict__ grid,
@@ -432,7 +446,7 @@ IQ_DEV bool iq_vec_lane(const char * __restrict__ w, const char * __restrict__ x
         return false;
     }
     const int r = t*ne11 + s % ne11;
-    row0 = bx*KQ_ROWS + warp*8 + (lane >> 2);
+    row0 = bx*ROWS + warp*8 + (lane >> 2);
     const int row = row0 < ne01 ? row0 : ne01 - 1; // rows past the end read the last row and do not store
     const char * wr = w + (int64_t) e*nb02 + (int64_t) row*nb01;
     const char * xr = x + (int64_t) r*nsb*KQ_REC_BYTES;
@@ -444,4 +458,216 @@ IQ_DEV bool iq_vec_lane(const char * __restrict__ w, const char * __restrict__ x
           IQ_T == 5 ? iq1s_lane(wr, nsb, lane & 3, xr, (const uint32_t *) grid) :
                       iq1m_lane(wr, nsb, lane & 3, xr, (const uint32_t *) grid);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Grouped multi-token (K = 2..4) lane functions: load weight blocks, grid LUT entries, and sign masks ONCE,
+// then accumulate HFMA2 against all K activation records in registers.
+template <int K>
+IQ_DEV void iq2xxs_lane_grp(
+        const char * __restrict__ row, const int nsb, const int l,
+        const char * const (&xr)[K], const uint4 * __restrict__ sgn7,
+        const uint64_t * __restrict__ grid, float (&sum)[K]) {
+    const int p0 = 2 * (l >> 1);
+    const int k0 = 2 * (l & 1);
+    const char * blk = row;
+    const char * rec[K];
+#pragma unroll
+    for (int m = 0; m < K; ++m) {
+        rec[m] = xr[m];
+        sum[m] = 0.0f;
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
+        half2 P[K][2];
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            P[m][0] = kq_h2(0u);
+            P[m][1] = kq_h2(0u);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int      k   = k0 + kk;
+            const uint32_t qw  = iq_ld32(blk + 2 + 16 * l + 8 * kk);
+            const uint32_t aux = iq_ld32(blk + 6 + 16 * l + 8 * kk);
+            half2 acc[K];
+#pragma unroll
+            for (int m = 0; m < K; ++m) {
+                acc[m] = kq_h2(0u);
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const int   j  = 2 * h + e2;
+                    const uint2 g  = IQ_LDG64(grid + ((qw >> (8 * j)) & 0xFFu));
+                    const uint4 sm = sgn7[(aux >> (7 * j)) & 127u];
+#pragma unroll
+                    for (int m = 0; m < K; ++m) {
+                        const uint4 xa = IQ_LDG_U4(((const uint4 *) rec[m]) + (2 * k + e2) * 4 + p0 + h);
+                        acc[m] = iq_group8(acc[m], g.x, g.y, sm, xa);
+                    }
+                }
+            }
+            const half2 sc_h = iq_int_h2(2u * (aux >> 28) + 1u);
+#pragma unroll
+            for (int m = 0; m < K; ++m) {
+                P[m][kk] = __hfma2(acc[m], sc_h, P[m][kk]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            sum[m] = fmaf(iq_block_scale(rec[m], p0, d16, k0) * 0.125f, iq_planes(P[m]), sum[m]);
+            rec[m] += KQ_REC_BYTES;
+        }
+        blk += 66;
+    }
+}
+
+template <int K>
+IQ_DEV void iq2xs_lane_grp(
+        const char * __restrict__ row, const int nsb, const int l,
+        const char * const (&xr)[K], const uint4 * __restrict__ sgn7,
+        const uint64_t * __restrict__ grid, float (&sum)[K]) {
+    const int p0 = 2 * (l >> 1);
+    const int k0 = 2 * (l & 1);
+    const char * blk = row;
+    const char * rec[K];
+#pragma unroll
+    for (int m = 0; m < K; ++m) {
+        rec[m] = xr[m];
+        sum[m] = 0.0f;
+    }
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint32_t d16 = (uint32_t) *((const uint16_t *) blk);
+        const uint32_t sc  = (uint32_t) *((const uint16_t *) (blk + 66 + 2 * l));
+        half2 P[K][2];
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            P[m][0] = kq_h2(0u);
+            P[m][1] = kq_h2(0u);
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int      k   = k0 + kk;
+            const uint32_t q01 = iq_ld32(blk + 2 + 16 * l + 8 * kk);
+            const uint32_t q23 = iq_ld32(blk + 6 + 16 * l + 8 * kk);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                half2 acc[K];
+#pragma unroll
+                for (int m = 0; m < K; ++m) {
+                    acc[m] = kq_h2(0u);
+                }
+                const uint32_t qq = h == 0 ? q01 : q23;
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const uint32_t q  = (qq >> (16 * e2)) & 0xFFFFu;
+                    const uint2    g  = IQ_LDG64(grid + (q & 511u));
+                    const uint4    sm = sgn7[q >> 9];
+#pragma unroll
+                    for (int m = 0; m < K; ++m) {
+                        const uint4 xa = IQ_LDG_U4(((const uint4 *) rec[m]) + (2 * k + e2) * 4 + p0 + h);
+                        acc[m] = iq_group8(acc[m], g.x, g.y, sm, xa);
+                    }
+                }
+                const uint32_t s4   = (sc >> (8 * kk + 4 * h)) & 0xFu;
+                const half2    sc_h = iq_int_h2(2u * s4 + 1u);
+#pragma unroll
+                for (int m = 0; m < K; ++m) {
+                    P[m][kk] = __hfma2(acc[m], sc_h, P[m][kk]);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            sum[m] = fmaf(iq_block_scale(rec[m], p0, d16, k0) * 0.125f, iq_planes(P[m]), sum[m]);
+            rec[m] += KQ_REC_BYTES;
+        }
+        blk += 74;
+    }
+}
+
+template <int K>
+IQ_DEV void iq1m_lane_grp(
+        const char * __restrict__ row, const int nsb, const int l,
+        const char * const (&xr)[K], const uint32_t * __restrict__ grid,
+        float (&sum)[K]) {
+    const int p0 = 2 * (l >> 1);
+    const int k0 = 2 * (l & 1);
+    const char * blk = row;
+    const char * rec[K];
+#pragma unroll
+    for (int m = 0; m < K; ++m) {
+        rec[m] = xr[m];
+        sum[m] = 0.0f;
+    }
+    const uint4    m0   = make_uint4(0u, 0u, 0u, 0u);
+    const uint32_t dadd = (uint32_t) (32.0f * IQ1M_DELTA) * 0x01010101u;
+    const float    bias = 1.0f + IQ1M_DELTA;
+    const bool aligned8 = ((uintptr_t) row & 7u) == 0;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint2    sc2 = aligned8 ? *(const uint2 *) (blk + 48) : make_uint2(iq_ld32(blk + 48), iq_ld32(blk + 52));
+        const uint32_t s01 = sc2.x;
+        const uint32_t s23 = sc2.y;
+        const uint32_t d16 = ((s01 >> 12) & 0x000Fu) | ((s01 >> 24) & 0x00F0u) | ((s23 >> 4) & 0x0F00u) | ((s23 >> 16) & 0xF000u);
+        const float    d   = __half22float2(kq_h2(d16)).x;
+        const uint32_t scw = aligned8 ? (((l < 2 ? s01 : s23) >> (16 * (l & 1))) & 0xFFFFu)
+                                      : (uint32_t) *((const uint16_t *) (blk + 48 + 2 * l));
+        const uint2    qw2 = aligned8 ? *(const uint2 *) (blk + 8 * l) : make_uint2(0u, 0u);
+        const uint32_t qh2 = aligned8 ? *(const uint32_t *) (blk + 32 + 4 * l) : 0u;
+        uint4 xp0[K], xp1[K];
+        float t[K];
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            xp0[m] = IQ_LDG_U4(((const uint4 *) (rec[m] + 512)) + p0);
+            xp1[m] = IQ_LDG_U4(((const uint4 *) (rec[m] + 512)) + p0 + 1);
+            t[m]   = 0.0f;
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int      k  = k0 + kk;
+            const int      ib = 2 * l + kk;
+            const uint32_t qw = aligned8 ? (kk == 0 ? qw2.x : qw2.y) : iq_ld32(blk + 4 * ib);
+            const uint32_t qh = aligned8 ? ((qh2 >> (16 * kk)) & 0xFFFFu) : (uint32_t) *((const uint16_t *) (blk + 32 + 2 * ib));
+            const float    kscale = (float) (32 << (2 * k));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                half2 acc[K];
+#pragma unroll
+                for (int m = 0; m < K; ++m) {
+                    acc[m] = kq_h2(0u);
+                }
+#pragma unroll
+                for (int e2 = 0; e2 < 2; ++e2) {
+                    const int      j  = 2 * h + e2;
+                    const uint32_t gw = IQ_LDG32(grid + (((qw >> (8 * j)) & 0xFFu) | (((qh >> (4 * j)) & 7u) << 8)));
+                    const uint32_t dv = ((qh >> (4 * j + 3)) & 1u) ? 0u : dadd;
+                    const uint32_t g0 = ((gw << 4) & 0xF0F0F0F0u) | dv;
+                    const uint32_t g1 = (gw & 0xF0F0F0F0u) | dv;
+#pragma unroll
+                    for (int m = 0; m < K; ++m) {
+                        const uint4 xa = IQ_LDG_U4(((const uint4 *) rec[m]) + (2 * k + e2) * 4 + p0 + h);
+                        acc[m] = iq_group8(acc[m], g0, g1, m0, xa);
+                    }
+                }
+                const float dl = (float) (2u * ((scw >> (6 * kk + 3 * h)) & 7u) + 1u);
+#pragma unroll
+                for (int m = 0; m < K; ++m) {
+                    const float2   a  = __half22float2(acc[m]);
+                    const float    sv = (a.x + a.y) * kscale;
+                    const uint32_t wx = h ? ((k & 1) ? xp1[m].y : xp1[m].x) : ((k & 1) ? xp0[m].y : xp0[m].x);
+                    const float2   xx = __half22float2(kq_h2(wx));
+                    const float    X  = (k >> 1) ? xx.y : xx.x;
+                    t[m] = fmaf(dl, fmaf(-bias, X, sv), t[m]);
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < K; ++m) {
+            sum[m] = fmaf(d * __uint_as_float(xp0[m].z), t[m], sum[m]);
+            rec[m] += KQ_REC_BYTES;
+        }
+        blk += 56;
+    }
 }

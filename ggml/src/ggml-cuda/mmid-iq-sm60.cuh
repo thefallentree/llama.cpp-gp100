@@ -12,5 +12,11 @@ bool ggml_cuda_mmid_vec_iq_sm60_supported(const ggml_tensor * src0, const ggml_t
 // pairs whose expert is not in src0 (the cold experts of a hot/cold layer, computed by the host tier) are left untouched
 void ggml_cuda_mmid_vec_iq_sm60(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
 
+// Fused gate + up + GLU (SWIGLU / SWIGLU_CLAMP / etc.) on IQ1_M / IQ2_XXS / IQ2_XS for sm_60 decode batches.
+bool ggml_cuda_mmid_iq_gate_up_glu_supported(
+        const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * glu);
+void ggml_cuda_mmid_iq_gate_up_glu(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu);
+
 // whether the last ggml_cuda_mmid_vec_iq_sm60 of the calling thread took its converted rows from the cache
 bool ggml_cuda_mmid_vec_iq_sm60_last_hit();

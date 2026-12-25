@@ -82,6 +82,17 @@ static constexpr size_t K3_Q8_MIN_ELEMS     = 65536;
 static constexpr double K3_RX_TIMEOUT_US    = 30000000.0; // 30s
 static constexpr int    K3_CTRL_TIMEOUT_S   = 120;
 static constexpr int    K3_CONNECT_TIMEOUT_S = 180;
+
+static int k3_connect_timeout_s() {
+    static const int val = []() {
+        const char * e = getenv("GGML_CUDA_K3_CONNECT_TIMEOUT_S");
+        if (e != nullptr && e[0] != '\0') {
+            return std::max(30, atoi(e));
+        }
+        return K3_CONNECT_TIMEOUT_S;
+    }();
+    return val;
+}
 static constexpr size_t K3_CTRL_BCAST_SLOTS      = 128;
 static constexpr size_t K3_CTRL_BCAST_SLOT_BYTES = 4096;
 static constexpr size_t K3_CTRL_BCAST_RX_BYTES   = K3_CTRL_BCAST_SLOTS * K3_CTRL_BCAST_SLOT_BYTES;
@@ -504,13 +515,13 @@ static bool tcp_connect_mesh(int rank, const std::vector<std::string> & ips, int
     }
     if (lfd >= 0) {
         struct timeval tv{};
-        tv.tv_sec = K3_CONNECT_TIMEOUT_S;
+        tv.tv_sec = k3_connect_timeout_s();
         setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
     bool ok = true;
     for (int k = 0; k < 2 && ok; ++k) {
         if (peers[k] < rank) {
-            out_fd[k] = tcp_connect_peer(ips[peers[k]].c_str(), base_port + peers[k], K3_CONNECT_TIMEOUT_S, K3_CTRL_TIMEOUT_S, idle_keepalive);
+            out_fd[k] = tcp_connect_peer(ips[peers[k]].c_str(), base_port + peers[k], k3_connect_timeout_s(), K3_CTRL_TIMEOUT_S, idle_keepalive);
             if (out_fd[k] < 0 || write_all(out_fd[k], &rank, 4) != 0) {
                 ok = false;
             }

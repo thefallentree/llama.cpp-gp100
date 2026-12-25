@@ -680,6 +680,15 @@ uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 
+void llama_file::drop_page_cache() const {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    const int f = file_id();
+    if (f >= 0) {
+        (void) posix_fadvise(f, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
+}
+
 // llama_mmap
 
 #if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)

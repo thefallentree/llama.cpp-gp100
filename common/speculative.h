@@ -161,6 +161,9 @@ struct common_speculative_spmd_dft_hooks {
     void     (*mem_seq_rm)(llama_seq_id seq_id, llama_pos p0, llama_pos p1) = nullptr;
     void     (*mem_clear)(bool data) = nullptr;
     uint64_t (*get_tgt_gen)() = nullptr;
+    bool     (*dspark_inject)(llama_seq_id seq_id, const int32_t * rows, const llama_pos * poses,
+                              int32_t n_rows, bool use_dev_features) = nullptr;
+    bool     (*dspark_draft)(const common_batch & batch) = nullptr;
 };
 
 void common_speculative_set_spmd_dft_hooks(const common_speculative_spmd_dft_hooks * hooks);
@@ -173,6 +176,13 @@ bool common_speculative_get_mtp_tp6_config(
         bool * out_mtp_3tap = nullptr,
         int32_t * out_tap0 = nullptr,
         int32_t * out_tap1 = nullptr);
+
+bool common_speculative_get_dspark_tp6_config(
+        const common_speculative * spec,
+        std::vector<int32_t> * out_target_layers,
+        bool * out_use_dev_features,
+        bool * out_causal_attn,
+        bool * out_nextn_masked);
 
 void common_speculative_warm_dft(common_speculative * spec);
 

@@ -9,7 +9,10 @@
 #include "fwht.cuh"
 #include "getrows.cuh"
 #include "mmq-few.cuh"
+#include "mmid-f16-sm60.cuh"
+#include "mmid-iq-sm60.cuh"
 #include "mmid-mxfp4-sm60.cuh"
+#include "moe-host.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mmvq-kquant-sm60.cuh"
@@ -1889,6 +1892,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_q5_0_a16(ctx, src0, src1, dst);
         return false;
     }
+    if (!src0_planar && ggml_cuda_mul_mat_vec_q5_K_a16_supported(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_vec_q5_K_a16(ctx, src0, src1, dst);
+        return false;
+    }
     if (!src0_planar && !use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -1960,7 +1967,17 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return true;
     }
 
+    if (ggml_cuda_mmid_cold(dst)) {
+        // Prompt batches on IQ experts that the host tier does not take go through the sm_60 HFMA2 GEMM (no host sync);
+        // shared prompt batches open the host triple at run time and stay out of CUDA graph capture.
+        return ggml_cuda_moe_host_partitions((int) dst->ne[2]);
+    }
+
     if (ggml_cuda_mmid_mxfp4_sm60_supported(src0, src1, dst->src[2], dst)) {
+        return false;
+    }
+
+    if (ggml_cuda_mmid_f16_sm60_supported(src0, src1, dst->src[2], dst)) {
         return false;
     }
 
@@ -2377,7 +2394,7 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
     // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
+    const bool scale_fold = !ggml_cuda_mmid_cold(dst) && ggml_get_src_scale(dst, 0) != NULL &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
         ggml_is_contiguous(ggml_get_src_scale(dst, 0));
     ggml_cuda_mm_fusion_args_host fusion = {};
@@ -2387,6 +2404,59 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+    if (ggml_cuda_mmid_cold(dst)) {
+        if (ggml_cuda_moe_host_ktype(src0->type)) {
+            if (!ggml_cuda_moe_host_active(ctx, dst) && ggml_cuda_mmid_iq_prompt(dst)) {
+                if (ggml_cuda_cold_prefetch_run(ctx, dst)) {
+                    return false;
+                }
+                ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst);
+                return false;
+            }
+            if (ggml_cuda_moe_host_active(ctx, dst) && ggml_cuda_mmid_iq_prompt(dst) &&
+                ggml_cuda_moe_host_partitions((int) dst->ne[2])) {
+                ggml_cuda_moe_host_part((int) dst->ne[2], &ctx.mmid_part_h, &ctx.mmid_part_k);
+                if (!ggml_cuda_cold_prefetch_run(ctx, dst)) {
+                    ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst);
+                }
+                ctx.mmid_part_h = ctx.mmid_part_k = 0;
+                return false;
+            }
+            GGML_ASSERT(ggml_cuda_moe_host_active(ctx, dst) &&
+                        "cold IQ/K-quant experts in decode need the host tier (GGML_CUDA_MOE_HOST=1)");
+            if (ggml_cuda_mmid_vec_iq_sm60_supported(src0, src1, ids, dst)) {
+                ggml_cuda_mmid_vec_iq_sm60(ctx, src0, src1, ids, dst);
+                return false;
+            }
+            GGML_ABORT("unsupported cold expert type %s for node %s (n_tokens=%lld)",
+                       ggml_type_name(src0->type), dst->name, (long long) ne2);
+        }
+        if (ggml_cuda_moe_host_active(ctx, dst)) {
+            if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
+                ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ true);
+            } else if (ggml_cuda_moe_host_partitions((int) ne2)) {
+                ggml_cuda_moe_host_part((int) ne2, &ctx.mmid_part_h, &ctx.mmid_part_k);
+                if (!ggml_cuda_cold_prefetch_run(ctx, dst)) {
+                    ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst);
+                }
+                ctx.mmid_part_h = ctx.mmid_part_k = 0;
+            } else {
+                ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ true);
+            }
+            return false;
+        }
+        if (ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmid_vec_f16_sm60_supported(src0, src1, ids, dst)) {
+            ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst);
+            return false;
+        }
+        GGML_ASSERT(ggml_cuda_mmid_f16_sm60_supported(src0, src1, ids, dst) && "cold experts need the sm_60 MUL_MAT_ID kernels");
+        if (ggml_cuda_cold_prefetch_run(ctx, dst)) {
+            return false;
+        }
+        ggml_cuda_mmid_f16_sm60(ctx, src0, src1, ids, dst);
+        return false;
+    }
+
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) && !ctx.mmid_force_fallback) {
         if (ne2 <= MMVQ_MAX_BATCH_SIZE && ggml_cuda_fn_moe_kq_mmid_supported(src0, src1, ids, dst)) {
             ggml_cuda_fn_moe_kq_mmid(ctx, src0, src1, ids, dst);
@@ -2396,6 +2466,11 @@ static bool ggml_cuda_mul_mat_id_generic(ggml_backend_cuda_context & ctx, ggml_t
             ggml_cuda_mmid_vec_f16_sm60(ctx, src0, src1, ids, dst, /*skip_cold =*/ false,
                     scale_fold ? (const float *) fusion.x_scale->data : nullptr);
             return scale_fold;
+        }
+
+        if (ggml_cuda_mmid_vec_iq_sm60_supported(src0, src1, ids, dst)) {
+            ggml_cuda_mmid_vec_iq_sm60(ctx, src0, src1, ids, dst);
+            return false;
         }
         if (ggml_cuda_mmid_mxfp4_sm60_supported(src0, src1, ids, dst)) {
             ggml_cuda_mmid_mxfp4_sm60(ctx, src0, src1, ids, dst);
@@ -2714,9 +2789,10 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool is_cold = ggml_cuda_mmid_cold(dst);
     const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ?
         ggml_cuda_mul_mat_id(ctx, dst) : ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
-    if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
+    if (!is_cold && ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
         ggml_cuda_op_mul_mat_scale(ctx, dst);
     }
 }

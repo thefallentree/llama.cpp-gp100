@@ -1,8 +1,8 @@
 #include "moe-host.cuh"
+#include "common-arch.cuh"
 #include "common-reduce.cuh"
 #include "moe-host-cpu.h"
 #include "expert-cache.cuh"
-#include "fn-engine.cuh"
 #include "mmid-f16-sm60.cuh"
 #include "mmvq.cuh"
 
@@ -510,46 +510,7 @@ static __global__ void mh_collect(
     }
 }
 
-// The same for a down projection whose output is the sum of the token's pairs times their weights (fn-engine.cuh):
-// one block per token adds the token's cold rows to it.
-static __global__ void mh_collect_weighted(
-        const mh_mailbox * mb, const uint32_t * __restrict__ dstate, const ggml_cuda_fn_moe_route * __restrict__ route,
-        float * __restrict__ y, const int64_t sy, const int n_used, const int n_embd, unsigned long long * dbg) {
-    const int np = dstate[MH_DSTATE_NEED];
-    if (np == 0) {
-        return;
-    }
-    if (threadIdx.x == 0) {
-        const uint32_t  s  = dstate[MH_DSTATE_SEQ];
-        const long long t0 = clock64();
-        while (*((volatile const uint32_t *) &mb->done) != s) {
-            if (clock64() - t0 > 20000000000LL) {
-                printf("moe-host: no answer from the host threads for request %u\n", s);
-                __trap();
-            }
-        }
-        if (dbg != nullptr && blockIdx.x == 0) {
-            atomicAdd(dbg + 0, (unsigned long long) (clock64() - t0));
-            atomicAdd(dbg + 1, 1ull);
-        }
-    }
-    __syncthreads();
-    const int n4 = n_embd/4;
-    float4 *  out = (float4 *) (y + blockIdx.x*sy);
-    for (int p = 0; p < np; ++p) {
-        const int idx = dstate[MH_DSTATE_PAIR + p];
-        if (idx / n_used != (int) blockIdx.x) {
-            continue;
-        }
-        const float    w   = route[idx].w;
-        const float4 * src = (const float4 *) (mh_y((mh_mailbox *) mb) + (int64_t) p*n_embd);
-        for (int c = threadIdx.x; c < n4; c += blockDim.x) {
-            const float4 v = __ldcv(src + c);
-            const float4 o = out[c];
-            out[c] = make_float4(o.x + w*v.x, o.y + w*v.y, o.z + w*v.z, o.w + w*v.w);
-        }
-    }
-}
+// fn-engine-only weighted collect stubbed out in ds41-tp6 (no fn-engine.cu)
 
 static std::atomic<int> g_mh_mailboxes { 0 };
 
@@ -557,6 +518,13 @@ static std::atomic<int> g_mh_mailboxes { 0 };
 // prompt ubatch) of that triple's n_embd. Wider batches keep the GPU path. It is never reallocated: graphs queued
 // earlier may still be using it.
 static void mh_part_env(int & h, int & k, int & max_tok);
+
+static bool mh_wait_stats_enabled() {
+    static const bool on = getenv("GGML_CUDA_MH_WAIT_STATS") != nullptr && atoi(getenv("GGML_CUDA_MH_WAIT_STATS")) != 0;
+    return on;
+}
+static unsigned long long * g_mh_wait_dbg[GGML_CUDA_MAX_DEVICES]     = {};
+static unsigned long long * g_mh_wait_dbg_dev[GGML_CUDA_MAX_DEVICES] = {};
 
 static bool ggml_cuda_moe_host_init(ggml_backend_cuda_context & ctx, const int n_embd, const int n_used) {
     if (ctx.moe_host_mb != nullptr) {
@@ -596,6 +564,18 @@ static bool ggml_cuda_moe_host_init(ggml_backend_cuda_context & ctx, const int n
     CUDA_CHECK(cudaMalloc((void **) &ctx.moe_host_dstate, (MH_DSTATE_PAIR + 1 + 2*(size_t) cap_pairs)*sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(ctx.moe_host_dstate, 0, (MH_DSTATE_PAIR + 1 + 2*(size_t) cap_pairs)*sizeof(uint32_t)));
     ctx.moe_host_mb = mb;
+    if (mh_wait_stats_enabled() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES && g_mh_wait_dbg[ctx.device] == nullptr) {
+        if (cudaHostAlloc((void **) &g_mh_wait_dbg[ctx.device], 2 * sizeof(unsigned long long), cudaHostAllocMapped) == cudaSuccess) {
+            g_mh_wait_dbg[ctx.device][0] = 0;
+            g_mh_wait_dbg[ctx.device][1] = 0;
+            if (cudaHostGetDevicePointer((void **) &g_mh_wait_dbg_dev[ctx.device], g_mh_wait_dbg[ctx.device], 0) != cudaSuccess) {
+                g_mh_wait_dbg_dev[ctx.device] = nullptr;
+            }
+        } else {
+            (void) cudaGetLastError();
+            g_mh_wait_dbg[ctx.device] = nullptr;
+        }
+    }
     mh_pool_attach(g_mh_mailboxes.fetch_add(1), mb, ggml_cuda_info().device_count, numa_node >= 0 ? ctx.device : -1);
     return true;
 }
@@ -749,14 +729,16 @@ static bool mh_triple(const ggml_cgraph * cgraph, const int i, const ggml_tensor
     const ggml_tensor * mm[3] = { node, nullptr, nullptr };
     int n_mm = 1;
     const ggml_tensor * glu = nullptr;
-    for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 32) && (n_mm < 3 || glu == nullptr); ++j) {
+    for (int j = i + 1; j < std::min(cgraph->n_nodes, i + 64) && (n_mm < 3 || glu == nullptr); ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] == ids) {
             if (n_mm == 3 || !mh_is_cold_q2(n)) {
                 return false;
             }
             mm[n_mm++] = n;
-        } else if (n->op == GGML_OP_GLU && glu == nullptr) {
+        } else if (n->op == GGML_OP_GLU && glu == nullptr && n_mm >= 2 &&
+                   (n->src[0] == mm[0] || n->src[0] == mm[1]) &&
+                   (n->src[1] == mm[0] || n->src[1] == mm[1])) {
             glu = n;
         }
     }
@@ -1141,24 +1123,28 @@ bool ggml_cuda_moe_host_route(ggml_backend_cuda_context & ctx, ggml_cgraph * cgr
     if (!mh_open(ctx, cgraph, j, a)) {
         return false;
     }
-    GGML_ASSERT(a.ids == ids && a.n_used == n_used && a.n_tokens == n_tokens);
-    const int32_t * perm   = nullptr;
-    uint32_t *      counts = nullptr;
-    ggml_cuda_expert_cache_take(ctx, node, &perm, &counts);
-    // GGML_CUDA_FN_MOE_GROUPS=1: fn_moe_up_g reads an expert once for two tokens (opt-in: -4.5 us of the hot experts per
-    // layer, but the layer waits for the host tier anyway, and the attention segments of the window measured 4-7 us
-    // longer with it on, consistently - the larger kernel's code is the suspect)
-    static const bool use_groups = getenv("GGML_CUDA_FN_MOE_GROUPS") != nullptr && atoi(getenv("GGML_CUDA_FN_MOE_GROUPS")) != 0;
-    uint32_t * groups = use_groups && n_tokens*n_used <= WARP_SIZE ? ctx.moe_host_dstate + MH_DSTATE_PAIR + ctx.moe_host_mb->cap_pairs : nullptr;
-    ctx.fn_moe_groups = groups;
-    static const bool early_fence = getenv("GGML_CUDA_MOE_HOST_EARLY_FENCE") == nullptr || atoi(getenv("GGML_CUDA_MOE_HOST_EARLY_FENCE")) != 0;
-    mh_route<<<1 + MH_ROUTE_QBLOCKS, MH_PUBLISH_THREADS, 0, ctx.stream()>>>(
-        (const float *) logits->data, ggml_cuda_fn_router_rest(ctx, logits), (float *) weights->data, (int32_t *) ids->data,
-        MH_ROUTE_EXPERTS, n_used, n_tokens, clamp_val,
-        perm, counts, a.n_hot, (const float *) a.x->data, (int64_t) (a.x->nb[2]/sizeof(float)), a.n_embd,
-        ctx.moe_host_mb, ctx.moe_host_dstate, a.slot, ctx.fn_dbg_get(), groups, early_fence);
-    CUDA_CHECK(cudaGetLastError());
-    return true;
+    GGML_UNUSED_VARS(ctx, cgraph, i_first, logits, weights, ids, clamp_val);
+    return false;
+}
+
+void ggml_cuda_moe_host_wait_stats_tick(int dev) {
+    if (!mh_wait_stats_enabled() || dev < 0 || dev >= GGML_CUDA_MAX_DEVICES || g_mh_wait_dbg[dev] == nullptr) {
+        return;
+    }
+    static uint64_t ticks_cnt[GGML_CUDA_MAX_DEVICES] = {};
+    if (++ticks_cnt[dev] % 20 != 0) {
+        return;
+    }
+    const unsigned long long cycles = g_mh_wait_dbg[dev][0];
+    const unsigned long long calls  = g_mh_wait_dbg[dev][1];
+    g_mh_wait_dbg[dev][0] = 0;
+    g_mh_wait_dbg[dev][1] = 0;
+    if (calls > 0) {
+        const double avg_us   = (double) cycles / (1328.0 * (double) calls);
+        const double total_ms = (double) cycles / (1328000.0 * 20.0);
+        fprintf(stderr, "[MH_WAIT] dev=%d calls=%llu avg_gpu_wait=%.1f us/layer (total=%.2f ms/step)\n",
+                dev, calls, avg_us, total_ms);
+    }
 }
 
 void ggml_cuda_moe_host_end(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
@@ -1167,25 +1153,19 @@ void ggml_cuda_moe_host_end(ggml_backend_cuda_context & ctx, const ggml_tensor *
     }
     const int n_used   = (int) node->src[2]->ne[0];
     const int n_tokens = (int) node->src[2]->ne[1];
+    unsigned long long * dbg = (mh_wait_stats_enabled() && ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES)
+                               ? g_mh_wait_dbg_dev[ctx.device]
+                               : ctx.fn_dbg_get();
     mh_collect<<<n_tokens <= MH_SMALL_TOK ? 8 : 64, 256, 0, ctx.stream()>>>(
         ctx.moe_host_mb, ctx.moe_host_dstate, (float *) node->data,
-        (int64_t) (node->nb[1]/sizeof(float)), (int64_t) (node->nb[2]/sizeof(float)), n_used, (int) node->ne[0], ctx.fn_dbg_get());
+        (int64_t) (node->nb[1]/sizeof(float)), (int64_t) (node->nb[2]/sizeof(float)), n_used, (int) node->ne[0], dbg);
     CUDA_CHECK(cudaGetLastError());
     ctx.moe_host = {};
-    ctx.fn_moe_groups = nullptr;
 }
 
 void ggml_cuda_moe_host_end_weighted(ggml_backend_cuda_context & ctx, const ggml_tensor * node, ggml_tensor * dst) {
-    GGML_ASSERT(node == ctx.moe_host.down);
-    const int n_used   = (int) node->src[2]->ne[0];
-    const int n_tokens = (int) node->src[2]->ne[1];
-    GGML_ASSERT(((uintptr_t) dst->data & 0xF) == 0 && dst->nb[1] % 16 == 0);
-    mh_collect_weighted<<<n_tokens, 256, 0, ctx.stream()>>>(
-        ctx.moe_host_mb, ctx.moe_host_dstate, ggml_cuda_fn_moe_routes(ctx), (float *) dst->data,
-        (int64_t) (dst->nb[1]/sizeof(float)), n_used, (int) dst->ne[0], ctx.fn_dbg_get());
-    CUDA_CHECK(cudaGetLastError());
-    ctx.moe_host = {};
-    ctx.fn_moe_groups = nullptr;
+    GGML_UNUSED_VARS(ctx, node, dst);
+    GGML_ABORT("ggml_cuda_moe_host_end_weighted not supported without fn-engine");
 }
 
 static const ggml_tensor * mh_root(const ggml_tensor * t) {

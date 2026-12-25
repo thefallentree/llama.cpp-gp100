@@ -1660,9 +1660,15 @@ private:
         const bool has_draft_mtp_type = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool worker_has_mtp     = spmd_worker && spmd_mtp_tp6 && params.speculative.has_dft() && has_draft_mtp_type;
+        const bool has_draft_dspark_type = std::find(params_base.speculative.types.begin(),
+                                        params_base.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end() ||
+                                    std::find(params_base.speculative.types.begin(),
+                                        params_base.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+        const bool worker_has_mtp     = spmd_worker && spmd_mtp_tp6 && params.speculative.has_dft() && (has_draft_mtp_type || has_draft_dspark_type);
         if (spmd_worker && spmd_mtp_tp6 && !worker_has_mtp) {
-            SRV_WRN("%s", "LLAMA_MTP_TP6=1 set on SPMD worker without -md / draft-mtp; TP=6 draft model NOT loaded\n");
+            SRV_WRN("%s", "LLAMA_MTP_TP6=1 set on SPMD worker without -md / draft-mtp|draft-dspark|draft-dflash; TP=6 draft model NOT loaded\n");
         }
         const bool has_mmproj = !spmd_worker && !params.mmproj.path.empty();
         const bool has_draft  = (!spmd_worker || worker_has_mtp) && params.speculative.has_dft();
@@ -2030,7 +2036,7 @@ private:
         }
 
         if (ctx_dft) {
-            if (spmd_mtp_tp6 && spec_mtp) {
+            if (spmd_mtp_tp6 && (spec_mtp || has_draft_dspark_type)) {
                 // Avoid calling llama_process(ctx_dft) before SPMD workers enter spmd_serve().
                 ctx_dft_seq_rm_type = llama_n_rs_seq(ctx_dft) > 0
                     ? COMMON_CONTEXT_SEQ_RM_TYPE_RS
@@ -2042,17 +2048,19 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
-            if (spmd_is_leader_env() && spmd_mtp_tp6 && spec_mtp && ctx_dft != nullptr) {
+            if (spmd_is_leader_env() && spmd_mtp_tp6 && (spec_mtp || has_draft_dspark_type) && ctx_dft != nullptr) {
                 common_speculative_spmd_dft_hooks hooks{};
-                hooks.step1       = spmd_leader_dft_step1;
-                hooks.process     = spmd_leader_dft_process;
-                hooks.mem_seq_rm  = spmd_leader_dft_mem_seq_rm;
-                hooks.mem_clear   = spmd_leader_dft_mem_clear;
-                hooks.get_tgt_gen = spmd_leader_get_tgt_gen;
+                hooks.step1         = spmd_leader_dft_step1;
+                hooks.process       = spmd_leader_dft_process;
+                hooks.mem_seq_rm    = spmd_leader_dft_mem_seq_rm;
+                hooks.mem_clear     = spmd_leader_dft_mem_clear;
+                hooks.get_tgt_gen   = spmd_leader_get_tgt_gen;
+                hooks.dspark_inject = spmd_leader_dspark_inject;
+                hooks.dspark_draft  = spmd_leader_dspark_draft;
                 common_speculative_set_spmd_dft_hooks(&hooks);
             }
         } else if (worker_has_mtp && ctx_dft != nullptr) {
-            SRV_INF("%s", "SPMD worker loaded TP=6 MTP draft context\n");
+            SRV_INF("%s", "SPMD worker loaded TP=6 draft context\n");
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -7574,6 +7582,18 @@ void server_context::start_loop() {
                 if (!spmd_leader_dft_configure(dev_h_chain, top_k, host_embd, n_embd, mtp_3tap, tap0, tap1)) {
                     SRV_ERR("%s: spmd_leader_dft_configure failed; terminating leader\n", __func__);
                     std::_Exit(1);
+                }
+            } else {
+                std::vector<int32_t> target_layers;
+                bool use_dev_features = false;
+                bool causal_attn      = false;
+                bool nextn_masked     = true;
+                if (common_speculative_get_dspark_tp6_config(
+                        impl->spec.get(), &target_layers, &use_dev_features, &causal_attn, &nextn_masked)) {
+                    if (!spmd_leader_dspark_configure(target_layers, use_dev_features, causal_attn, nextn_masked)) {
+                        SRV_ERR("%s: spmd_leader_dspark_configure failed; terminating leader\n", __func__);
+                        std::_Exit(1);
+                    }
                 }
             }
         }

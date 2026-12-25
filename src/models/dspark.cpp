@@ -361,8 +361,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * cat_conf = nullptr;
     ggml_tensor * cat_draw = nullptr;
 
-    // the rnn head returns its tokens in h_nextn: build the block logits only when the ubatch has output rows
-    const bool out_logits = !rnn_state || g.n_outputs > 0;
+    // the rnn head and TP=6 gpu_argmax_pack return tokens in h_nextn: build block logits only when output rows exist
+    const bool gpu_argmax_pack = !rnn_state && g.n_outputs == 0;
+    const bool out_logits      = (!rnn_state && !gpu_argmax_pack) || g.n_outputs > 0;
 
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
@@ -370,7 +371,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
-        if (rnn_state) {
+        if (rnn_state || gpu_argmax_pack) {
             cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
@@ -433,6 +434,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
         }
 
+        ggml_tensor * conf_i = nullptr;
         if (has_conf) {
             // confidence head input: predicts per-position acceptance
             ggml_tensor * conf_inp   = res->t_embd; // [n_embd, n_tok]
@@ -440,13 +442,15 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             ggml_tensor * conf_inp_i = ggml_view_2d(ctx0, conf_inp, conf_inp->ne[0], n_blocks,
                                                     (size_t) block_drafts * conf_inp->nb[1], i*conf_inp->nb[1]);
             ggml_tensor * feat = ggml_concat(ctx0, ggml_cont(ctx0, conf_inp_i), markov, 0);
-            ggml_tensor * conf = g.build_lora_mm(model.dspark_conf_proj, feat);
+            conf_i = g.build_lora_mm(model.dspark_conf_proj, feat);
             if (model.dspark_conf_proj_b) {
-                conf = ggml_add(ctx0, conf, model.dspark_conf_proj_b);
+                conf_i = ggml_add(ctx0, conf_i, model.dspark_conf_proj_b);
             }
-            conf = ggml_sigmoid(ctx0, conf);
+            conf_i = ggml_sigmoid(ctx0, conf_i);
 
-            cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
+            if (out_logits) {
+                cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf_i, 1) : conf_i;
+            }
         }
 
         if (rnn_state) {
@@ -457,6 +461,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             } else {
                 packed = draw(col, i, prev);
             }
+            cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
+        } else if (gpu_argmax_pack) {
+            prev = ggml_argmax(ctx0, col);
+            ggml_tensor * tok_f = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks);
+            ggml_tensor * cval  = conf_i ? conf_i : ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_blocks), 1.0f);
+            ggml_tensor * packed = ggml_pad(ctx0, ggml_concat(ctx0, tok_f, cval, 0), n_embd - 2, 0, 0, 0);
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
             prev = ggml_argmax(ctx0, col);

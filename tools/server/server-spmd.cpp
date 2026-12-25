@@ -36,7 +36,25 @@ enum spmd_op : uint32_t {
     SPMD_OP_DFT_MEM_SEQ_RM = 12,
     SPMD_OP_DFT_MEM_CLEAR  = 13,
     SPMD_OP_IDLE           = 14,
+    SPMD_OP_DSPARK_CONFIG  = 15,
+    SPMD_OP_DSPARK_INJECT  = 16,
+    SPMD_OP_DSPARK_DRAFT   = 17,
 };
+
+struct spmd_dspark_inject_rec {
+    int32_t   row;
+    llama_pos pos;
+};
+static_assert(sizeof(spmd_dspark_inject_rec) == 8, "spmd_dspark_inject_rec must be 8 bytes");
+
+struct spmd_dspark_draft_rec {
+    int32_t   id;
+    llama_pos pos[4];
+    int32_t   seq_id;
+    uint8_t   output;
+    uint8_t   pad[3];
+};
+static_assert(sizeof(spmd_dspark_draft_rec) == 28, "spmd_dspark_draft_rec must be 28 bytes");
 
 enum spmd_dft_embd_mode : uint8_t {
     SPMD_DFT_EMBD_TOKEN_ID   = 0,
@@ -762,6 +780,109 @@ void spmd_leader_dft_mem_clear(bool data) {
     send_hdr_locked(hdr);
 }
 
+bool spmd_leader_dspark_configure(
+        const std::vector<int32_t> & target_layers,
+        bool use_dev_features, bool causal_attn, bool nextn_masked) {
+    if (!g_leader_active.load(std::memory_order_acquire)) {
+        return true;
+    }
+    spmd_leader_set_spinning(true);
+    std::lock_guard<std::mutex> lock(g_leader_mu);
+    const size_t pbytes = target_layers.size() * sizeof(int32_t);
+    spmd_msg_hdr hdr = make_hdr(SPMD_OP_DSPARK_CONFIG);
+    hdr.i0 = (int32_t) target_layers.size();
+    hdr.i1 = use_dev_features ? 1 : 0;
+    hdr.i2 = causal_attn ? 1 : 0;
+    hdr.i3 = nextn_masked ? 1 : 0;
+    hdr.payload_bytes = (uint32_t) pbytes;
+    if (!send_hdr_locked(hdr)) {
+        LOG_ERR("server-spmd: failed to broadcast DSPARK_CONFIG header\n");
+        return false;
+    }
+    if (pbytes > 0) {
+        std::vector<int32_t> copy = target_layers;
+        if (!bcast_bytes(copy.data(), pbytes)) {
+            LOG_ERR("server-spmd: failed to broadcast DSPARK_CONFIG layers\n");
+            return false;
+        }
+    }
+    LOG_INF("server-spmd: TP=6 DSpark broadcast configured (n_layers=%zu dev=%d causal=%d nextn_masked=%d)\n",
+            target_layers.size(), (int) use_dev_features, (int) causal_attn, (int) nextn_masked);
+    return true;
+}
+
+bool spmd_leader_dspark_inject(
+        llama_seq_id seq_id, const int32_t * rows, const llama_pos * poses,
+        int32_t n_rows, bool use_dev_features) {
+    if (!g_leader_active.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (n_rows <= 0) {
+        return true;
+    }
+    spmd_leader_set_spinning(true);
+    std::lock_guard<std::mutex> lock(g_leader_mu);
+    const size_t pbytes = (size_t) n_rows * sizeof(spmd_dspark_inject_rec);
+    g_leader_payload.resize(pbytes);
+    auto * recs = reinterpret_cast<spmd_dspark_inject_rec *>(g_leader_payload.data());
+    for (int32_t i = 0; i < n_rows; ++i) {
+        recs[i].row = rows[i];
+        recs[i].pos = poses[i];
+    }
+    spmd_msg_hdr hdr = make_hdr(SPMD_OP_DSPARK_INJECT);
+    hdr.i0 = (int32_t) seq_id;
+    hdr.i1 = n_rows;
+    hdr.i2 = use_dev_features ? 1 : 0;
+    hdr.payload_bytes = (uint32_t) pbytes;
+    if (!send_hdr_locked(hdr)) {
+        LOG_ERR("server-spmd: failed to broadcast DSPARK_INJECT header\n");
+        return false;
+    }
+    if (!bcast_bytes(g_leader_payload.data(), pbytes)) {
+        LOG_ERR("server-spmd: failed to broadcast DSPARK_INJECT payload (%zu B)\n", pbytes);
+        return false;
+    }
+    return true;
+}
+
+bool spmd_leader_dspark_draft(const common_batch & batch) {
+    if (!g_leader_active.load(std::memory_order_acquire)) {
+        return true;
+    }
+    const uint32_t n_tok = (uint32_t) batch.tokens.size();
+    if (n_tok == 0) {
+        return true;
+    }
+    spmd_leader_set_spinning(true);
+    std::lock_guard<std::mutex> lock(g_leader_mu);
+    const size_t pbytes = (size_t) n_tok * sizeof(spmd_dspark_draft_rec);
+    g_leader_payload.resize(pbytes);
+    auto * recs = reinterpret_cast<spmd_dspark_draft_rec *>(g_leader_payload.data());
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        const auto & t = batch.tokens[i];
+        recs[i].id     = (int32_t) t.id;
+        recs[i].pos[0] = t.pos[0];
+        recs[i].pos[1] = t.pos[1];
+        recs[i].pos[2] = t.pos[2];
+        recs[i].pos[3] = t.pos[3];
+        recs[i].seq_id = (int32_t) t.seq_id;
+        recs[i].output = t.output ? 1u : 0u;
+        recs[i].pad[0] = recs[i].pad[1] = recs[i].pad[2] = 0u;
+    }
+    spmd_msg_hdr hdr = make_hdr(SPMD_OP_DSPARK_DRAFT);
+    hdr.i0 = (int32_t) n_tok;
+    hdr.payload_bytes = (uint32_t) pbytes;
+    if (!send_hdr_locked(hdr)) {
+        LOG_ERR("server-spmd: failed to broadcast DSPARK_DRAFT header\n");
+        return false;
+    }
+    if (!bcast_bytes(g_leader_payload.data(), pbytes)) {
+        LOG_ERR("server-spmd: failed to broadcast DSPARK_DRAFT payload (%zu B)\n", pbytes);
+        return false;
+    }
+    return true;
+}
+
 uint64_t spmd_leader_get_tgt_gen() {
     return g_tgt_gen_atomic.load(std::memory_order_acquire);
 }
@@ -788,6 +909,8 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
     int32_t w_dft_tap1       = -1;
     std::vector<float> w_zero_state;
     std::vector<float> w_taps3_buf;
+    std::vector<int32_t> w_dspark_layers;
+    std::vector<float>   w_dspark_feat_buf;
 
     // Worker-side 64-entry host token-embedding row cache (mirrors leader's cache).
     std::array<llama_token, SPMD_HOST_EMBD_CACHE_SIZE> w_host_embd_cache_ids;
@@ -1453,6 +1576,163 @@ void spmd_serve(llama_context * ctx_tgt, const std::atomic<bool> * stop, llama_c
                     reset_kv_valid_hint();
                 }
                 break;
+
+            case SPMD_OP_DSPARK_CONFIG: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
+                if (ctx_dft == nullptr || batch_dft == nullptr) {
+                    LOG_ERR("server-spmd: worker rank %d received DSPARK_CONFIG but ctx_dft is null\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                const int32_t n_layers     = hdr.i0;
+                const bool    use_dev      = hdr.i1 != 0;
+                const bool    causal_attn  = hdr.i2 != 0;
+                const bool    nextn_masked = hdr.i3 != 0;
+                w_dspark_layers.resize((size_t) std::max(0, n_layers));
+                if (hdr.payload_bytes != (uint32_t) (w_dspark_layers.size() * sizeof(int32_t))) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_CONFIG payload mismatch\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                if (hdr.payload_bytes > 0 && !bcast_bytes(w_dspark_layers.data(), hdr.payload_bytes)) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_CONFIG recv failed\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                for (int32_t lid : w_dspark_layers) {
+                    llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) lid, true);
+                }
+                llama_set_embeddings_layer_inp_dev(ctx_tgt, use_dev);
+                llama_set_embeddings_nextn(ctx_dft, true, nextn_masked);
+                llama_set_causal_attn(ctx_dft, causal_attn);
+                LOG_INF("server-spmd: worker rank %d configured TP=6 DSpark (n_layers=%d dev=%d causal=%d nextn_masked=%d)\n",
+                        rank, n_layers, (int) use_dev, (int) causal_attn, (int) nextn_masked);
+            } break;
+
+            case SPMD_OP_DSPARK_INJECT: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
+                if (ctx_dft == nullptr || batch_dft == nullptr) {
+                    LOG_ERR("server-spmd: worker rank %d received DSPARK_INJECT with null ctx_dft\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                const llama_seq_id seq_id  = (llama_seq_id) hdr.i0;
+                const int32_t      n_rows  = hdr.i1;
+                const bool         use_dev = hdr.i2 != 0;
+                const size_t       pbytes  = (size_t) n_rows * sizeof(spmd_dspark_inject_rec);
+                if (hdr.payload_bytes != pbytes) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT payload mismatch\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                payload.resize(pbytes);
+                if (pbytes > 0 && !bcast_bytes(payload.data(), pbytes)) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT recv failed\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                const auto * recs = reinterpret_cast<const spmd_dspark_inject_rec *>(payload.data());
+                llama_batch_ext_clear(batch_dft.get());
+                if (use_dev) {
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        const int32_t idx = llama_batch_ext_add_embd_row(batch_dft.get(), seq_id, recs[i].row);
+                        if (idx < 0) {
+                            LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT add_embd_row failed (%d)\n", rank, idx);
+                            fflush(nullptr);
+                            std::_Exit(1);
+                        }
+                        llama_pos pa[4] = { recs[i].pos, recs[i].pos, recs[i].pos, 0 };
+                        llama_batch_ext_set_pos(batch_dft.get(), idx, pa);
+                        llama_batch_ext_set_output_logits(batch_dft.get(), idx, false);
+                    }
+                } else {
+                    const int32_t n_embd_tgt = llama_model_n_embd(llama_get_model(ctx_tgt));
+                    const size_t  n_enc = w_dspark_layers.size() * (size_t) n_embd_tgt;
+                    w_dspark_feat_buf.resize((size_t) n_rows * n_enc);
+                    for (size_t k = 0; k < w_dspark_layers.size(); ++k) {
+                        const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) w_dspark_layers[k]);
+                        if (layer == nullptr) {
+                            LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT layer %d not extracted\n", rank, w_dspark_layers[k]);
+                            fflush(nullptr);
+                            std::_Exit(1);
+                        }
+                        for (int32_t i = 0; i < n_rows; ++i) {
+                            memcpy(w_dspark_feat_buf.data() + (size_t) i * n_enc + k * (size_t) n_embd_tgt,
+                                   layer + (size_t) recs[i].row * (size_t) n_embd_tgt,
+                                   (size_t) n_embd_tgt * sizeof(float));
+                        }
+                    }
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        llama_embd em{ w_dspark_feat_buf.data() + (size_t) i * n_enc, 1, n_enc };
+                        const int32_t idx = llama_batch_ext_add_embd(batch_dft.get(), seq_id, em);
+                        if (idx < 0) {
+                            LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT add_embd failed (%d)\n", rank, idx);
+                            fflush(nullptr);
+                            std::_Exit(1);
+                        }
+                        llama_pos pa[4] = { recs[i].pos, recs[i].pos, recs[i].pos, 0 };
+                        llama_batch_ext_set_pos(batch_dft.get(), idx, pa);
+                        llama_batch_ext_set_output_logits(batch_dft.get(), idx, false);
+                    }
+                }
+                const int32_t ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft.get());
+                if (ret != 0) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_INJECT llama_process returned %d (n_rows=%d)\n",
+                            rank, ret, n_rows);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+            } break;
+
+            case SPMD_OP_DSPARK_DRAFT: {
+                if (!w_spinning) {
+                    w_spinning = true;
+                    set_k3_spin_active(true);
+                }
+                if (ctx_dft == nullptr || batch_dft == nullptr) {
+                    LOG_ERR("server-spmd: worker rank %d received DSPARK_DRAFT with null ctx_dft\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                const uint32_t n_tok  = (uint32_t) hdr.i0;
+                const size_t   pbytes = (size_t) n_tok * sizeof(spmd_dspark_draft_rec);
+                if (hdr.payload_bytes != pbytes) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_DRAFT payload mismatch\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                payload.resize(pbytes);
+                if (pbytes > 0 && !bcast_bytes(payload.data(), pbytes)) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_DRAFT recv failed\n", rank);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+                const auto * recs = reinterpret_cast<const spmd_dspark_draft_rec *>(payload.data());
+                llama_batch_ext_clear(batch_dft.get());
+                for (uint32_t i = 0; i < n_tok; ++i) {
+                    const int32_t idx = llama_batch_ext_add_token(batch_dft.get(), (llama_seq_id) recs[i].seq_id, (llama_token) recs[i].id);
+                    if (idx < 0) {
+                        LOG_ERR("server-spmd: worker rank %d DSPARK_DRAFT add_token failed (%d)\n", rank, idx);
+                        fflush(nullptr);
+                        std::_Exit(1);
+                    }
+                    llama_batch_ext_set_pos(batch_dft.get(), idx, recs[i].pos);
+                    llama_batch_ext_set_output_logits(batch_dft.get(), idx, recs[i].output != 0);
+                }
+                const int32_t ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft.get());
+                if (ret != 0) {
+                    LOG_ERR("server-spmd: worker rank %d DSPARK_DRAFT llama_process returned %d (n_tok=%u)\n",
+                            rank, ret, n_tok);
+                    fflush(nullptr);
+                    std::_Exit(1);
+                }
+            } break;
 
             default:
                 LOG_ERR("server-spmd: worker rank %d unknown op %u\n", rank, hdr.op);

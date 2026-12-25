@@ -551,6 +551,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_draft_chain_dev("draft_chain_(eye|off)");
     // DFlash2 distributed top-k gather constants (llama_context::dflash2_gather_init): top_k rows per device
     static const std::regex pattern_dflash2_gather_dev("dflash2_gather_(eye|off)");
+    static const std::regex pattern_dspark_markov_w2_weight("markov_w2\\.weight");
+    static const std::regex pattern_dspark_markov_w2_bias  ("markov_w2\\.bias");
 
     struct tensor_config {
         ggml_backend_meta_split_axis axis;
@@ -832,11 +834,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // output
+        static const bool ds41_shard_output = getenv("LLAMA_DS41_SHARD_OUTPUT") == nullptr ||
+            atoi(getenv("LLAMA_DS41_SHARD_OUTPUT")) != 0;
+        const bool is_ds41_full_dspark = ud->model->arch == LLM_ARCH_DFLASH &&
+            ud->model->get_tensor("d2t") == nullptr;
+        const bool is_ds41_output_shard = ds41_shard_output && ud->n_devices > 1 &&
+            (ud->model->arch == LLM_ARCH_DEEPSEEK41 || is_ds41_full_dspark);
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            if (is_dsv4 && !is_ds41_output_shard) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            if (is_ds41_output_shard) {
+                cfg.rotation = 0;
+            }
+            return cfg;
         }
         if (std::regex_match(tensor_name, pattern_draft_head_weight)) {
             static const bool by_vocab = getenv("LLAMA_DRAFT_HEAD_SPLIT") == nullptr || atoi(getenv("LLAMA_DRAFT_HEAD_SPLIT")) != 0;
@@ -854,7 +866,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_output_bias)) {
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            if (is_ds41_output_shard) {
+                cfg.rotation = 0;
+            }
+            return cfg;
+        }
+        if (is_ds41_full_dspark && is_ds41_output_shard) {
+            if (std::regex_match(tensor_name, pattern_dspark_markov_w2_weight)) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+                cfg.rotation = 0;
+                return cfg;
+            }
+            if (std::regex_match(tensor_name, pattern_dspark_markov_w2_bias)) {
+                auto cfg = get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+                cfg.rotation = 0;
+                return cfg;
+            }
         }
 
         // everything else
@@ -1315,7 +1343,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return {segments[0].first % (blck_size_perf*(int64_t) ud->n_devices) == 0 ? blck_size_perf : blck_size_min};
         }
 
-        if (std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias)) {
+        if (std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias) ||
+                std::regex_match(tensor_name, pattern_dspark_markov_w2_weight) || std::regex_match(tensor_name, pattern_dspark_markov_w2_bias)) {
             GGML_ASSERT(segments.size() == 1);
             for (int64_t g : { int64_t(2048), int64_t(256), int64_t(64), int64_t(4) }) {
                 if (segments[0].first % g == 0) {

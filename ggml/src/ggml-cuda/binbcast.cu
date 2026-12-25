@@ -461,7 +461,67 @@ static void ggml_cuda_op_bin_bcast(
     }
 }
 
+static __global__ void repeat_bytes_cuda(
+        const char * __restrict__ src, char * __restrict__ dst,
+        const int64_t row_bytes, const int64_t n_rows,
+        const int64_t ne1, const int64_t ne2,
+        const int64_t s_ne1, const int64_t s_ne2, const int64_t s_ne3,
+        const size_t s_nb1, const size_t s_nb2, const size_t s_nb3,
+        const size_t d_nb1, const size_t d_nb2, const size_t d_nb3) {
+    const int64_t r = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (r >= n_rows) {
+        return;
+    }
+    const int lane   = threadIdx.x & 31;
+    const int64_t i1 = r % ne1;
+    const int64_t q1 = r / ne1;
+    const int64_t i2 = q1 % ne2;
+    const int64_t i3 = q1 / ne2;
+
+    const char * s_row = src + (size_t) (i1 % s_ne1) * s_nb1
+                             + (size_t) (i2 % s_ne2) * s_nb2
+                             + (size_t) (i3 % s_ne3) * s_nb3;
+    char * d_row       = dst + (size_t) i1 * d_nb1
+                             + (size_t) i2 * d_nb2
+                             + (size_t) i3 * d_nb3;
+
+    if ((row_bytes & 15) == 0 && ((((uintptr_t) s_row) | ((uintptr_t) d_row)) & 15u) == 0) {
+        const int64_t n4 = row_bytes >> 4;
+        const uint4 * s4 = (const uint4 *) s_row;
+        uint4 *       d4 = (uint4 *) d_row;
+        for (int64_t c = lane; c < n4; c += 32) {
+            d4[c] = s4[c];
+        }
+    } else if ((row_bytes & 1) == 0 && ((((uintptr_t) s_row) | ((uintptr_t) d_row)) & 1u) == 0) {
+        const int64_t n2 = row_bytes >> 1;
+        const uint16_t * s2 = (const uint16_t *) s_row;
+        uint16_t *       d2 = (uint16_t *) d_row;
+        for (int64_t c = lane; c < n2; c += 32) {
+            d2[c] = s2[c];
+        }
+    } else {
+        for (int64_t c = lane; c < row_bytes; c += 32) {
+            d_row[c] = s_row[c];
+        }
+    }
+}
+
 void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    if (dst->type == GGML_TYPE_Q8_0 && src0->type == GGML_TYPE_Q8_0 && dst->ne[0] == src0->ne[0]) {
+        const int64_t row_bytes = (dst->ne[0] / ggml_blck_size(GGML_TYPE_Q8_0)) * ggml_type_size(GGML_TYPE_Q8_0);
+        const int64_t n_rows    = dst->ne[1] * dst->ne[2] * dst->ne[3];
+        if (n_rows > 0 && row_bytes > 0) {
+            repeat_bytes_cuda<<<(unsigned int) ((n_rows + 7) / 8), 256, 0, ctx.stream()>>>(
+                    (const char *) src0->data, (char *) dst->data, row_bytes, n_rows,
+                    dst->ne[1], dst->ne[2],
+                    src0->ne[1], src0->ne[2], src0->ne[3],
+                    src0->nb[1], src0->nb[2], src0->nb[3],
+                    dst->nb[1], dst->nb[2], dst->nb[3]);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        return;
+    }
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 

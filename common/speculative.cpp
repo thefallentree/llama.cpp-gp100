@@ -367,6 +367,9 @@ struct common_speculative_impl {
     virtual bool get_mtp_tp6_config(
             bool * /*out_dev_h_chain*/, int32_t * /*out_top_k*/, bool * /*out_host_embd*/,
             bool * /*out_mtp_3tap*/, int32_t * /*out_tap0*/, int32_t * /*out_tap1*/) const { return false; }
+    virtual bool get_dspark_tp6_config(
+            std::vector<int32_t> * /*out_target_layers*/, bool * /*out_use_dev_features*/,
+            bool * /*out_causal_attn*/, bool * /*out_nextn_masked*/) const { return false; }
     virtual void warm_dft() {}
 };
 
@@ -1173,10 +1176,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
+    bool nextn_masked     = true;
 
     // when positive, use SWA Bounded Replay
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
+
+    // LLAMA_DSPARK_PROF=1 step timing breakdown
+    bool    dspark_prof      = false;
+    int64_t prof_t_draft_end = 0;
+    int64_t prof_steps       = 0;
+    double  prof_verify_ms   = 0.0;
+    double  prof_inject_ms   = 0.0;
+    double  prof_draft_ms    = 0.0;
+    int64_t prof_draft_toks  = 0;
 
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
@@ -1259,6 +1272,11 @@ protected:
         }
         if (mask_token_id < 0) {
             throw std::runtime_error("DFlash draft has no mask token");
+        }
+
+        {
+            const char * pe = getenv("LLAMA_DSPARK_PROF");
+            dspark_prof = pe != nullptr && atoi(pe) != 0;
         }
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
@@ -1377,8 +1395,30 @@ protected:
             LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");
         }
 
+        nextn_masked = opt.nextn_masked;
         llama_set_embeddings_nextn(ctx_dft, true, opt.nextn_masked);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+    }
+
+    bool get_dspark_tp6_config(
+            std::vector<int32_t> * out_target_layers, bool * out_use_dev_features,
+            bool * out_causal_attn, bool * out_nextn_masked) const override {
+        if (target_layer_ids == nullptr || target_layer_ids_n == 0) {
+            return false;
+        }
+        if (out_target_layers != nullptr) {
+            out_target_layers->assign(target_layer_ids, target_layer_ids + target_layer_ids_n);
+        }
+        if (out_use_dev_features != nullptr) {
+            *out_use_dev_features = use_dev_features;
+        }
+        if (out_causal_attn != nullptr) {
+            *out_causal_attn = causal_attn;
+        }
+        if (out_nextn_masked != nullptr) {
+            *out_nextn_masked = nextn_masked;
+        }
+        return true;
     }
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
@@ -1434,6 +1474,10 @@ public:
         }
 
         const int32_t n_tokens = batch_in.size();
+        const int64_t t_inj0 = (dspark_prof && n_tokens <= 16) ? ggml_time_us() : 0;
+        if (t_inj0 > 0 && prof_t_draft_end > 0) {
+            prof_verify_ms += (double) (t_inj0 - prof_t_draft_end) / 1000.0;
+        }
 
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
         std::vector<int32_t> i_batch_beg(n_seq, -1);
@@ -1482,6 +1526,9 @@ public:
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                        if (g_spmd_dft_hooks_set.load(std::memory_order_acquire) && g_spmd_dft_hooks.mem_seq_rm) {
+                            g_spmd_dft_hooks.mem_seq_rm(seq_id, -1, -1);
+                        }
                     }
                 }
             }
@@ -1491,11 +1538,26 @@ public:
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
+                    std::vector<int32_t> spmd_rows;
+                    std::vector<llama_pos> spmd_poses;
+                    const bool spmd_inj = g_spmd_dft_hooks_set.load(std::memory_order_acquire) && g_spmd_dft_hooks.dspark_inject != nullptr;
+                    if (spmd_inj) {
+                        spmd_rows.reserve(n_chunk);
+                        spmd_poses.reserve(n_chunk);
+                    }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        if (spmd_inj) {
+                            spmd_rows.push_back(row);
+                            spmd_poses.push_back(p);
+                        }
+                    }
+                    if (spmd_inj && !g_spmd_dft_hooks.dspark_inject(seq_id, spmd_rows.data(), spmd_poses.data(), n_chunk, true)) {
+                        LOG_ERR("%s: spmd dspark_inject failed (dev)\n", __func__);
+                        return false;
                     }
 
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
@@ -1550,10 +1612,26 @@ public:
                 }
 
                 batch_inject.clear();
+                std::vector<int32_t> spmd_rows;
+                std::vector<llama_pos> spmd_poses;
+                const bool spmd_inj = g_spmd_dft_hooks_set.load(std::memory_order_acquire) && g_spmd_dft_hooks.dspark_inject != nullptr;
+                if (spmd_inj) {
+                    spmd_rows.reserve(n_chunk);
+                    spmd_poses.reserve(n_chunk);
+                }
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const int32_t row = i_batch_beg[seq_id] + offset + i;
+                    const llama_pos p = batch_in.tokens[row].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    if (spmd_inj) {
+                        spmd_rows.push_back(row);
+                        spmd_poses.push_back(p);
+                    }
+                }
+                if (spmd_inj && !g_spmd_dft_hooks.dspark_inject(seq_id, spmd_rows.data(), spmd_poses.data(), n_chunk, false)) {
+                    LOG_ERR("%s: spmd dspark_inject failed (host)\n", __func__);
+                    return false;
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -1570,6 +1648,9 @@ public:
             }
         }
 
+        if (t_inj0 > 0) {
+            prof_inject_ms += (double) (ggml_time_us() - t_inj0) / 1000.0;
+        }
         return true;
     }
 
@@ -1620,6 +1701,12 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        if (g_spmd_dft_hooks_set.load(std::memory_order_acquire) && g_spmd_dft_hooks.dspark_draft) {
+            if (!g_spmd_dft_hooks.dspark_draft(batch)) {
+                LOG_WRN("%s: spmd dspark_draft failed\n", __func__);
+                return;
+            }
+        }
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -1710,6 +1797,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     // the Markov head reads the context state of the last committed token (Inkling2 f_rnn)
     // it comes back from the injection as h_nextn, kept for the last ctx_rows positions of each sequence
     bool has_markov_context = false;
+    // TP=6 in-graph GPU argmax + confidence packing into h_nextn (avoids 2.59 MB D2H logits + CPU partial_sort)
+    bool gpu_argmax_tp = false;
     size_t ctx_rows = 0;
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
@@ -1754,17 +1843,23 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
         }
 
-        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s\n", __func__,
-                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false");
+        {
+            static const bool allow_gpu_argmax = getenv("LLAMA_DSPARK_GPU_ARGMAX") == nullptr || atoi(getenv("LLAMA_DSPARK_GPU_ARGMAX")) != 0;
+            gpu_argmax_tp = allow_gpu_argmax && !has_markov_context && spec_mtp_tp6_enabled();
+        }
+
+        LOG_INF("%s: - sample_from_anchor=%s, has_markov_context=%s, gpu_argmax_tp=%s\n", __func__,
+                sample_from_anchor ? "true" : "false", has_markov_context ? "true" : "false",
+                gpu_argmax_tp ? "true" : "false");
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
-        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
+        // the markov context head and gpu_argmax_tp return their draft tokens in h_nextn, so block logits are skipped
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ !has_markov_context,
+            /* .backend_sampling = */ !has_markov_context && !gpu_argmax_tp,
             /* .dev_features     = */ true,
-            /* .nextn_masked     = */ !has_markov_context,
+            /* .nextn_masked     = */ !has_markov_context && !gpu_argmax_tp,
         });
     }
 
@@ -1810,6 +1905,7 @@ public:
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        const int64_t t_dft0 = dspark_prof ? ggml_time_us() : 0;
 
         batch.clear();
 
@@ -1867,8 +1963,9 @@ public:
 
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
+            const bool need_logits = !has_markov_context && !gpu_argmax_tp;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, need_logits);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1894,6 +1991,12 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
+        if (g_spmd_dft_hooks_set.load(std::memory_order_acquire) && g_spmd_dft_hooks.dspark_draft) {
+            if (!g_spmd_dft_hooks.dspark_draft(batch)) {
+                LOG_WRN("%s: spmd dspark_draft failed\n", __func__);
+                return;
+            }
+        }
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -1953,6 +2056,23 @@ public:
                     result.clear();
                 }
                 continue;
+            } else if (gpu_argmax_tp) {
+                // TP=6 in-graph argmax + confidence packed in h_nextn: [tok_id, conf, 0...]
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark gpu_argmax_tp missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    const float * row = draws + (size_t) (beg + i) * n_embd_dec;
+                    const llama_token id   = (llama_token) row[0];
+                    const float       conf = row[1];
+                    if (params.p_min > 0.0f && conf < params.p_min) {
+                        break;
+                    }
+                    result.push_back(id);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                }
+                continue;
             }
 
             // DSpark: read from the first draft slot, truncate below the confidence threshold
@@ -2006,6 +2126,31 @@ public:
                 if (dp.result_q) {
                     dp.result_q->clear();
                 }
+            }
+        }
+
+        if (t_dft0 > 0) {
+            const int64_t t_dft1 = ggml_time_us();
+            prof_draft_ms += (double) (t_dft1 - t_dft0) / 1000.0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0 && dparams[seq_id].result) {
+                    prof_draft_toks += (int64_t) dparams[seq_id].result->size();
+                }
+            }
+            prof_t_draft_end = t_dft1;
+            prof_steps++;
+            if (prof_steps >= 20) {
+                const double inv = 1.0 / (double) prof_steps;
+                const double v_ms = prof_verify_ms * inv;
+                const double i_ms = prof_inject_ms * inv;
+                const double d_ms = prof_draft_ms  * inv;
+                LOG_INF("[DSPARK_PROF] step=%lld verify=%.2fms inject=%.2fms draft=%.2fms total=%.2fms mean_draft=%.2f\n",
+                        (long long) prof_steps, v_ms, i_ms, d_ms, v_ms + i_ms + d_ms, (double) prof_draft_toks * inv);
+                prof_steps = 0;
+                prof_verify_ms = 0.0;
+                prof_inject_ms = 0.0;
+                prof_draft_ms  = 0.0;
+                prof_draft_toks = 0;
             }
         }
     }
@@ -2294,6 +2439,7 @@ protected:
 public:
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        const int64_t t_dft0 = dspark_prof ? ggml_time_us() : 0;
 
         batch.clear();
 
@@ -2369,6 +2515,31 @@ public:
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+            }
+        }
+
+        if (t_dft0 > 0) {
+            const int64_t t_dft1 = ggml_time_us();
+            prof_draft_ms += (double) (t_dft1 - t_dft0) / 1000.0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] >= 0 && dparams[seq_id].result) {
+                    prof_draft_toks += (int64_t) dparams[seq_id].result->size();
+                }
+            }
+            prof_t_draft_end = t_dft1;
+            prof_steps++;
+            if (prof_steps >= 20) {
+                const double inv = 1.0 / (double) prof_steps;
+                const double v_ms = prof_verify_ms * inv;
+                const double i_ms = prof_inject_ms * inv;
+                const double d_ms = prof_draft_ms  * inv;
+                LOG_INF("[DSPARK_PROF] step=%lld verify=%.2fms inject=%.2fms draft=%.2fms total=%.2fms mean_draft=%.2f\n",
+                        (long long) prof_steps, v_ms, i_ms, d_ms, v_ms + i_ms + d_ms, (double) prof_draft_toks * inv);
+                prof_steps = 0;
+                prof_verify_ms = 0.0;
+                prof_inject_ms = 0.0;
+                prof_draft_ms  = 0.0;
+                prof_draft_toks = 0;
             }
         }
     }
@@ -4592,7 +4763,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
-
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
@@ -7504,6 +7674,12 @@ common_speculative_init_result::common_speculative_init_result(
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_dspark = std::find(params.speculative.types.begin(),
+                                       params.speculative.types.end(),
+                                       COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end() ||
+                             std::find(params.speculative.types.begin(),
+                                       params.speculative.types.end(),
+                                       COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
     const bool spec_dflash2 = std::find(params.speculative.types.begin(),
                                         params.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
@@ -7578,13 +7754,15 @@ common_speculative_init_result::common_speculative_init_result(
             if (const char * k3_env = getenv("GGML_CUDA_K3_RANK"); k3_env && k3_env[0] != '\0') {
                 const int k3_r = atoi(k3_env);
                 if (k3_r >= 0 && k3_r < 3) {
-                    if (spec_mtp && spec_mtp_tp6_enabled()) {
+                    if ((spec_mtp || spec_dspark) && spec_mtp_tp6_enabled()) {
                         // Leave mparams.devices == nullptr so llama_prepare_model_devices() builds
                         // the 6-device K3 SPMD Phantom Meta device sharing the singleton K3 engine.
                         mparams.split_mode = LLAMA_SPLIT_MODE_TENSOR;
-                        LOG_INF("%s: K3 SPMD MTP TP=6 active (rank=%d), split_mode=TENSOR (Phantom Meta)\n",
-                                __func__, k3_r);
-                        apply_mtp_cpu_embd_override();
+                        LOG_INF("%s: K3 SPMD %s TP=6 active (rank=%d), split_mode=TENSOR (Phantom Meta)\n",
+                                __func__, spec_mtp ? "MTP" : "DSpark/DFlash", k3_r);
+                        if (spec_mtp) {
+                            apply_mtp_cpu_embd_override();
+                        }
                     } else {
                         static const int mtp_single_gpu = []() {
                             const char * v = getenv("LLAMA_MTP_SINGLE_GPU");
@@ -8172,6 +8350,25 @@ bool common_speculative_get_mtp_tp6_config(
 
     for (const auto & impl : spec->impls) {
         if (impl->get_mtp_tp6_config(out_dev_h_chain, out_top_k, out_host_embd, out_mtp_3tap, out_tap0, out_tap1)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_get_dspark_tp6_config(
+        const common_speculative * spec,
+        std::vector<int32_t> * out_target_layers,
+        bool * out_use_dev_features,
+        bool * out_causal_attn,
+        bool * out_nextn_masked) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->get_dspark_tp6_config(out_target_layers, out_use_dev_features, out_causal_attn, out_nextn_masked)) {
             return true;
         }
     }

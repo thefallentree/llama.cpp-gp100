@@ -17,7 +17,10 @@
 #include <future>
 #include <map>
 #include <sstream>
+#include <mutex>
 #include <regex>
+#include <sstream>
+#include <thread>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -1896,7 +1899,56 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     ggml_tensor t_meta = *cur;
-    if (flags & TENSOR_ALLOW_RESHAPE) {
+    const auto ds41_q5k_to_q50_mode = []() -> int {
+        static const int v = []() {
+            const char * e = getenv("LLAMA_DS41_Q5K_TO_Q50");
+            return e ? atoi(e) : 0;
+        }();
+        return v;
+    };
+    const auto ds41_fast_f16_mode = []() -> int {
+        static const int v = []() {
+            const char * e = getenv("LLAMA_DS41_FAST_F16");
+            return e ? atoi(e) : 0;
+        }();
+        return v;
+    };
+    bool type_overridden = false;
+    if (!is_lazy && arch_name == "deepseek41") {
+        const std::string tname = tn.str();
+        const bool is_blk = tname.rfind("blk.", 0) == 0;
+        const bool is_routed_exps = tname.find("_exps.") != std::string::npos || tname.find("_exps_cold.") != std::string::npos;
+        const int q5_mode = ds41_q5k_to_q50_mode();
+        const int f16_mode = ds41_fast_f16_mode();
+        ggml_type new_type = t_meta.type;
+        if (q5_mode > 0 && t_meta.type == GGML_TYPE_Q5_K && !is_routed_exps && (t_meta.ne[0] % 256 == 0)) {
+            const bool is_dense_blk = is_blk && (
+                tname.find(".attn_") != std::string::npos ||
+                tname.find(".ffn_gate_shexp.") != std::string::npos ||
+                tname.find(".ffn_up_shexp.") != std::string::npos ||
+                tname.find(".ffn_down_shexp.") != std::string::npos ||
+                tname.find(".engram_kv.") != std::string::npos ||
+                tname.find(".engram_wkv.") != std::string::npos);
+            const bool is_output_w = (q5_mode >= 2) && (tname == "output.weight");
+            if (is_dense_blk || is_output_w) {
+                new_type = GGML_TYPE_Q5_0;
+            }
+        } else if (f16_mode > 0 && is_blk && !is_routed_exps) {
+            if (t_meta.type == GGML_TYPE_BF16 && ggml_n_dims(&t_meta) >= 2 && (t_meta.ne[0] % 8 == 0)) {
+                new_type = GGML_TYPE_F16;
+            } else if (t_meta.type == GGML_TYPE_F32 && (
+                    tname.find(".hc_attn_fn.weight") != std::string::npos ||
+                    tname.find(".hc_ffn_fn.weight") != std::string::npos ||
+                    (f16_mode >= 2 && tname.find(".ffn_gate_inp.weight") != std::string::npos))) {
+                new_type = GGML_TYPE_F16;
+            }
+        }
+        if (new_type != t_meta.type) {
+            t_meta.type = new_type;
+            type_overridden = true;
+        }
+    }
+    if ((flags & TENSOR_ALLOW_RESHAPE) || type_overridden) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
             t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
             if (dim == 0) {
@@ -1909,7 +1961,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    if (!type_overridden) {
+        GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
+    }
 
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
     if (buft == nullptr) {
@@ -2261,6 +2315,12 @@ bool llama_model_loader::load_all_data(
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
+    std::vector<no_init<uint8_t>> slice_read_buf;
+    std::vector<std::pair<size_t, size_t>> slice_order;
+    size_t n_conv_q5 = 0;
+    size_t n_conv_bf16 = 0;
+    size_t n_conv_f32 = 0;
+
     for (struct ggml_tensor * cur : tensors) {
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
@@ -2292,28 +2352,135 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
+        if (cur->type != weight->tensor->type) {
+            const ggml_type src_type  = weight->tensor->type;
+            const ggml_type dst_type  = cur->type;
+            const size_t    src_bytes = ggml_nbytes(weight->tensor);
+            const size_t    dst_bytes = ggml_nbytes(cur);
+            const int64_t   ne0       = cur->ne[0];
+            const int64_t   nrows     = ggml_nrows(cur);
+            const size_t    src_rs    = ggml_row_size(src_type, ne0);
+            const size_t    dst_rs    = ggml_row_size(dst_type, ne0);
+
+            std::vector<no_init<uint8_t>> src_buf;
+            const uint8_t * src_ptr = nullptr;
+            if (!weight->slice_offs.empty()) {
+                GGML_ASSERT(!from_mapping);
+                const size_t n_slices = weight->slice_offs.size();
+                const size_t sbytes   = weight->slice_bytes;
+                GGML_ASSERT(src_bytes == n_slices * sbytes);
+                src_buf.resize(src_bytes);
+                uint8_t * sd = reinterpret_cast<uint8_t *>(src_buf.data());
+                slice_order.resize(n_slices);
+                for (size_t j = 0; j < n_slices; ++j) {
+                    slice_order[j] = { weight->slice_offs[j], j };
+                }
+                std::sort(slice_order.begin(), slice_order.end());
+                const auto & file = files.at(weight->idx);
+                for (const auto & item : slice_order) {
+                    file->seek(item.first, SEEK_SET);
+                    file->read_raw(sd + item.second * sbytes, sbytes);
+                }
+                src_ptr = sd;
+            } else if (from_mapping) {
+                const auto & mapping = mappings.at(weight->idx);
+                src_ptr = (const uint8_t *) mapping->addr() + weight->offs;
+            } else {
+                src_buf.resize(src_bytes);
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(src_buf.data(), src_bytes);
+                src_ptr = reinterpret_cast<const uint8_t *>(src_buf.data());
+            }
+
+            std::vector<no_init<uint8_t>> dst_buf(dst_bytes);
+            if (dst_type == GGML_TYPE_Q5_0) {
+                ggml_quantize_init(GGML_TYPE_Q5_0);
+            }
+            const auto * src_traits = ggml_get_type_traits(src_type);
+            const int n_thr = (nrows >= 64) ? std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency())) : 1;
+            auto convert_range = [&](int64_t r0, int64_t r1) {
+                std::vector<float> fbuf;
+                if (src_type != GGML_TYPE_F32) {
+                    fbuf.resize((size_t) ne0);
+                }
+                for (int64_t r = r0; r < r1; ++r) {
+                    const uint8_t * sr = src_ptr + (size_t) r * src_rs;
+                    uint8_t *       dr = reinterpret_cast<uint8_t *>(dst_buf.data()) + (size_t) r * dst_rs;
+                    if (src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+                        ggml_fp32_to_fp16_row(reinterpret_cast<const float *>(sr), reinterpret_cast<ggml_fp16_t *>(dr), ne0);
+                    } else if (src_type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F16) {
+                        src_traits->to_float(sr, fbuf.data(), ne0);
+                        ggml_fp32_to_fp16_row(fbuf.data(), reinterpret_cast<ggml_fp16_t *>(dr), ne0);
+                    } else if (src_type == GGML_TYPE_Q5_K && dst_type == GGML_TYPE_Q5_0) {
+                        src_traits->to_float(sr, fbuf.data(), ne0);
+                        ggml_quantize_chunk(GGML_TYPE_Q5_0, fbuf.data(), dr, 0, 1, ne0, nullptr);
+                    } else {
+                        GGML_ABORT("unsupported load-time conversion %s -> %s for '%s'",
+                                   ggml_type_name(src_type), ggml_type_name(dst_type), ggml_get_name(cur));
+                    }
+                }
+            };
+            if (n_thr > 1) {
+                std::vector<std::thread> threads;
+                threads.reserve((size_t) n_thr);
+                const int64_t chunk = (nrows + n_thr - 1) / n_thr;
+                for (int t = 0; t < n_thr; ++t) {
+                    const int64_t r0 = (int64_t) t * chunk;
+                    const int64_t r1 = std::min(nrows, r0 + chunk);
+                    if (r0 < r1) {
+                        threads.emplace_back(convert_range, r0, r1);
+                    }
+                }
+                for (auto & th : threads) {
+                    th.join();
+                }
+            } else {
+                convert_range(0, nrows);
+            }
+            if (check_tensors && !ggml_validate_row_data(dst_type, dst_buf.data(), dst_bytes)) {
+                throw std::runtime_error(format("converted tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            ggml_backend_tensor_set(cur, dst_buf.data(), 0, dst_bytes);
+            if (src_type == GGML_TYPE_Q5_K && dst_type == GGML_TYPE_Q5_0) {
+                ++n_conv_q5;
+            } else if (src_type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F16) {
+                ++n_conv_bf16;
+            } else if (src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+                ++n_conv_f32;
+            }
+            size_done += src_bytes;
+            continue;
+        }
+
         if (!weight->slice_offs.empty()) {
-            // gather_axis: the slices of the file in the tensor's order (never mapped: gather_axis refuses mmap)
             GGML_ASSERT(!from_mapping);
-            GGML_ASSERT(n_size == weight->slice_offs.size()*weight->slice_bytes);
+            const size_t n_slices = weight->slice_offs.size();
+            const size_t sbytes   = weight->slice_bytes;
+            GGML_ASSERT(n_size == n_slices * sbytes);
             const auto & file = files.at(weight->idx);
-            const bool  host  = ggml_backend_buffer_is_host(cur->buffer);
-            std::vector<no_init<uint8_t>> read_buf(host ? 0 : n_size);
-            uint8_t * dst = host ? (uint8_t *) cur->data : (uint8_t *) read_buf.data();
-            for (size_t j = 0; j < weight->slice_offs.size(); ++j) {
-                file->seek(weight->slice_offs[j], SEEK_SET);
-                file->read_raw(dst + j*weight->slice_bytes, weight->slice_bytes);
+            const bool host = ggml_backend_buffer_is_host(cur->buffer);
+            if (!host && slice_read_buf.size() < n_size) {
+                slice_read_buf.resize(n_size);
+            }
+            uint8_t * dst = host ? (uint8_t *) cur->data : (uint8_t *) slice_read_buf.data();
+            // Sort reads by ascending file offset so SSD/page-cache reads are strictly sequential.
+            slice_order.resize(n_slices);
+            for (size_t j = 0; j < n_slices; ++j) {
+                slice_order[j] = { weight->slice_offs[j], j };
+            }
+            std::sort(slice_order.begin(), slice_order.end());
+            for (const auto & item : slice_order) {
+                file->seek(item.first, SEEK_SET);
+                file->read_raw(dst + item.second * sbytes, sbytes);
             }
             if (!host) {
-                ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+                ggml_backend_tensor_set(cur, slice_read_buf.data(), 0, n_size);
             }
             if (check_tensors && !ggml_validate_row_data(cur->type, dst, n_size)) {
                 throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
             }
-            size_done += n_size;
-            if (n_size < ggml_nbytes(cur)) {
-                size_done += ggml_nbytes(cur) - n_size;
-            }
+            size_done += ggml_nbytes(cur);
             continue;
         }
 
@@ -2493,11 +2660,36 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+        // drop page cache for eager shards when lazy shards (e.g. 103 GiB Engram) need the host RAM
+        static const bool drop_eager_env = getenv("LLAMA_DROP_EAGER_CACHE") == nullptr ||
+                                           atoi(getenv("LLAMA_DROP_EAGER_CACHE")) != 0;
+        if (drop_eager_env && lazy.any()) {
+            size_t n_dropped = 0;
+            for (uint32_t idx = 0; idx < files.size(); ++idx) {
+                if (!lazy.for_file(idx).empty()) {
+                    continue;
+                }
+                if (use_mmap && idx < mmaps_used.size() && mmaps_used[idx].second != 0) {
+                    continue;
+                }
+                files[idx]->drop_page_cache();
+                ++n_dropped;
+            }
+            if (n_dropped > 0) {
+                LLAMA_LOG_WARN("%s: dropped page cache for %zu eager shard file(s) to keep lazy tables resident\n",
+                               __func__, n_dropped);
+            }
+        }
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
             return progress_callback(1.0f, progress_callback_user_data);
         }
+    }
+
+    if (n_conv_q5 > 0 || n_conv_bf16 > 0 || n_conv_f32 > 0) {
+        LLAMA_LOG_WARN("%s: load-time GPU conversions: Q5_K->Q5_0=%zu, BF16->F16=%zu, F32->F16=%zu\n",
+                       __func__, n_conv_q5, n_conv_bf16, n_conv_f32);
     }
 
     return true;

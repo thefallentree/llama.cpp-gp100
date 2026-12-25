@@ -1,5 +1,4 @@
 // Q2_0 MUL_MAT_ID for prompt batches on sm_60 (GP100).
-#include "common-reduce.cuh"
 //
 // GP100 has no DP4A, so MMQ emulates every 4-way int8 dot product with byte extracts and integer multiplies.
 // HFMA2 does two FP16 MACs per instruction at full rate instead. Here each 64x(16*NJ) tile of one expert is
@@ -11,6 +10,9 @@
 // LOP3 decode produces; the activations are converted to the same order, so the dot product is unchanged.
 
 #include "mmid-f16-sm60.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
 #include "graph.cuh"
 #include "mmq-few.cuh"
 #include "moe-host.cuh"
@@ -1799,7 +1801,7 @@ bool ggml_cuda_mmid_f16_sm60_supported(
         return false;
     }
     if (is_kq && dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        return false; // K-quant GEMM is strictly prefill-only; decode stays on mmvq-kquant-sm60 / mmvq
+        return false; // K-quant GEMM is strictly prefill-only; decode stays on mmvq-f16-sm60 / mmvq
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_PASCAL || cc >= GGML_CUDA_CC_DP4A) {

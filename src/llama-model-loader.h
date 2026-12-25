@@ -56,6 +56,8 @@ struct llama_model_loader {
             }
 
             offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
+            base_offs = offs;
+            base_idx  = 0;
             if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
@@ -250,6 +252,14 @@ struct llama_model_loader {
     const llama_tensor_weight * get_weight(const char * name) const;
 
     const llama_tensor_weight & require_weight(const char * name) const;
+
+    bool resplit(const std::string & first, const std::string & second, int64_t n_first, int axis);
+    bool pad_dim(const std::string & name, int axis, int64_t n_extra);
+    bool split_single(const std::string & first, const std::string & second, int64_t n_first, int axis);
+    bool gather_axis(const std::string & name, int axis, const std::vector<int64_t> & order);
+
+    ggml_context_ptr ctx_synth;
+    std::unordered_map<std::string, size_t> n_bytes_file;
 
     struct ggml_tensor * get_tensor_meta(const char * name) const;
 

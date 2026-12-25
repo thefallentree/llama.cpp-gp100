@@ -1277,6 +1277,53 @@ std::vector<int> cpu_list() {
     if (sched_getaffinity(0, sizeof(set), &set) != 0) {
         return first;
     }
+    int n_aff = 0;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &set)) {
+            ++n_aff;
+        }
+    }
+    // If called from a single-CPU pinned thread (e.g. K3 k3_par on CPU 55), fall back to online/cpuset CPUs
+    // excluding K3 spin cores 25,26,27,53,54,55 when GGML_CUDA_K3_RANK is set.
+    if (n_aff <= 2 && sysconf(_SC_NPROCESSORS_ONLN) >= 8) {
+        const bool k3 = getenv("GGML_CUDA_K3_RANK") != nullptr && getenv("GGML_CUDA_K3_RANK")[0] != '\0';
+        auto parse_ranges = [&](const char * path) -> bool {
+            FILE * f = fopen(path, "r");
+            if (!f) {
+                return false;
+            }
+            char buf[512] = {};
+            const size_t nr = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            if (nr == 0) {
+                return false;
+            }
+            CPU_ZERO(&set);
+            for (const char * p = buf; *p && *p != '\n';) {
+                char * end = nullptr;
+                const long a = strtol(p, &end, 10);
+                if (end == p) {
+                    break;
+                }
+                long b = a;
+                if (*end == '-') {
+                    p = end + 1;
+                    b = strtol(p, &end, 10);
+                }
+                for (long c = a; c <= b && c < CPU_SETSIZE; ++c) {
+                    if (k3 && (c == 25 || c == 26 || c == 27 || c == 53 || c == 54 || c == 55)) {
+                        continue;
+                    }
+                    CPU_SET((int) c, &set);
+                }
+                p = (*end == ',' || *end == ' ') ? end + 1 : end;
+            }
+            return true;
+        };
+        if (!parse_ranges("/sys/fs/cgroup/cpuset.cpus.effective")) {
+            parse_ranges("/sys/devices/system/cpu/online");
+        }
+    }
     std::vector<std::pair<int, int>> seen; // (package, core)
     for (int c = 0; c < CPU_SETSIZE; ++c) {
         if (!CPU_ISSET(c, &set)) {

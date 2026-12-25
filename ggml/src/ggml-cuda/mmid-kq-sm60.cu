@@ -9,10 +9,17 @@
 // weight bytes are read once. One blockIdx.y per (token, expert) slot, as in the Q2_0 mat-vec (mmid-f16-sm60.cu).
 
 #include "mmid-kq-sm60.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 #include "mmid-f16-sm60.cuh"
 #include "mmvq.cuh"
 
 #include "mmid-kq-sm60-math.cuh"
+
+void ggml_cuda_mm_q6k_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * x) {
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, x);
+    GGML_ABORT("ggml_cuda_mm_q6k_vec not ported in ds41-tp6");
+}
 
 #include <atomic>
 

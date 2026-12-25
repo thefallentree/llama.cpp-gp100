@@ -8522,6 +8522,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_RMS_NORM && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            i + 1 < cgraph->n_nodes && ggml_node_has_n_uses(cgraph, i, 1) &&
+            ggml_cuda_dsv4_hc_rms_mm_supported(node, cgraph->nodes[i + 1])) {
+        ggml_cuda_op_dsv4_hc_rms_mm(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;

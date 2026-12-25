@@ -2520,6 +2520,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     set_prec_mm_id(res, w);
 
+    if (exps_cold) {
+        const auto it = exps_cold->find(w);
+        if (it != exps_cold->end()) {
+            ggml_tensor * cold = it->second;
+            const int32_t tag[2] = { (int32_t) LLAMA_EXPS_COLD_MAGIC, (int32_t) cold->ne[2] };
+            memcpy(res->op_params + LLAMA_EXPS_COLD_PARAM, tag, sizeof(tag));
+            memcpy(res->op_params + LLAMA_EXPS_COLD_PARAM + 2, &cold->data, sizeof(void *));
+            if (cold->buffer != nullptr && (ggml_backend_buffer_is_meta(cold->buffer) || !ggml_backend_buffer_is_host(cold->buffer))) {
+                GGML_ASSERT(w_s == nullptr && x_s == nullptr && "exps_cold cannot be combined with scaled MUL_MAT_ID");
+                res->src[LLAMA_EXPS_COLD_SRC] = cold;
+            }
+        }
+    }
+
     if (slots != nullptr && cached) {
         moe_cache->set_matmul_backend(*this, res, w, il);
     }

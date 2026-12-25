@@ -6,8 +6,8 @@ on `half2` pairs (HFMA2) at twice its fp32 rate. This fork serves large mixture-
 cluster of these cards: HFMA2-backed dense/MoE/i-quant kernels, planar weight layouts, fused decode/GDN/DFlash2
 graphs, a host expert tier, and 3-node pipelined prefill + RoCE cache pull.
 
-The branch `sm60` tracks upstream `ggml-org/llama.cpp` ([`cbaade73f`](https://github.com/ggml-org/llama.cpp/commit/cbaade73f)),
-with identical `GGML_TYPE_COUNT` (`44`) to upstream.
+The branch `sm60` tracks upstream `ggml-org/llama.cpp` ([`26d4e0308`](https://github.com/ggml-org/llama.cpp/commit/26d4e0308)),
+with identical `GGML_TYPE_COUNT` (`144`) to upstream.
 
 ## Supported models and measured speeds
 
@@ -15,15 +15,15 @@ Measured on 2x Tesla P100 16 GB per node (CUDA 12.9, driver 580, locked clocks `
 
 | model | setup | decode | prefill |
 |---|---|---|---|
-| **NemoChonk-Nano-95B-A7B** (`nemochonk`, `MXFP4_MOE_NM5` + `mtp-nm7-64k`) | 3-node 6x P100 SPMD `TP=6` (K3 RoCEv2 `:9600`), `400K` context (`q8_0`/`q8_0` KV) | `130.22 tok/s` live 4-domain mean (`147.9/136.9/122.5/113.6 tok/s`; long-ctx `98.4/96.3/96.1 tok/s` at `24K/32K/60K`) | `1,949.0 tok/s` (`pp~16K`) / `1,858.4 tok/s` (`pp~65K`) |
+| **NemoChonk-Nano-95B-A7B** (`nemochonk`, `MXFP4_MOE_NM5` + `mtp-nm7-64k`) | 3-node 6x P100 SPMD `TP=6` (K3 RoCEv2 `:9600`), `400K` context (`q8_0`/`q8_0` KV) | `141.94 tok/s` peak / `138.37 tok/s` live 4-domain mean | `2,241.5 tok/s` (`pp~16K`) / `2,173.7 tok/s` (`pp~60K`) |
 | **Qwen4-35B-A3B** (`qwen4exp`, `UD-Q4_K_XL` + `DFlash2 Q8_0`) | 1 node 2x P100 `-sm tensor -ts 1,1`, `262K` context (`q4_0`/`q4_0` KV), `per_layer_token_embd=CPU` | `85.7 tok/s` `tg128` (`no spec`); `88–154 tok/s` cluster / `166 tok/s` peak math (`DFlash2 Q8_0`, `n_max=7`, `p_cum=0.05`) | `1,437–1,493 tok/s` (1 node); `~3,000 tok/s` HTTP / `3,301 tok/s` peer (3-node 64K RoCE `:9555`) |
-| **DeepSeek-V4.1-Flash** (`deepseek41`, `IQ2_XXS` + Engram `IQ4_NL`) | 1 node 2x P100 `-sm layer -ts 1,1`, `262K` context (`q8_0`/`q8_0` KV), hot/cold host tier | `62 ms/step` median | `113.7 tok/s` (21K cold) |
+| **DeepSeek-V4.1-Flash** (`deepseek41`, `IQ2_XXS` + `DSpark-Q8F16` + Engram `IQ4_NL`) | 3-node 6x P100 SPMD `TP=6` (`262K` `q8_0`/`q8_0` KV, `POOLS=2` 24 physical cores) | `40.83–45.97 tok/s` (`71.5 ms` verify / `78.4 ms` total) | `331.2 tok/s` (`2.5K`) |
 | **GLM-5.3-Flash** (`glm5-next`, `Q2_K_S`) | 1 node 2x P100 `-sm layer`, `64K` context, MTP drafting | `126 ms` / draft round (1K) | `58.5 tok/s` (16K) |
 | **Inkling-2-Mini** (`dspark`, `NVFP4`) | `sm_60` NVFP4 + `DSpark` drafter | `NVFP4` / folded `DSpark` head | `sm_60` MMVQ/MMID |
 
 ## Key features
 
-- **3-node SPMD & K3 RoCEv2 AllReduce** (`k3-ibverbs-host.cpp`, `server-spmd.cpp`). Custom RDMA/ibverbs 3-node `TP=6` AllReduce (`GGML_CUDA_K3_PEERS`), phantom remote-device Meta backend, Cork/Uncork RPC batching, `Q5_0->F16` cache with OOM auto-evict retry, and `mmid-mxfp4-sm60.cu` / `mmvq-f16-sm60.cu` (A16 `Q8_0`/`Q4_0`/`Q5_0`) kernels (`1,167` custom `sm_60` kernels, `SPILLS=0`).
+- **3-node SPMD & K3 RoCEv2 AllReduce** (`k3-ibverbs-host.cpp`, `server-spmd.cpp`). Custom RDMA/ibverbs 3-node `TP=6` AllReduce (`GGML_CUDA_K3_PEERS`, `GGML_CUDA_K3_CTRL_RDMA=1`, `GGML_CUDA_K3_AUTO_IDLE=1` auto-start/stop spinning threads), phantom remote-device Meta backend, Cork/Uncork RPC batching, `Q5_0->F16` cache with OOM auto-evict retry, `FUSED_MMID_IQ_GLU` + `even384` MoE split (`LLAMA_DS41_MOE_EVEN384=1`), sharded `engram_kv`/direct 4-thread dequant pool, and `mmid-mxfp4-sm60.cu` / `mmvq-f16-sm60.cu` (A16 `Q8_0`/`Q4_0`/`Q5_0`) kernels (verified spill-free on `sm_60`).
 - **sm_60 HFMA2 kernels.** Dedicated mat-vec and `MUL_MAT_ID` kernels for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` (`mmvq-kquant-sm60.cu`, `mmid-f16-sm60.cu`), `MXFP4` (`mmid-mxfp4-sm60.cu`), `Q8_0`/`Q4_0`/`Q5_0` A16 (`mmvq-f16-sm60.cu`), K-quant (`Q2_K`/`Q3_K` in `mmid-kq-sm60.cu`), i-quants (`IQ1`/`IQ2`/`IQ3` in `mmid-iq-sm60.cu`), and `NVFP4`, all verified spill-free (`STACK:0`).
 - **Planar fused decode engine** (`fn-engine.cu`, `fn-moe-kq.cu`). In-place planar repacks (`P8` `Q8_0`, `P4` `Q4_0`, `P6` `Q6_K`), fused GDN input/output (`fn_gdn_out`, `GDN_REPLAY_GATHER`), fused hyper-connection mix & `fn_ar_hc` P2P all-reduce epilogue, fused F32 router TopK (`topk-moe.cu`), fused `n=1` K-quant gate+up+SwiGLU & `nsuper == 1` down kernels, and CUDA graph capture/replay (`GGML_CUDA_GRAPHS_PRE_VOLTA=1`).
 - **Drafters & speculation.** `DFlash2` block diffusion drafting (`attn_mix` tap, tensor-parallel `preselect_ids_dflash2` gather, `pos=0` skip, `p_cum` verify-length buckets, SWA-bounded peer tail replay, `fn_dflash2_*` kernels), `MTP` with reduced draft vocab (`tools/mtp_vocab_build.py`), `DSpark`, and async lookahead (`LLAMA_SPEC_AHEAD=1`).

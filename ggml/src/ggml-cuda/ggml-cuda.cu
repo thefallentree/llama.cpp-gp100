@@ -4167,6 +4167,16 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    // Must check LLAMA_GPU_CAUSAL_MASK BEFORE ggml_cuda_in_stage(): when the causal mask hint is active,
+    // llama_kv_cache skips filling the host buffer `data`, so staging `data` would copy uninitialized host memory.
+    if (tensor->type == GGML_TYPE_F16 &&
+            ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            !cuda_ctx->in_gate_pending) {
+        if (ggml_cuda_try_fill_causal_mask_f16(cuda_ctx->device, tensor->data, data, offset, size, cuda_ctx->stream())) {
+            return;
+        }
+    }
+
     // the staging is for the inputs of a graph (a few small copies the window scatters at once); the model
     // loader's staged uploads of weights (1 MB chunks through this call) must go straight to the stream: the
     // loader waits on events it recorded before the stage's flush, then frees the upload backend with the last
@@ -4178,12 +4188,6 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(!cuda_ctx->in_gate_pending && "an input too large to stage while a window waits for its inputs");
     ggml_cuda_in_flush(*cuda_ctx);
     cuda_ctx->in_direct = true;
-    if (tensor->type == GGML_TYPE_F16) {
-        ggml_cuda_set_device(cuda_ctx->device);
-        if (ggml_cuda_try_fill_causal_mask_f16(cuda_ctx->device, tensor->data, data, offset, size, cuda_ctx->stream())) {
-            return;
-        }
-    }
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -8647,8 +8651,10 @@ static bool ggml_backend_cuda_comm_k3_eval_eager_pair_ex(
             eval_pair_raw(&sub0, &sub1);
         }
 
+        static const bool k3_idx_skip_kv_hint = getenv("GGML_CUDA_K3_IDX_SKIP_KV_HINT") != nullptr &&
+                                                atoi(getenv("GGML_CUDA_K3_IDX_SKIP_KV_HINT")) != 0;
         const int32_t kv_hint = ggml_cuda_get_kv_valid_hint();
-        if (kv_hint > 0 && kv_hint <= row_len) {
+        if (k3_idx_skip_kv_hint && kv_hint > 0 && kv_hint <= row_len) {
             // Valid KV fits inside top-k width: all GPUs produce identical iota [0..row_len-1],
             // so skip lightning_indexer and IDX-AG / P2P swap. Still invoke before_ag_cb to
             // finish any overlapped AR from the prior subgraph before tail0/tail1 run.
@@ -8854,7 +8860,10 @@ static bool ggml_backend_cuda_comm_k3_sg_check(
             }
             return false;
         }
-        const size_t elem_sz = (type == GGML_TYPE_F16 || fp16_wire) ? 2u : 4u;
+        const bool force_f32_wire =
+            (t0->op == GGML_OP_MUL_MAT && ggml_prec_get_acc(t0) == GGML_PREC_F32) ||
+            strncmp(t0->name, "dflash2_gather_pairs", 20) == 0;
+        const size_t elem_sz = (type == GGML_TYPE_F16 || (fp16_wire && !force_f32_wire)) ? 2u : 4u;
         if ((size_t) ne * elem_sz > small_max) {
             if (log_sg) {
                 fprintf(stderr, "[K3_SG_DEBUG] n_sg=%zu fail sg=%zu wire_bytes=%zu > small_max=%zu ne=%lld type=%d name=%s\n",
@@ -9667,7 +9676,10 @@ static bool ggml_backend_cuda_comm_tp2_sg_check(
             }
             return false;
         }
-        const size_t elem_sz = (type == GGML_TYPE_F16 || fp16_wire) ? 2u : 4u;
+        const bool force_f32_wire =
+            (t0->op == GGML_OP_MUL_MAT && ggml_prec_get_acc(t0) == GGML_PREC_F32) ||
+            strncmp(t0->name, "dflash2_gather_pairs", 20) == 0;
+        const size_t elem_sz = (type == GGML_TYPE_F16 || (fp16_wire && !force_f32_wire)) ? 2u : 4u;
         if ((size_t) ne * elem_sz > cap_max) {
             if (log_sg) {
                 fprintf(stderr, "[TP2_SG_DEBUG] n_sg=%zu fail sg=%zu wire_bytes=%zu > cap_max=%zu name=%s\n",

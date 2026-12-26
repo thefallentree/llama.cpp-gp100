@@ -163,6 +163,7 @@ static void build_dflash2_selector(
         ggml_tensor * idx_2d      = ggml_add(ctx0, ggml_cast(ctx0, top, GGML_TYPE_F32), off);
         ggml_tensor * pair        = ggml_concat(ctx0, vals_2d, idx_2d, 1);
         ggml_tensor * all         = ggml_mul_mat(ctx0, eye, pair);
+        ggml_prec_set_acc(all, GGML_PREC_F32);
         g.cb(all, "dflash2_gather_pairs", -1);
 
         ggml_tensor * all_vals = ggml_view_2d(ctx0, all, k_tot, n_pred_tokens, all->nb[1], 0);

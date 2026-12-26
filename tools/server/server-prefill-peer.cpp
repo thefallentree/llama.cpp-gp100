@@ -650,7 +650,7 @@ bool prefill_peer_run(const prefill_peer_config & cfg,
         n_ckpt = -1;
     }
 
-    const int64_t width  = llama_model_n_embd_out(llama_get_model(ctx_tgt));
+    const int64_t width  = llama_model_n_embd_nextn(llama_get_model(ctx_tgt));
     const int64_t n_embd = llama_model_n_embd_inp(llama_get_model(ctx_tgt));
 
     static const std::vector<llama_pos> no_pos;
@@ -1025,7 +1025,7 @@ namespace {
 // the state goes straight to the head, the chain passes only a status back
 void serve_one(int fd, llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, prefill_peer_progress * progress = nullptr) {
     const llama_model * model = llama_get_model(ctx_tgt);
-    const int64_t width  = llama_model_n_embd_out(model);
+    const int64_t width  = llama_model_n_embd_nextn(model);
     const int64_t n_embd = llama_model_n_embd_inp(model);
     const llama_seq_id seq_id = 0;
 
@@ -1451,7 +1451,7 @@ void prefill_peer_warmup(llama_context * ctx_tgt, const prefill_peer_config * cf
     const llama_model * model = llama_get_model(ctx_tgt);
     const int n_layer  = llama_model_n_layer(model);
     const int n_ubatch = llama_n_ubatch(ctx_tgt);
-    const int64_t width = llama_model_n_embd_out(model);
+    const int64_t width = llama_model_n_embd_nextn(model);
 
     // LLAMA_PREFILL_PEER_WARM=lo:hi,... or 1 = every layer range this server can serve or send from
     std::vector<std::pair<int, int>> ranges;
@@ -1551,7 +1551,7 @@ void prefill_peer_warmup_dft(llama_context * ctx_dft, const prefill_peer_config 
     const int32_t n_warm = std::max<int32_t>(1, std::min<int32_t>((int32_t) llama_n_ubatch(ctx_dft), (int32_t) llama_n_ctx(ctx_dft)));
 
     common_batch batch(ctx_dft);
-    const size_t n_embd_state = (size_t) std::max<int32_t>(0, llama_model_n_embd_out(model));
+    const size_t n_embd_state = (size_t) std::max<int32_t>(0, llama_model_n_embd_nextn(model));
     std::vector<float> zeros(n_embd_state, 0.0f);
     for (int32_t i = 0; i < n_warm; ++i) {
         const int32_t idx = batch.add(tok, i, 0, false);

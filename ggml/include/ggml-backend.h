@@ -419,10 +419,10 @@ extern "C" {
     // Meta backend
     //
 
-// 16 upstream. ggml_backend_meta_split_state is copied several times per tensor when a graph is allocated: with 16 a
-// new decode graph took 40-60 ms longer.
+// 16 upstream. 8 supports 3-4 node TP=6/TP=8 out of the box while keeping ggml_backend_meta_split_state
+// half the size of upstream 16 (copied several times per tensor during graph allocation).
 #ifndef GGML_BACKEND_META_MAX_DEVICES
-#define GGML_BACKEND_META_MAX_DEVICES 4
+#define GGML_BACKEND_META_MAX_DEVICES 8
 #endif
 
     enum ggml_backend_meta_split_axis {
@@ -498,7 +498,8 @@ extern "C" {
         int n_outputs,
         int k,
         int32_t * out_ids,
-        float * out_vals);
+        float * out_vals,
+        float min_p_floor);
 
     // Asynchronously memset a tensor backed by a meta backend via sub-backend async memset procs.
     // Returns false if unsupported by the backend/buffer or any non-phantom sub-backend.

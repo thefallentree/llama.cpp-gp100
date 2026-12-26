@@ -4139,7 +4139,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void clear_deferred(llama_seq_id seq_id) {
-        if (seq_id >= 0 && seq_id < (llama_seq_id) deferred.size()) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) deferred_proc.size()) {
             deferred_proc[seq_id].active            = false;
             deferred_proc[seq_id].accepted          = false;
             deferred_proc[seq_id].n_committed       = 0;
@@ -4359,9 +4359,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (!this->params.probabilistic && this->params.p_min <= 0.0f) {
                     llama_sampler_chain_add(chain, llama_sampler_init_greedy());
                 } else {
-                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                    llama_sampler_chain_add(chain, llama_sampler_init_top_k(mtp_top_k));
                 }
-                llama_sampler_chain_add(chain, llama_sampler_init_top_k(mtp_top_k));
 
                 if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
                     SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
@@ -4516,6 +4515,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_get_model(ctx_dft),
                 llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))));
         shortlist_remap = !shortlist.empty();
+        if (shortlist_remap && d2t != nullptr) {
+            d2t = nullptr;
+        }
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -4844,7 +4846,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         append_deferred_buf.assign(n_seq, 0);
-        if (!deferred.empty()) {
+        if (!deferred_proc.empty()) {
             auto * mem_dft = llama_get_memory(ctx_dft);
             const int32_t max_defer_accum = std::min<int32_t>(32, std::max<int32_t>(max_verify_tok, (int32_t) llama_n_batch(ctx_dft) - 2));
             to_flush_buf.clear();
@@ -5027,7 +5029,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (int k = 0; k < n_tokens; ++k) {
                 has_embd_rows |= batch_in.tokens[k].id == LLAMA_TOKEN_NULL;
             }
-            defer_now = defer && !chain_heads && !dev_rows && !mtp_tp6 && !mtp_3tap && n_tokens <= n_defer_max && !has_embd_rows;
+            defer_now = !merge_proc && defer && !chain_heads && !dev_rows && !mtp_tp6 && !mtp_3tap && n_tokens <= n_defer_max && !has_embd_rows;
             if (!defer_now) {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     deferred_take(seq_id, std::numeric_limits<llama_pos>::max());
@@ -5496,9 +5498,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            n_drafting++;
-            active_n_max = dp.n_max;
-            drafting[seq_id] = true;
             if (dp.result && dp.result->capacity() < reserve_max) {
                 dp.result->reserve(reserve_max);
             }
@@ -5571,7 +5570,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // If any deferred queue accumulated > 7 accepted tokens across consecutive Tier-1 skips,
         // flush it to ctx_dft first so step0 stays inside LLAMA_GRAPH_SLOT_MAX_TOKENS=8.
-        if (n_need_mtp > 0 && !deferred.empty()) {
+        if (n_need_mtp > 0 && !deferred_proc.empty()) {
             auto * mem_dft = llama_get_memory(ctx_dft);
             const int32_t n_batch_dft = (int32_t) llama_n_batch(ctx_dft);
             to_flush_buf.clear();
@@ -5646,6 +5645,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             n_drafting++;
+            active_n_max = dp.n_max;
             drafting[seq_id] = 1;
 
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
@@ -5677,7 +5677,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             // the catch-up rows of the accepted tokens run in the batch of the first draft step
-            deferred_take(seq_id, dp.pos0);
+            if (!merge_proc) {
+                deferred_take(seq_id, dp.pos0);
+            }
 
             auto & d = deferred_proc[seq_id];
             bool used_deferred = false;
@@ -6047,12 +6049,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                             used_fast_smpl = true;
                         }
                     }
+                    if (!used_fast_smpl) {
+                        static bool logged_fb = false;
+                        if (!logged_fb) {
+                            logged_fb = true;
+                            int32_t bad_j = -1;
+                            float   bad_l = 0.0f;
+                            float   l0 = 0.0f, l1 = 0.0f;
+                            int32_t id0 = -1, id1 = -1;
+                            if (b_logits != nullptr && b_ids != nullptr && b_cnt > 0) {
+                                l0  = b_logits[0];
+                                id0 = (int32_t) b_ids[0];
+                                if (b_cnt > 1) {
+                                    l1  = b_logits[1];
+                                    id1 = (int32_t) b_ids[1];
+                                }
+                                for (uint32_t j = 0; j < b_cnt; ++j) {
+                                    if (!std::isfinite(b_logits[j])) {
+                                        bad_j = (int32_t) j;
+                                        bad_l = b_logits[j];
+                                        break;
+                                    }
+                                }
+                            }
+                            SPC_WRN("MTP fast_step fallback: i_row=%d b_tok=%d has_probs=%d has_logits=%d has_ids=%d b_cnt=%u l0=%.4g l1=%.4g id0=%d id1=%d bad_j=%d bad_l=%.4g\n",
+                                    (int) i_row, (int) b_tok, b_probs != nullptr ? 1 : 0,
+                                    b_logits != nullptr ? 1 : 0, b_ids != nullptr ? 1 : 0, b_cnt,
+                                    l0, l1, id0, id1, bad_j, bad_l);
+                        }
+                    }
                 }
 
                 if (!used_fast_smpl) {
                     if (fast_step) {
                         if (dp.result_q) {
                             spec_retune(smpls, smpls_cfg, model_dft, seq_id, dp.temp, dp.seed, mtp_top_k_val);
+                            smpl = smpls[seq_id].get();
                         } else {
                             common_sampler_reset(smpl);
                         }
@@ -7168,7 +7200,9 @@ static void common_speculative_catchup_thread(common_speculative * spec) {
 
 static void common_speculative_catchup_init(common_speculative * spec, llama_context * ctx_dft) {
     const char * env = getenv("LLAMA_SPEC_CATCHUP_ASYNC");
-    if (ctx_dft == nullptr || (env != nullptr && atoi(env) == 0)) {
+    const bool k3_spmd = getenv("GGML_CUDA_K3_RANK") != nullptr;
+    const bool enabled = env != nullptr ? (atoi(env) != 0) : !k3_spmd;
+    if (ctx_dft == nullptr || !enabled) {
         return;
     }
     for (const auto & impl : spec->impls) {

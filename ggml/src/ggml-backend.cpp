@@ -2503,8 +2503,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // The inputs from the user first: they must be copied immediately, to prevent the user overwriting the data
         // before the copy is done. The backend is synchronized once, the copies are queued on it where it can take
         // them asynchronously, and it is synchronized again after the last one. Doing them before the inputs that
-        // other backends compute also keeps these synchronizations from waiting for those backends.
-        {
+        // Doing them before the inputs that other backends compute also keeps these synchronizations from waiting for those backends.
+        // Skip on Meta backends (both RPC cork and K3 SPMD TP=6): they route through ggml_backend_sched_copy_input.
+        const bool batch_fast_in = !ggml_backend_is_meta(split_backend);
+        if (batch_fast_in) {
             bool synced  = false;
             bool pending = false;
             for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2556,8 +2558,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
-            if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && !ggml_backend_sched_input_from_host(split_backend, input, input_cpy) &&
-                    !ggml_backend_sched_is_host_weight(input) && (sched_copy_unread || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))) {
+            const bool handled_in_batch = batch_fast_in && ((input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_input_from_host(split_backend, input, input_cpy));
+            const bool req_copy = (batch_fast_in && sched_copy_unread) || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]);
+            if (!handled_in_batch && !ggml_backend_sched_is_host_weight(input) && req_copy) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id, &split_synced);
             }
         }
@@ -2583,7 +2586,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!(input->flags & GGML_TENSOR_FLAG_INPUT) && ggml_backend_sched_is_host_weight(input) && (sched_copy_unread || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]))) {
+            const bool handled_in_batch = batch_fast_in && (input->flags & GGML_TENSOR_FLAG_INPUT);
+            const bool req_copy = (batch_fast_in && sched_copy_unread) || ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]);
+            if (!handled_in_batch && ggml_backend_sched_is_host_weight(input) && req_copy) {
                 ggml_backend_sched_copy_input(sched, split, input_id, &split_synced);
             }
         }

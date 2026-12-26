@@ -493,14 +493,14 @@ gated_delta_net_cuda(const T *     q,
     // the folded GET_ROWS node's dst (node-preserving).  Each element is read once and written
     // once by its owning thread, so input and output may share an address.
     if (s_rows != nullptr) {
-        const float * src = s_base + (int64_t) s_rows[sequence] * s_row_stride + h_idx * S_v * S_v + col * S_v;
+        const float * src = s_base + (int64_t) s_rows[sequence] * s_row_stride + h_idx * S_k * S_v + col * S_k;
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i = r * lanes_per_col + lane_in_col;
             s_shard[r]  = src[i];
         }
         if (s_gather_dst != nullptr) {
-            float * gd = s_gather_dst + state_in_offset + col * S_v;
+            float * gd = s_gather_dst + state_in_offset + col * S_k;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * lanes_per_col + lane_in_col;
@@ -1001,8 +1001,6 @@ gated_delta_net_cuda(const T *     q,
         }
     }
 
-    for (int t = 0; t < n_tokens; t++) {
-
     if constexpr (R3 && !KDA && !keep_rs_t && !prologue) {
         for (int t = 0; t < n_tokens; t += 3) {
 #pragma unroll
@@ -1264,7 +1262,6 @@ gated_delta_net_cuda(const T *     q,
                 }
             }
         }
-    }
 
     if constexpr (HAS_POST && S_k == 128 && S_v == 64 && ggml_cuda_get_physical_warp_size() == 32) {
         gdn_post_finish<POST_OUT_MODE>(post, a16_out, fn_out, (int) h_idx, (int) sequence, (int) H, (int) (n_tokens / post.r), lane_in_col);
@@ -4107,7 +4104,7 @@ static void launch_gated_delta_net(
     const bool use_cpw1 = !KDA && !keep_rs_t && S_k == 128 && S_v == 64 && H <= 6 &&
                           GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_DP4A;
     int cols_per_warp = use_cpw1 ? 1 : gdn_cols_per_warp;
-    if (!use_cpw1 && S_v == 128) {
+    if (!use_cpw1 && !KDA && !keep_rs_t && std::is_same_v<T, float> && S_v == 128) {
         if (cols_env == 1 || cols_env == 2 || cols_env == 4) {
             cols_per_warp = cols_env;
         } else if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA && n_tokens <= 8) {
@@ -4181,11 +4178,33 @@ static void launch_gated_delta_net(
                     beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
                 break;
             case 128:
-                ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, KDA, keep_rs_t, replay>, launch_params,
-                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
-                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
-                    beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
+                if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
+                    if (cols_per_warp == 1) {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, 1>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
+                            beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
+                    } else if (cols_per_warp == 2) {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, 2>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
+                            beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
+                    } else {
+                        ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, false, false, replay, gdn_cols_per_warp>, launch_params,
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                            n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                            sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
+                            beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
+                    }
+                } else {
+                    ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, 128, KDA, keep_rs_t, replay>, launch_params,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
+                        n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, post_val, a16_out,
+                        beta_pre_d, beta_sig_d, s_base_d, s_rows_d, s_row_stride, s_gather_dst_d, fn_out);
+                }
                 break;
             default:
                 GGML_ABORT("unsupported square gated_delta_net S_v=%lld", (long long) S_v);
@@ -4559,7 +4578,8 @@ static void ggml_cuda_op_gated_delta_net_t(
 
     if constexpr (std::is_same_v<T, float>) {
         const int chunk_c = ggml_cuda_gdn_chunk_c();
-        if (!kda && !keep_rs && !pro && !use_fused_post && S_k == GDN_CHUNK_SK && (S_v == 64 || S_v == 128) &&
+        if (!kda && !keep_rs && !pro && !use_fused_post && !fuse_beta_sigmoid && gather == nullptr &&
+                S_k == GDN_CHUNK_SK && (S_v == 64 || S_v == 128) &&
                 n_tokens >= chunk_c && (n_seqs == 1 || n_tokens % chunk_c == 0) &&
                 (!src_pend || !rep.keep) &&
                 ggml_cuda_gdn_chunk_sm60_enabled()) {

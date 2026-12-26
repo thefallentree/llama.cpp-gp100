@@ -1055,7 +1055,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     }
 
     const int block_size = 256;
-    if (n_tokens <= 65535) {
+    if (!affine && n_tokens <= 65535) {
         const dim3 block_dims(block_size, 1, 1);
         const dim3 grid_dims((n_embd + block_size - 1) / block_size, n_tokens, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());

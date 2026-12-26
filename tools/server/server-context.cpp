@@ -5789,6 +5789,7 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         common_speculative_catchup_join(spec.get());
+                                        spmd_leader_ckpt_load(&(*it), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                                         if (!it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                             !it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                             if (it->id_task != -1) {

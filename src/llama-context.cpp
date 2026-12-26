@@ -1966,10 +1966,9 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
-    if (!sched || !sync_pending) {
+    if (!sched) {
         return;
     }
-    sync_pending = false;
 
     static const bool sync_elide = []() {
         const char * env = getenv("LLAMA_CTX_SYNC_ELIDE");
@@ -2990,7 +2989,7 @@ void llama_context::set_hc_input(const float * data, llama_pos pos0, int64_t n_r
     }
     const int64_t width = model.arch == LLM_ARCH_NEMOCHONK
         ? (int64_t) model.hparams.dsv4_hc_mult * model.hparams.n_embd
-        : (int64_t) model.hparams.n_embd_out();
+        : (int64_t) model.hparams.n_embd_nextn();
     hc_in.width  = width;
     hc_in.pos0   = pos0;
     hc_in.n_rows = n_rows;
@@ -3044,6 +3043,8 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
+
+    gf_params_scratch_dirty = true;
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
@@ -4030,6 +4031,7 @@ int llama_context::decode_commit(const llama_token * tokens, size_t n_tokens) {
             LLAMA_LOG_WARN("%s: the token input %s is not an input of the computed graph\n", __func__, t->name);
         }
     }
+    is_synced = false;
     ggml_backend_sched_fire(pending.sch);
     FN_PROF_ADD("decode.commit", t_c0);
 
@@ -4733,7 +4735,8 @@ void llama_context::decode_extract(const llm_graph_result * res, const llama_uba
                 int32_t * dst_ids  = (row_stride == k_use) ? ids_base  : (tmp_ids.resize((size_t) n_outputs * k_use),  tmp_ids.data());
                 float *   dst_vals = (row_stride == k_use) ? vals_base : (tmp_vals.resize((size_t) n_outputs * k_use), tmp_vals.data());
 
-                bool got_topk = ggml_backend_meta_get_logits_topk(backend_logits, t_logits, n_outputs, k_use, dst_ids, dst_vals);
+                bool got_topk = ggml_backend_meta_get_logits_topk(backend_logits, t_logits, n_outputs, k_use, dst_ids, dst_vals, tp_topk.min_p_floor);
+                const bool from_meta = got_topk;
                 if (!got_topk && t_logits->type == GGML_TYPE_F32 &&
                         t_logits->ne[0] >= k_use && t_logits->ne[1] >= (int64_t) n_outputs &&
                         t_logits->ne[2] == 1 && t_logits->ne[3] == 1) {
@@ -4767,7 +4770,7 @@ void llama_context::decode_extract(const llm_graph_result * res, const llama_uba
                 }
                 if (got_topk) {
                     bool all_ok = true;
-                    if (tp_topk.min_p_floor > 0.0f && k_use < (int32_t) n_vocab) {
+                    if (!from_meta && tp_topk.min_p_floor > 0.0f && k_use < (int32_t) n_vocab) {
                         const float log_min_p = logf(tp_topk.min_p_floor);
                         for (uint32_t r = 0; r < n_outputs; ++r) {
                             const float * rv = dst_vals + (size_t) r * k_use;
@@ -5750,14 +5753,16 @@ llm_graph_params & llama_context::graph_params_reuse(
         gp.cross       = &cross;
         gp.hc_in       = &hc_in;
         gp.w_scales    = &model.w_scales;
-        gp.samplers    = sampling.samplers;
-        gp.cb          = nullptr;
+        gp.samplers     = sampling.samplers;
+        gp.sampler_keys = sampling.sampler_keys;
+        gp.cb           = nullptr;
         gf_params_scratch_dirty = false;
     }
     gp.cparams.embeddings              = cparams.embeddings;
     gp.cparams.embeddings_nextn        = cparams.embeddings_nextn;
     gp.cparams.embeddings_nextn_masked = cparams.embeddings_nextn_masked;
     gp.cparams.embeddings_nextn_dev    = cparams.embeddings_nextn_dev;
+    gp.cparams.embeddings_layer_inp_source = cparams.embeddings_layer_inp_source;
     gp.cparams.causal_attn             = cparams.causal_attn;
     gp.cparams.nextn_layer_offset      = cparams.nextn_layer_offset;
     gp.cparams.layer_begin             = cparams.layer_begin;
@@ -5775,6 +5780,18 @@ llm_graph_params & llama_context::graph_params_reuse(
     gp.h_nextn_src   = supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
     gp.n_outputs     = n_outputs;
     gp.res           = nullptr;
+    gp.chain.in       = draft_chain.cur_in;
+    gp.chain.out      = draft_chain.cur_out;
+    gp.chain.tok_in   = draft_chain.tok[draft_chain.cur_in_idx];
+    gp.chain.h_in     = draft_chain.h[draft_chain.cur_in_idx];
+    gp.chain.tok_out  = draft_chain.tok[draft_chain.cur_out_idx];
+    gp.chain.h_out    = draft_chain.h[draft_chain.cur_out_idx];
+    gp.chain.tok_embd = draft_chain.tok_embd;
+    gp.chain.eye      = draft_chain.eye;
+    gp.chain.off      = draft_chain.off;
+    gp.dflash2_gather.eye = dflash2_gather.eye;
+    gp.dflash2_gather.off = dflash2_gather.off;
+    gp.prompt_skip    = prompt_skip_for(ubatch, n_outputs, gtype);
     return gp;
 }
 

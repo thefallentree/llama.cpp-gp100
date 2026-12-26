@@ -1760,6 +1760,7 @@ struct llama_model_dflash : public llama_model_base {
     enum backbone_type {
         BACKBONE_BASE,
         BACKBONE_DSV4,
+        BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
     };
 

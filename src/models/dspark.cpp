@@ -41,6 +41,11 @@ void llama_model_dflash::load_hparams_dsv4(llama_model_loader & ml) {
     }
 
     GGML_ASSERT(hparams.n_swa > 0);
+    if (hparams.dflash_dsv41) {
+        // DeepSeek-V4.1 DSpark: block queries see the main-KV ring plus the block via the mask row of the
+        // first query, so that row's SWA window must reach window_size positions before the anchor
+        hparams.n_swa += 1;
+    }
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     hparams.set_swa_pattern(0);
     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {

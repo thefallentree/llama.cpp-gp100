@@ -1489,10 +1489,14 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
 
     auto handle_generic = [&](const std::array<meta_ss_holder, GGML_MAX_SRC> & src_ss, bool scalar_only) -> meta_ss_holder {
         meta_ss_holder ret = make_ss(GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+        bool has_valid_src = false;
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+            if (tensor->src[i] == nullptr || tensor->src[i] == tensor ||
+                    ggml_nelements(tensor->src[i]) == 0 ||
+                    src_ss[i].c.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
                 continue;
             }
+            has_valid_src = true;
             // The first valid source sets the split state from the UNKNOWN default:
             if (ret.c.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
                 ret = clone_ss(src_ss[i]);
@@ -1503,6 +1507,11 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
                 ret = make_ss(GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
                 break;
             }
+        }
+        if (!has_valid_src) {
+            // No usable sources (all empty / dummy). Backend sampling pads a
+            // row onto 0-output logits; inherit mirrored so alloc can proceed.
+            return make_ss(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
         if (scalar_only && ret.c.axis >= 0 && ret.c.axis < GGML_MAX_DIMS) {
             ret = make_ss(GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
@@ -1525,7 +1534,55 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
 
     // Some ops process data on a per-row bases:
     auto handle_per_row = [&](const std::array<meta_ss_holder, GGML_MAX_SRC> & src_ss) -> meta_ss_holder {
-        GGML_ASSERT(src_ss[0].c.axis != GGML_BACKEND_SPLIT_AXIS_0);
+        // An I64 ARGMAX over a vocab-sharded row is a packed max/location: every
+        // non-empty shard yields one complete candidate per row and the readback
+        // merges them by score and global column, so the result is mirrored.
+        if (tensor->op == GGML_OP_ARGMAX && tensor->type == GGML_TYPE_I64 &&
+                (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0 ||
+                 (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->src[0] != nullptr &&
+                  tensor->src[0]->ne[1] == 1))) {
+            return make_ss(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        // A TOP_K over a vocab-sharded row: every shard keeps its own top-k (its share of the k requested, the
+        // shards being equal) and the result is their lists one after the other, split on axis 0; the indices
+        // are local to the shard until the readback adds the shards' offsets (ggml_backend_meta_get_tensor_async).
+        if (tensor->op == GGML_OP_TOP_K && strncmp(tensor->name, "preselect_ids", 13) == 0 &&
+                src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].c.n_segments == 1) {
+            const size_t n_bufs_local = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+            size_t n_shards = 0;
+            for (size_t j = 0; j < n_bufs_local; j++) {
+                n_shards += src_ss[0].ne0(j) > 0 ? 1 : 0;
+            }
+            if (n_shards > 1) {
+                GGML_ASSERT(tensor->ne[0] % (int64_t) n_shards == 0 &&
+                            "the top-k over a sharded row: k must be a multiple of the shard count");
+                for (size_t j = 0; j < n_bufs_local; j++) {
+                    GGML_ASSERT((src_ss[0].ne0(j) == 0 || src_ss[0].ne0(j) == tensor->src[0]->ne[0] / (int64_t) n_shards) &&
+                                "the top-k over a sharded row: the shards must be equal");
+                }
+                return clone_ss(src_ss[0]);
+            }
+        }
+
+        // A per-row op is still well defined under a nominal axis-0 split when
+        // the whole row lives on backend 0 and every other shard is empty.
+        if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            const size_t n_bufs_local = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
+            bool only_backend_0 = src_ss[0].ne0(0) > 0;
+            const auto * fp = src_ss[0].full_ptr();
+            for (size_t s = 0; s < src_ss[0].c.n_segments; ++s) {
+                for (size_t j = 1; j < n_bufs_local; ++j) {
+                    const int64_t ne_sj = (s == 0) ? src_ss[0].ne0(j) : fp->ne[s*n_bufs_local + j];
+                    only_backend_0 &= (ne_sj == 0);
+                }
+            }
+            if (only_backend_0) {
+                return clone_ss(src_ss[0]);
+            }
+            GGML_ABORT("%s: per-row op %s (%s) cannot consume a src split on axis 0 (n_bufs=%zu, segments=%zu)\n",
+                       __func__, ggml_op_name(tensor->op), tensor->name, n_bufs_local, (size_t) src_ss[0].c.n_segments);
+        }
         return clone_ss(src_ss[0]);
     };
 
@@ -1671,6 +1728,9 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
             case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
                 return clone_ss(src_ss[0]);
             }
+            case GGML_BACKEND_SPLIT_AXIS_UNKNOWN: {
+                return make_ss(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
             default: {
                 GGML_ABORT("fatal error");
             }
@@ -1685,6 +1745,9 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
     };
 
     auto handle_view = [&](const std::array<meta_ss_holder, GGML_MAX_SRC> & src_ss) -> meta_ss_holder {
+        if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            return make_ss(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
         const int axis = src_ss[0].c.axis;
         {
             // Keep the split axis when strides match; reshape is ambiguous across singleton dimensions.
@@ -1798,6 +1861,11 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
         if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].c.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return clone_ss(src_ss[0]);
         }
+        if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].c.axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                tensor->src[1]->op == GGML_OP_TOP_K && strncmp(tensor->src[1]->name, "preselect_ids", 13) == 0 &&
+                tensor->ne[0] == tensor->src[0]->ne[0]) {
+            return make_ss(GGML_BACKEND_SPLIT_AXIS_1);
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -1824,6 +1892,12 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
                 out.c.ne[j] = 512;
             }
             return out;
+        }
+        // Backend sampling pads a dummy row onto logits so the graph stays
+        // static when a sampler is inactive. That source can be empty (0
+        // output rows) and therefore UNKNOWN; the dummy dest is mirrored.
+        if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            return make_ss(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
         if (src_ss[0].c.axis >= 0 && src_ss[0].c.axis < GGML_MAX_DIMS) {
             GGML_ASSERT(tensor->op_params[2*src_ss[0].c.axis + 0] == 0);
@@ -1996,7 +2070,8 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
 
         std::array<meta_ss_holder, GGML_MAX_SRC> src_ss;
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+            if (tensor->src[i] == nullptr || tensor->src[i] == tensor ||
+                    ggml_nelements(tensor->src[i]) == 0) {
                 src_ss[i] = make_ss(GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
                 continue;
             }
@@ -2084,7 +2159,8 @@ static meta_ss_holder ggml_backend_meta_get_split_state_h(
                 split_state = handle_per_row(src_ss);
             } break;
             case GGML_OP_ARGMAX: {
-                if (src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                if (tensor->type == GGML_TYPE_I32 &&
+                        src_ss[0].c.axis == GGML_BACKEND_SPLIT_AXIS_0 &&
                         src_ss[0].c.n_segments == 1 && src_ss[0].c.nr0 == 1 &&
                         tensor->src[0]->type == GGML_TYPE_F32 &&
                         tensor->src[0]->ne[2] == 1 && tensor->src[0]->ne[3] == 1) {
@@ -3507,6 +3583,28 @@ struct ggml_backend_meta_context {
     std::vector<ggml_backend_rpc_cork_t> uncork_fns;
     uint64_t                             ar_stats_calls = 0;
 
+    // The readback of a vocabulary-sharded ARGMAX (ggml_backend_meta_get_tensor_async): the shards' packed keys go
+    // asynchronously to pinned memory and are reduced to token ids when the backend is synchronized.
+    struct argmax_readback {
+        int32_t *            ids;
+        size_t               n_rows;
+        size_t               off;   // of the keys in argmax_scratch, n_backends*n_rows of them
+        std::vector<int64_t> ne;    // the shards' widths (0 = no shard on that backend)
+    };
+    std::vector<argmax_readback> argmax_pending;
+    ggml_backend_buffer_t        argmax_scratch      = nullptr; // pinned
+    size_t                       argmax_scratch_size = 0;
+    size_t                       argmax_scratch_used = 0;
+
+    // The readback of a per-shard TOP_K over a sharded row: the shards' indices are local, the shard's column
+    // offset is added once the data is in (at the synchronize).
+    struct topk_readback {
+        int32_t *            ids;
+        std::vector<int64_t> n;      // per shard: entries
+        std::vector<int64_t> offset; // per shard: the first column of the shard in the row
+    };
+    std::vector<topk_readback> topk_pending;
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const char * env_cache = getenv("GGML_META_GRAPH_CACHE");
         graph_cache_enabled = (env_cache == nullptr) || (atoi(env_cache) != 0);
@@ -3616,6 +3714,10 @@ struct ggml_backend_meta_context {
             GGML_ASSERT(comm_free != nullptr);
             comm_free(comm_ctx);
         }
+        if (argmax_scratch != nullptr) {
+            ggml_backend_buffer_free(argmax_scratch);
+            argmax_scratch = nullptr;
+        }
         for (auto & bc : backend_configs) {
             ggml_backend_free(bc.backend);
         }
@@ -3686,11 +3788,18 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
                 }
             }
         } break;
+        case GGML_BACKEND_SPLIT_AXIS_PARTIAL: {
+            ggml_backend_synchronize(backend);
+            ggml_backend_meta_buffer_set_tensor(tensor->buffer, tensor, data, offset, size);
+        } break;
         default: {
-            GGML_ABORT("fatal error");
+            GGML_ABORT("ggml_backend_meta_set_tensor_async: unsupported split axis %d (%s) for tensor %s",
+                (int) split_state.axis, ggml_backend_meta_split_axis_name(split_state.axis), tensor->name);
         }
     }
 }
+
+static void ggml_backend_meta_synchronize(ggml_backend_t backend);
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
@@ -3699,6 +3808,87 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(split_state.n_segments == 1);
     GGML_ASSERT(split_state.nr[0]      == 1);
+
+    // Packed max/location ARGMAX over a vocabulary sharded on axis 0 (or axis 1 when ne[1] == 1):
+    // read the per-shard I64 keys and reduce them on synchronize.
+    if (tensor->op == GGML_OP_ARGMAX && tensor->type == GGML_TYPE_I64 &&
+            tensor->src[0] != nullptr && ggml_backend_buffer_is_meta(tensor->src[0]->buffer)) {
+        const ggml_backend_meta_split_state src_ss =
+            ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ false);
+        if (src_ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ||
+                (src_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->src[0]->ne[1] == 1)) {
+            GGML_ASSERT(src_ss.n_segments == 1 && src_ss.nr[0] == 1);
+
+            const size_t n_rows = ggml_nelements(tensor);
+            GGML_ASSERT(size == n_rows*sizeof(int32_t));
+
+            ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+            const size_t need = n_backends*n_rows*sizeof(uint64_t);
+            if (backend_ctx->argmax_scratch == nullptr || backend_ctx->argmax_scratch_used + need > backend_ctx->argmax_scratch_size) {
+                if (!backend_ctx->argmax_pending.empty()) {
+                    ggml_backend_meta_synchronize(backend);
+                }
+                if (backend_ctx->argmax_scratch == nullptr || need > backend_ctx->argmax_scratch_size) {
+                    if (backend_ctx->argmax_scratch != nullptr) {
+                        ggml_backend_buffer_free(backend_ctx->argmax_scratch);
+                    }
+                    ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
+                    ggml_backend_buffer_type_t buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                    if (buft == nullptr) {
+                        buft = ggml_backend_cpu_buffer_type();
+                    }
+                    backend_ctx->argmax_scratch_size = std::max<size_t>(need, 64*1024);
+                    backend_ctx->argmax_scratch      = ggml_backend_buft_alloc_buffer(buft, backend_ctx->argmax_scratch_size);
+                    GGML_ASSERT(backend_ctx->argmax_scratch != nullptr);
+                }
+                backend_ctx->argmax_scratch_used = 0;
+            }
+            ggml_backend_meta_context::argmax_readback rb;
+            rb.ids    = (int32_t *) data;
+            rb.n_rows = n_rows;
+            rb.off    = backend_ctx->argmax_scratch_used;
+            rb.ne.assign(src_ss.ne, src_ss.ne + n_backends);
+            backend_ctx->argmax_scratch_used += need;
+            uint64_t * keys = (uint64_t *) ((char *) ggml_backend_buffer_get_base(backend_ctx->argmax_scratch) + rb.off);
+            for (size_t j = 0; j < n_backends; ++j) {
+                if (src_ss.ne[j] == 0) {
+                    continue;
+                }
+                ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+                const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                if (ggml_backend_buffer_is_phantom(simple_tensor->buffer)) {
+                    rb.ne[j] = 0;
+                    continue;
+                }
+                ggml_backend_tensor_get_async(simple_backend, simple_tensor, keys + j*n_rows, 0, n_rows*sizeof(uint64_t));
+            }
+            backend_ctx->argmax_pending.push_back(std::move(rb));
+            return;
+        }
+    }
+
+    // A per-shard TOP_K (handle_per_row): the indices of every shard are local to it, fixed up once they are in.
+    if (tensor->op == GGML_OP_TOP_K && tensor->type == GGML_TYPE_I32 && strncmp(tensor->name, "preselect_ids", 13) == 0 &&
+            split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+            tensor->src[0] != nullptr && ggml_backend_buffer_is_meta(tensor->src[0]->buffer) && ggml_nelements(tensor) == tensor->ne[0]) {
+        const ggml_backend_meta_split_state src_ss = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ false);
+        size_t n_shards = 0;
+        for (size_t j = 0; j < n_backends; ++j) {
+            n_shards += src_ss.ne[j] > 0 ? 1 : 0;
+        }
+        if (src_ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && n_shards > 1) {
+            ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+            ggml_backend_meta_context::topk_readback rb;
+            rb.ids = (int32_t *) data;
+            int64_t col = 0;
+            for (size_t j = 0; j < n_backends; ++j) {
+                rb.n.push_back(split_state.ne[j]);
+                rb.offset.push_back(col);
+                col += src_ss.ne[j];
+            }
+            backend_ctx->topk_pending.push_back(std::move(rb));
+        }
+    }
 
     switch (split_state.axis) {
         case GGML_BACKEND_SPLIT_AXIS_0:
@@ -3812,9 +4002,49 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
 
 static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
     }
+    // The sharded ARGMAX readbacks are in: reduce them.
+    for (const auto & rb : backend_ctx->argmax_pending) {
+        const uint64_t * keys = (const uint64_t *) ((const char *) ggml_backend_buffer_get_base(backend_ctx->argmax_scratch) + rb.off);
+        for (size_t row = 0; row < rb.n_rows; ++row) {
+            uint32_t best_score = 0;
+            uint32_t best_id    = UINT32_MAX;
+            uint32_t col_offset = 0;
+            for (size_t j = 0; j < n_backends; ++j) {
+                if (rb.ne[j] == 0) {
+                    continue;
+                }
+                const uint64_t key      = keys[j*rb.n_rows + row];
+                const uint32_t score    = uint32_t(key >> 32);
+                const uint32_t local_id = ~uint32_t(key);
+                GGML_ASSERT(local_id < (uint32_t) rb.ne[j]);
+                const uint32_t global_id = col_offset + local_id;
+                if (score > best_score || (score == best_score && global_id < best_id)) {
+                    best_score = score;
+                    best_id    = global_id;
+                }
+                col_offset += (uint32_t) rb.ne[j];
+            }
+            GGML_ASSERT(best_id != UINT32_MAX);
+            rb.ids[row] = (int32_t) best_id;
+        }
+    }
+    backend_ctx->argmax_pending.clear();
+    backend_ctx->argmax_scratch_used = 0;
+    // The per-shard top-k lists are in: their indices become columns of the row.
+    for (const auto & rb : backend_ctx->topk_pending) {
+        int64_t pos = 0;
+        for (size_t j = 0; j < rb.n.size(); ++j) {
+            for (int64_t i = 0; i < rb.n[j]; ++i) {
+                rb.ids[pos + i] += (int32_t) rb.offset[j];
+            }
+            pos += rb.n[j];
+        }
+    }
+    backend_ctx->topk_pending.clear();
 }
 
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
@@ -4400,6 +4630,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     continue;
                 }
                 const bool is_dist_argmax = (node->op == GGML_OP_ARGMAX &&
+                        node->type == GGML_TYPE_I32 &&
                         node->src[0] != nullptr &&
                         ggml_backend_meta_get_split_state(node->src[0], /*assume_sync =*/ false).axis == GGML_BACKEND_SPLIT_AXIS_0);
                 if (is_dist_argmax) {
@@ -5014,7 +5245,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         const int n_rows = (int) src->ne[1];
         std::vector<int32_t> ids((size_t) n_rows, 0);
         std::vector<float>   vals((size_t) n_rows, 0.0f);
-        if (!ggml_backend_meta_get_logits_topk(backend, src, n_rows, 1, ids.data(), vals.data())) {
+        if (!ggml_backend_meta_get_logits_topk(backend, src, n_rows, 1, ids.data(), vals.data(), 0.0f)) {
             GGML_LOG_ERROR("[META_DIST_ARGMAX] get_logits_topk failed for %s (n_rows=%d)\n", am->name, n_rows);
             return false;
         }
@@ -5606,7 +5837,8 @@ bool ggml_backend_meta_get_logits_topk(
         int n_outputs,
         int k,
         int32_t * out_ids,
-        float * out_vals) {
+        float * out_vals,
+        float min_p_floor) {
     if (!ggml_backend_is_meta(backend) || tensor == nullptr || tensor->buffer == nullptr ||
         !ggml_backend_buffer_is_meta(tensor->buffer) || out_ids == nullptr || out_vals == nullptr) {
         return false;
@@ -5791,12 +6023,37 @@ bool ggml_backend_meta_get_logits_topk(
                 out_ids, out_vals, global_nan.data())) {
             return false;
         }
-        for (int32_t nf : global_nan) {
-            if (nf != 0) {
+        uint8_t ok_flag = 1;
+        if (backend_ctx->k3_rank == 0) {
+            for (int32_t nf : global_nan) {
+                if (nf != 0) {
+                    static int n_nan_warn = 0;
+                    if (n_nan_warn < 8 || (n_nan_warn % 64) == 0) {
+                        GGML_LOG_WARN("[META_K3_TOPK] NaN detected in logits top-k (n_outputs=%d, k=%d, count=%d)\n",
+                                      n_outputs, k, n_nan_warn + 1);
+                    }
+                    ++n_nan_warn;
+                    ok_flag = 0;
+                    break;
+                }
+            }
+            if (ok_flag != 0 && min_p_floor > 0.0f && k < tensor->ne[0]) {
+                const float log_min_p = logf(min_p_floor);
+                for (int r = 0; r < n_outputs; ++r) {
+                    const float * rv = out_vals + (size_t) r * k;
+                    if (!std::isfinite(rv[0]) || rv[k - 1] >= rv[0] + log_min_p) {
+                        ok_flag = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        if (backend_ctx->k3_broadcast_bytes_fn != nullptr) {
+            if (!backend_ctx->k3_broadcast_bytes_fn(backend_ctx->comm_ctx, &ok_flag, 1, 0)) {
                 return false;
             }
         }
-        return true;
+        return ok_flag != 0;
     }
 
     for (int32_t nf : shard_nan) {
@@ -5828,6 +6085,16 @@ bool ggml_backend_meta_get_logits_topk(
         for (int c = 0; c < k; ++c) {
             dst_ids[c]  = cands[c].id;
             dst_vals[c] = cands[c].val;
+        }
+    }
+
+    if (min_p_floor > 0.0f && k < tensor->ne[0]) {
+        const float log_min_p = logf(min_p_floor);
+        for (int r = 0; r < n_outputs; ++r) {
+            const float * rv = out_vals + (size_t) r * k;
+            if (!std::isfinite(rv[0]) || rv[k - 1] >= rv[0] + log_min_p) {
+                return false;
+            }
         }
     }
 

@@ -2309,7 +2309,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             causal_attn = swa_type != LLAMA_SWA_TYPE_NONE;
         }
 
-        const bool is_non_swa = (n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE);
+        const bool is_non_swa    = (n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE);
+        const bool kv_hint_owner = (hparams.indexer_n_head > 0 && layers.size() > 1);
         const bool is_2d      = ubatch->is_pos_2d();
         const bool alibi      = hparams.use_alibi;
         const bool cand_causal =
@@ -2372,10 +2373,16 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             }
 
             if (contig_ok) {
-                llama_set_kv_valid_hint((int32_t) n_kv_used);
+                if (kv_hint_owner) {
+                    llama_set_kv_valid_hint((int32_t) n_kv_used);
+                }
                 static const bool gpu_causal_mask = []() {
                     const char * v = getenv("LLAMA_GPU_CAUSAL_MASK");
-                    return v == nullptr || atoi(v) != 0;
+                    if (v != nullptr) {
+                        return atoi(v) != 0;
+                    }
+                    const char * ahead = getenv("LLAMA_SPEC_AHEAD");
+                    return ahead == nullptr || atoi(ahead) == 0;
                 }();
                 if (gpu_causal_mask && causal_mask_hint_fn != nullptr &&
                         dst->data != nullptr && dst->ne[1] == n_tps && dst->ne[3] == 1 &&
@@ -2451,12 +2458,16 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
                     return;
                 }
             } else {
-                llama_set_kv_valid_hint(0);
+                if (kv_hint_owner) {
+                    llama_set_kv_valid_hint(0);
+                }
                 clear_causal_mask_hint();
             }
         } else if (is_non_swa) {
             // Do not clobber a non-SWA indexer/base hint when updating a companion SWA cache.
-            llama_set_kv_valid_hint(0);
+            if (kv_hint_owner) {
+                llama_set_kv_valid_hint(0);
+            }
             clear_causal_mask_hint();
         } else {
             clear_causal_mask_hint();

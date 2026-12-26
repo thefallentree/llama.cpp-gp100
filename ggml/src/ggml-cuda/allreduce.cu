@@ -1292,6 +1292,12 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+static bool ggml_cuda_ar_force_f32_wire(const ggml_tensor * t) {
+    return t != nullptr &&
+           ((t->op == GGML_OP_MUL_MAT && ggml_prec_get_acc(t) == GGML_PREC_F32) ||
+            strncmp(t->name, "dflash2_gather_pairs", 20) == 0);
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -1313,7 +1319,9 @@ bool ggml_cuda_ar_allreduce(
     // BF16 (when fast BF16 hardware is available) or F16 (on Pascal sm_60),
     // halving on-wire bytes.  The pre-conversion zeroes inactive shards so the
     // inner paths see them as already-prepared compute tensors.
+    const bool force_f32 = ggml_cuda_ar_force_f32_wire(tensors[0]);
     const bool use_16bit =
+        !force_f32 &&
         input_type == GGML_TYPE_F32 &&
         p->bf16_threshold > 0 &&
         input_nbytes >= p->bf16_threshold;
@@ -1644,10 +1652,11 @@ bool ggml_cuda_ar_window_allreduce(
     GGML_ASSERT(input_nbytes <= p->buf_bytes);
 
     // the wire type of ggml_cuda_ar_allreduce
-    const bool use_bf16 = input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
+    const bool force_f32 = ggml_cuda_ar_force_f32_wire(tensors[0]);
+    const bool use_bf16 = !force_f32 && input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
     // F32 in units of four: the flag-in-data exchange, no fences (GGML_CUDA_AR_FID=0 for the token ring)
     static const bool fid_on = getenv("GGML_CUDA_AR_FID") == nullptr || atoi(getenv("GGML_CUDA_AR_FID")) != 0;
-    const bool use_fid = fid_on && input_type == GGML_TYPE_F32 && ne % 4 == 0 && n == 2;
+    const bool use_fid = !force_f32 && fid_on && input_type == GGML_TYPE_F32 && ne % 4 == 0 && n == 2;
 
     ggml_cuda_ar_window_io io[GGML_CUDA_MAX_DEVICES];
     ggml_cuda_ar_window_next(p, io);
@@ -1842,7 +1851,8 @@ bool ggml_cuda_ar_allreduce_capture(
 
     const size_t input_nbytes    = ggml_nbytes(tensors[0]);
     const size_t input_type_size = ggml_type_size(input_type);
-    const bool   use_16bit       = input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
+    const bool   force_f32       = ggml_cuda_ar_force_f32_wire(tensors[0]);
+    const bool   use_16bit       = !force_f32 && input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
     const bool   use_f16         = use_16bit && p->use_f16_wire;
     const bool   use_bf16        = use_16bit && !p->use_f16_wire;
 

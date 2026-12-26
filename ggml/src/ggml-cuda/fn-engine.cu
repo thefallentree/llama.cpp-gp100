@@ -985,7 +985,8 @@ static float * fn_act_xs(const fn_act_slot & s) {
 
 static fn_act_slot * fn_act_find(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int n, const int nt) {
     for (auto & s : ctx.fn_act) {
-        if (s.mem != nullptr && s.key == key && s.n == n && s.nt == nt) {
+        if (s.mem != nullptr && s.key == key && s.n == n && s.nt == nt &&
+            (key == nullptr || s.data == nullptr || s.data == key->data)) {
             s.last_use = ++ctx.fn_act_clock;
             return &s;
         }
@@ -995,7 +996,8 @@ static fn_act_slot * fn_act_find(ggml_backend_cuda_context & ctx, const ggml_ten
 
 // the least recently used slot, for the producer of key's vector to fill; full: the activations will be there
 // when the producer has run, otherwise only the scales (the activations follow, see fn_hc_up)
-static fn_act_slot & fn_act_put(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int n, const int nt, const bool full) {
+static fn_act_slot & fn_act_put(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int n, const int nt, const bool full,
+                                const void * data = nullptr, const int64_t stride_t = 0) {
     fn_act_slot * s = &ctx.fn_act[0];
     for (auto & c : ctx.fn_act) {
         if (c.key == key) {
@@ -1013,11 +1015,19 @@ static fn_act_slot & fn_act_put(ggml_backend_cuda_context & ctx, const ggml_tens
         CUDA_CHECK(cudaMalloc((void **) &s->mem, need));
         s->cap = need;
     }
-    s->key      = key;
-    s->n        = n;
-    s->nt       = nt;
-    s->full     = full;
-    s->last_use = ++ctx.fn_act_clock;
+    const void *  slot_data   = data != nullptr ? data : (key != nullptr ? key->data : nullptr);
+    const int64_t slot_stride = stride_t > 0 ? stride_t
+                              : ((key != nullptr && key->nb[1] >= sizeof(float)) ? (int64_t) (key->nb[1] / sizeof(float)) : (int64_t) n);
+    s->key       = key;
+    s->data      = slot_data;
+    s->src_bytes = (slot_data != nullptr && nt > 0)
+                   ? ((size_t) (nt - 1) * (size_t) slot_stride + (size_t) n) * sizeof(float)
+                   : 0;
+    s->stride_t  = slot_stride;
+    s->n         = n;
+    s->nt        = nt;
+    s->full      = full;
+    s->last_use  = ++ctx.fn_act_clock;
     return *s;
 }
 
@@ -1028,7 +1038,7 @@ static const fn_act_slot & fn_act_get(ggml_backend_cuda_context & ctx, const ggm
     if (f != nullptr && f->full) {
         return *f;
     }
-    fn_act_slot & s = fn_act_put(ctx, src1, n, nt, true);
+    fn_act_slot & s = fn_act_put(ctx, src1, n, nt, true, x, stride_t);
     if (fn_debug()) {
         static std::atomic<int> n_msg { 0 };
         if (n_msg.fetch_add(1) < 2000) {
@@ -2139,6 +2149,85 @@ void ggml_cuda_fn_mul_mat_run(ggml_backend_cuda_context & ctx, ggml_tensor * con
     fn_dense(nt, pt, n_seg, ggml_cuda_info().devices[ctx.device].nsm, ctx.stream());
 }
 
+static const ggml_tensor * fn_reorder_view_root(const ggml_tensor * t) {
+    int depth = 0;
+    while (t != nullptr && t->view_src != nullptr && ++depth <= 32) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static size_t fn_reorder_tensor_span(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return 0;
+    }
+    size_t span = ggml_row_size(t->type, t->ne[0]);
+    for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            span += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return std::max(span, ggml_nbytes(t));
+}
+
+static bool fn_reorder_aliases(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    if (a == b || fn_reorder_view_root(a) == fn_reorder_view_root(b)) {
+        return true;
+    }
+    if (a->data != nullptr && b->data != nullptr) {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
+        const uintptr_t a1 = a0 + fn_reorder_tensor_span(a);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
+        const uintptr_t b1 = b0 + fn_reorder_tensor_span(b);
+        if (a0 < b1 && b0 < a1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fn_reorder_is_noop(const ggml_tensor * t) {
+    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+           t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_NONE;
+}
+
+static bool fn_reorder_can_hoist(const ggml_cgraph * cgraph, const int insert_pos, const int j) {
+    const ggml_tensor * cand = cgraph->nodes[j];
+    const ggml_tensor * w    = cand->src[0];
+    const ggml_tensor * x    = cand->src[1];
+    for (int k = insert_pos; k < j; ++k) {
+        const ggml_tensor * m = cgraph->nodes[k];
+        if (m == nullptr) {
+            continue;
+        }
+        if (!fn_reorder_is_noop(m)) {
+            if (fn_reorder_aliases(m, x) || fn_reorder_aliases(m, w) || fn_reorder_aliases(m, cand)) {
+                return false;
+            }
+            if (m->op == GGML_OP_CPY && m->src[1] != nullptr &&
+                (fn_reorder_aliases(m->src[1], x) || fn_reorder_aliases(m->src[1], w) || fn_reorder_aliases(m->src[1], cand))) {
+                return false;
+            }
+            if (m->op == GGML_OP_SET_ROWS && m->src[2] != nullptr &&
+                (fn_reorder_aliases(m->src[2], x) || fn_reorder_aliases(m->src[2], w) || fn_reorder_aliases(m->src[2], cand))) {
+                return false;
+            }
+        }
+        if (cand->data != nullptr) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (m->src[s] != nullptr && fn_reorder_aliases(m->src[s], cand)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // graph_optimize: the MUL_MAT nodes that read the same vector become neighbours (a later one moves up behind the
 // first: all it needs is that vector), so that ggml_cuda_fn_mul_mat_run_match finds them.
 void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
@@ -2149,9 +2238,10 @@ void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
     auto candidate = [](const ggml_tensor * node) {
         const ggml_tensor * w = node->src[0];
         const ggml_tensor * x = node->src[1];
+        fn_dense_geom gm;
         return node->op == GGML_OP_MUL_MAT && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) && w->ne[2] == 1 && w->ne[3] == 1 &&
                x->type == GGML_TYPE_F32 && x->ne[1] <= FN_MAX_T && x->ne[2] == 1 && x->ne[3] == 1 &&
-               fn_dense_geometry(w->ne[0]) && w->ne[0]/16 != 640 && w->ne[0]/16 != 512;
+               fn_dense_geometry(w->ne[0], &gm) && gm.s == 1;
     };
     // A router takes the shared expert's gate and up into its launch. Not in a prompt graph, where only the last
     // layer is decode-sized: its order would differ from the graph the allocation was reserved with.
@@ -2167,12 +2257,17 @@ void ggml_cuda_fn_reorder(ggml_cgraph * cgraph) {
         const ggml_tensor * first = cgraph->nodes[i];
         int n = 1;
         while (i + n < cgraph->n_nodes && n < FN_MAX_SEG && candidate(cgraph->nodes[i + n]) &&
-               cgraph->nodes[i + n]->src[1] == first->src[1] && cgraph->nodes[i + n]->src[0]->ne[0] == first->src[0]->ne[0]) {
+               cgraph->nodes[i + n]->src[1] == first->src[1] && cgraph->nodes[i + n]->src[0]->ne[0] == first->src[0]->ne[0] &&
+               cgraph->nodes[i + n]->flags == first->flags) {
             ++n;
         }
         for (int j = i + n; j < cgraph->n_nodes && j <= i + max_dist && n < FN_MAX_SEG; ++j) {
             ggml_tensor * node = cgraph->nodes[j];
-            if (!candidate(node) || node->src[1] != first->src[1] || node->src[0]->ne[0] != first->src[0]->ne[0]) {
+            if (!candidate(node) || node->src[1] != first->src[1] || node->src[0]->ne[0] != first->src[0]->ne[0] ||
+                node->flags != first->flags) {
+                continue;
+            }
+            if (!fn_reorder_can_hoist(cgraph, i + n, j)) {
                 continue;
             }
             for (int q = j; q > i + n; --q) {

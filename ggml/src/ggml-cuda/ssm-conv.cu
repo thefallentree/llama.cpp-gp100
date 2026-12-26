@@ -567,7 +567,9 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
     const int64_t n_s = silu_dst->ne[2];
 
     if constexpr (std::is_same_v<T, float>) {
-    if (ssm_conv_scalar_enabled() && nc == 4 && n_t >= 1 && n_t <= 32 && (nr % 32) == 0) {
+    if (ssm_conv_scalar_enabled() && !ggml_cuda_ssm_conv_hist_fast_enabled() &&
+        args.x != nullptr && args.x_seg[0] == nullptr && args.n_rep == 0 &&
+        nc == 4 && n_t >= 1 && n_t <= 32 && (nr % 32) == 0) {
         GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
         GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
         GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
@@ -608,7 +610,6 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
     const int threads = 128;
 
     GGML_ASSERT(nc == 4 && nr % threads == 0);
-    GGML_ASSERT(nc == 4 && nr % 128 == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(n_t <= conv_state_seg || args.n_dst <= n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));

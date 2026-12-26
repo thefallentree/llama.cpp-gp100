@@ -7671,6 +7671,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             for (int j = i + 1; j < win; ++j) {
                 ggml_tensor * n = cgraph->nodes[j];
                 if (n->op == GGML_OP_GATED_DELTA_NET && n->src[5] != nullptr &&
+                    n->src[0] != nullptr && n->src[2] != nullptr && n->src[0]->ne[0] == n->src[2]->ne[0] &&
                     ggml_cuda_view_root_contig(n->src[5]) == node &&
                     ggml_nelements(n->src[5]) == ggml_nelements(node) &&
                     (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !ggml_cuda_is_view_or_noop(n)) {
@@ -7788,7 +7789,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ++j;
             }
             ggml_tensor * gdn = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
-            if (gdn != nullptr && gdn->op == GGML_OP_GATED_DELTA_NET && gdn->src[4] == node) {
+            if (gdn != nullptr && gdn->op == GGML_OP_GATED_DELTA_NET && gdn->src[4] == node &&
+                gdn->src[0] != nullptr && gdn->src[2] != nullptr && gdn->src[0]->ne[0] == gdn->src[2]->ne[0]) {
                 ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
                 const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, j, fused_state_cpy);
                 ggml_cuda_gated_delta_net_fused_gather gather;

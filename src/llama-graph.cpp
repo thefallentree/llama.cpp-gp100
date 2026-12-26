@@ -1938,12 +1938,11 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // Fast path for single-sampler contexts (e.g. MTP draft): zero heap allocation.
     if (samplers.size() == 1) {
         const auto & [target_seq, sampler] = *samplers.begin();
-        if (!sampler->iface->backend_set_input) {
-            return;
-        }
         for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
             if (ubatch->output[i] && ubatch->seq_id[i][0] == target_seq) {
-                sampler->iface->backend_set_input(sampler);
+                if (sampler->iface->backend_set_input) {
+                    sampler->iface->backend_set_input(sampler);
+                }
                 return;
             }
         }
@@ -3110,7 +3109,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        if (hparams.expert_weights_norm_eps > 0.0f) {
+        if (arch == LLM_ARCH_DEEPSEEK41) {
+            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+        } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
             // Avoid division by zero, clamp to smallest number representable by F16

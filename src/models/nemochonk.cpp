@@ -1163,6 +1163,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
         } else {
             input->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
             ggml_set_input(input->embd);
+            input->embd_in = true;
         }
         input->h = build_inp_embd_state(input.get(), n_embd);
         e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;

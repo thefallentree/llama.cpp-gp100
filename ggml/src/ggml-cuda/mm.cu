@@ -1915,11 +1915,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // sm_60 has no DP4A, so MMQ is ~6x slower per decode than the mat-vec kernels; keep batches of up to
     // 4*MMVQ_MAX_BATCH_SIZE columns on the mat-vec paths as passes of MMVQ_MAX_BATCH_SIZE columns
-    if (ne11 > MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_f16_sm60_supported(src0, src1, nullptr, dst)) {
+    if (!src0_planar && ne11 > MMVQ_MAX_BATCH_SIZE && ggml_cuda_mmvq_f16_sm60_supported(src0, src1, nullptr, dst)) {
         ggml_cuda_mmvq_f16_sm60(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 4*MMVQ_MAX_BATCH_SIZE &&
+    if (!src0_planar && ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 4*MMVQ_MAX_BATCH_SIZE &&
         GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A &&
         ggml_cuda_should_use_mmvq(src0->type, cc, MMVQ_MAX_BATCH_SIZE) &&
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1) {
@@ -1954,7 +1954,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // GGML_CUDA_SM60_DENSE_MMQ=<rows>: optional A/B switch for sm_60 dense Q8_0/Q4_0 MMQ
     {
         static const int64_t mmq_rows = getenv("GGML_CUDA_SM60_DENSE_MMQ") != nullptr ? atoll(getenv("GGML_CUDA_SM60_DENSE_MMQ")) : 0;
-        if (mmq_rows > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && ne11 > 4*MMVQ_MAX_BATCH_SIZE &&
+        if (!src0_planar && mmq_rows > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_DP4A && ne11 > 4*MMVQ_MAX_BATCH_SIZE &&
                 ne01 <= mmq_rows && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
                 (src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0) && ggml_is_contiguous(src0) &&
                 ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 1)) {
@@ -4422,6 +4422,7 @@ static bool ggml_cuda_q8_f16_ranges_overlap(
 
 static bool ggml_cuda_q8_f16_weight_ok(const ggml_tensor * w, const int64_t K) {
     return w != nullptr &&
+           !ggml_cuda_any_fn_planar(w) &&
            w->type == GGML_TYPE_Q8_0 &&
            w->buffer != nullptr &&
            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&

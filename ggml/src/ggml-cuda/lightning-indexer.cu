@@ -2514,7 +2514,17 @@ static void ggml_cuda_lightning_indexer_launch(
             default: GGML_ABORT("fatal error");
         }
 #undef LIGHTNING_INDEXER_LANES_CASE
-    } else if (n_embd == 128 && n_head == 4 && lightning_indexer_gemm_applies(q, k, n_batch, n_kv)) {
+    } else if (n_embd == 128 && n_head == 4 && lightning_indexer_gemm_applies(q, k, n_batch, n_kv) &&
+            !([&]() {
+                static const bool li_sm60_cublas_pref =
+                    (getenv("GGML_CUDA_INDEXER_SM60") == nullptr || atoi(getenv("GGML_CUDA_INDEXER_SM60")) != 0) &&
+                    (getenv("GGML_CUDA_INDEXER_SM60_CUBLAS") == nullptr || atoi(getenv("GGML_CUDA_INDEXER_SM60_CUBLAS")) != 0);
+                return li_sm60_cublas_pref &&
+                    GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610 &&
+                    n_batch >= 32 && n_stream == 1 && k->type == GGML_TYPE_F16 && k->ne[1] == 1 &&
+                    q->ne[3] == 1 && k->ne[3] == 1 && w->ne[3] == 1 && m->ne[3] == 1 && dst->ne[3] == 1 &&
+                    m_d != nullptr && r_d == nullptr;
+            }())) {
         // a prompt batch over a long context: cuBLAS GEMM per head + fused epilogue
         ggml_cuda_lightning_indexer_gemm(ctx, q_d, k_d, w_d, m_d, r_d, dst_d, k->type, n_stream, n_batch, n_kv,
             nb1, nb3, nbq1, nbq2, nbq3, nbk3, nbw1, nbw3, nbm1, nbm3, nem3);
@@ -2549,7 +2559,7 @@ static void ggml_cuda_lightning_indexer_launch(
             return atoi(v) == 8 ? 8 : 16;
         }();
 
-        if (sm60_enabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610) {
+        if (sm60_enabled && m_d != nullptr && r_d == nullptr && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610) {
             if (sm60_cublas_enabled && n_batch >= 32 && n_stream == 1 &&
                     k->type == GGML_TYPE_F16 && k->ne[1] == 1 &&
                     q->ne[3] == 1 && k->ne[3] == 1 && w->ne[3] == 1 && m->ne[3] == 1 && dst->ne[3] == 1) {
@@ -2608,7 +2618,7 @@ static void ggml_cuda_lightning_indexer_launch(
             const char * v = getenv("GGML_CUDA_INDEXER_SM60_KV_CLAMP");
             return v == nullptr || atoi(v) != 0;
         }();
-        if (sm60_enabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610) {
+        if (sm60_enabled && m_d != nullptr && r_d == nullptr && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_PASCAL && cc < GGML_CUDA_CC_VOLTA && cc != 610) {
             if (sm60_dec_q8_enabled && k->type == GGML_TYPE_Q8_0 && n_batch >= 1 && n_batch <= 6 &&
                     nbk2 == 4 * sizeof(block_q8_0) && ((uintptr_t) k_d & 15) == 0 && (nbk3 & 15) == 0 &&
                     (nbq1 & 15) == 0 && (nbq2 & 15) == 0 && ((uintptr_t) q_d & 15) == 0 &&
@@ -2724,7 +2734,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
 
     // input tensor rows must be contiguous
     GGML_ASSERT(q->nb[0] == ggml_type_size(q->type));
@@ -2756,7 +2766,7 @@ bool ggml_cuda_op_lightning_indexer_slice(ggml_backend_cuda_context & ctx, ggml_
             q->ne[3] != 1 || k->ne[3] != 1 || w->ne[3] != 1 || m->ne[3] != 1) {
         return false;
     }
-    if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16) {
+    if (dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || (m->type != GGML_TYPE_F16 && m->type != GGML_TYPE_I32)) {
         return false;
     }
     if (row_start < 0 || row_count <= 0 ||

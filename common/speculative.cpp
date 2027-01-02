@@ -2060,11 +2060,16 @@ public:
                 // TP=6 in-graph argmax + confidence packed in h_nextn: [tok_id, conf, 0...]
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark gpu_argmax_tp missing from h_nextn");
+                float prod = 1.0f;
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const llama_token id   = (llama_token) row[0];
                     const float       conf = row[1];
                     if (params.p_min > 0.0f && conf < params.p_min) {
+                        break;
+                    }
+                    prod *= conf;
+                    if (params.p_cum > 0.0f && prod < params.p_cum) {
                         break;
                     }
                     result.push_back(id);
@@ -7134,6 +7139,20 @@ struct common_speculative {
     std::vector<double> synth_probs;
 
     std::unique_ptr<common_speculative_catchup> catchup;
+
+    // Opt-in per-sequence windowed adaptive speculative gate (auto-reprobe after skip window).
+    // Disabled by default when LLAMA_SPEC_ADAPTIVE_WINDOW is unset or 0.
+    struct adaptive_gate_seq {
+        uint32_t win_steps     = 0;
+        uint32_t win_proposed  = 0;
+        uint32_t win_accepted  = 0;
+        uint32_t skip_rem      = 0;
+        uint32_t last_proposed = 0;
+    };
+    uint32_t adaptive_window  = 0;
+    float    adaptive_min_acc = 0.15f;
+    uint32_t adaptive_reprobe = 16;
+    std::vector<adaptive_gate_seq> adaptive_gates;
 };
 
 static void common_speculative_catchup_run(common_speculative * spec, common_speculative_catchup::job & j) {
@@ -8049,6 +8068,25 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .synth_probs = */ {},
         /* .catchup     = */ nullptr,
     });
+    {
+        const char * env_win = getenv("LLAMA_SPEC_ADAPTIVE_WINDOW");
+        const char * env_min = getenv("LLAMA_SPEC_ADAPTIVE_MIN_ACC");
+        const char * env_rep = getenv("LLAMA_SPEC_ADAPTIVE_REPROBE");
+        if (env_win != nullptr) {
+            result->adaptive_window = (uint32_t) std::max(0, atoi(env_win));
+        }
+        if (env_min != nullptr) {
+            result->adaptive_min_acc = std::clamp((float) atof(env_min), 0.0f, 1.0f);
+        }
+        if (env_rep != nullptr) {
+            result->adaptive_reprobe = (uint32_t) std::max(1, atoi(env_rep));
+        }
+        result->adaptive_gates.resize(n_seq);
+        if (result->adaptive_window > 0) {
+            LOG_INF("%s: adaptive speculative gate enabled: window=%u min_acc=%.3f reprobe=%u\n",
+                    __func__, result->adaptive_window, (double) result->adaptive_min_acc, result->adaptive_reprobe);
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -8105,6 +8143,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 
     common_speculative_catchup_join(spec);
+
+    if (seq_id >= 0 && (size_t) seq_id < spec->adaptive_gates.size()) {
+        spec->adaptive_gates[seq_id] = {};
+    }
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
@@ -8200,8 +8242,19 @@ void common_speculative_draft(common_speculative * spec) {
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
+
+            if (dp.drafting && spec->adaptive_window > 0 && (size_t) seq_id < spec->adaptive_gates.size()) {
+                auto & gate = spec->adaptive_gates[seq_id];
+                if (gate.skip_rem > 0) {
+                    gate.skip_rem--;
+                    gate.last_proposed = 0;
+                    dp.drafting = false;
+                    continue;
+                }
+            }
 
             if (dp.drafting) {
                 n_drafting++;
@@ -8257,6 +8310,9 @@ void common_speculative_draft(common_speculative * spec) {
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
+                    if (spec->adaptive_window > 0 && (size_t) seq_id < spec->adaptive_gates.size()) {
+                        spec->adaptive_gates[seq_id].last_proposed = (uint32_t) result.size();
+                    }
                 }
             }
 
@@ -8282,6 +8338,27 @@ void common_speculative_draft(common_speculative * spec) {
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_catchup_join(spec);
+
+    if (spec != nullptr && spec->adaptive_window > 0 && seq_id >= 0 && (size_t) seq_id < spec->adaptive_gates.size()) {
+        auto & gate = spec->adaptive_gates[seq_id];
+        if (gate.last_proposed > 0) {
+            gate.win_steps++;
+            gate.win_proposed += gate.last_proposed;
+            gate.win_accepted += std::min<uint32_t>(n_accepted, gate.last_proposed);
+            gate.last_proposed = 0;
+            if (gate.win_steps >= spec->adaptive_window) {
+                const float rate = gate.win_proposed > 0
+                    ? (float) gate.win_accepted / (float) gate.win_proposed
+                    : 1.0f;
+                if (rate < spec->adaptive_min_acc) {
+                    gate.skip_rem = spec->adaptive_reprobe;
+                }
+                gate.win_steps    = 0;
+                gate.win_proposed = 0;
+                gate.win_accepted = 0;
+            }
+        }
+    }
 
     common_speculative_impl * impl = spec->impl_last[seq_id];
 

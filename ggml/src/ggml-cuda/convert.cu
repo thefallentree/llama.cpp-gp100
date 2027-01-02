@@ -7,6 +7,8 @@
 #include "dequantize.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <type_traits>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
@@ -338,21 +340,191 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q4_1<<<nb, 32, 0, stream>>>(vx, y, nb32);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __device__ __forceinline__ void get_scale_min_k4_u32(
+        int j, uint32_t s0, uint32_t s1, uint32_t s2, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        const int sh = j << 3;
+        d = (uint8_t) ((s0 >> sh) & 63u);
+        m = (uint8_t) ((s1 >> sh) & 63u);
+    } else {
+        const int      sh   = (j - 4) << 3;
+        const uint32_t b_hi = (s2 >> sh) & 0xFFu;
+        const uint32_t b_d  = (s0 >> sh) & 0xFFu;
+        const uint32_t b_m  = (s1 >> sh) & 0xFFu;
+        d = (uint8_t) ((b_hi & 0x0Fu) | ((b_d >> 6) << 4));
+        m = (uint8_t) ((b_hi >> 4)    | ((b_m >> 6) << 4));
+    }
+}
+
+// 4 warps/block, 1 warp/super-block (256 elems), coalesced 512 B uint4 warp stores.
+static __global__ void __launch_bounds__(128, 4)
+dequantize_block_q4_K_f16_vec(const void * __restrict__ vx, half * __restrict__ dst, const int64_t total_blocks) {
+    const int64_t block_index = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (block_index >= total_blocks) {
+        return;
+    }
+    const int lane  = (int) (threadIdx.x & 31u);
+    const int sb    = lane >> 2;
+    const int g     = sb >> 1;
+    const int is_hi = sb & 1;
+    const int j8    = (lane & 3) << 3;
+    const uint8_t * blk = (const uint8_t *) vx + (size_t) block_index * sizeof(block_q4_K);
+    const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+    __half2_raw dm_raw;
+    dm_raw.x = (unsigned short) (hdr.x & 0xFFFFu);
+    dm_raw.y = (unsigned short) (hdr.x >> 16);
+    const float2 dm = __half22float2(*reinterpret_cast<const __half2 *>(&dm_raw));
+    uint8_t sc = 0, mn = 0;
+    get_scale_min_k4_u32(sb, hdr.y, hdr.z, hdr.w, sc, mn);
+    const float d     = dm.x * (float) sc;
+    const float neg_m = -dm.y * (float) mn;
+    const uint2 q8 = __ldg(reinterpret_cast<const uint2 *>(blk + 16 + g * 32 + j8));
+    const uint32_t sh = is_hi ? 4u : 0u;
+    const uint32_t w0 = (q8.x >> sh) & 0x0F0F0F0Fu;
+    const uint32_t w1 = (q8.y >> sh) & 0x0F0F0F0Fu;
+    const __half2 h0 = __floats2half2_rn(fmaf(d, (float) (w0 & 0xFFu), neg_m),         fmaf(d, (float) ((w0 >> 8) & 0xFFu), neg_m));
+    const __half2 h1 = __floats2half2_rn(fmaf(d, (float) ((w0 >> 16) & 0xFFu), neg_m), fmaf(d, (float) (w0 >> 24), neg_m));
+    const __half2 h2 = __floats2half2_rn(fmaf(d, (float) (w1 & 0xFFu), neg_m),         fmaf(d, (float) ((w1 >> 8) & 0xFFu), neg_m));
+    const __half2 h3 = __floats2half2_rn(fmaf(d, (float) ((w1 >> 16) & 0xFFu), neg_m), fmaf(d, (float) (w1 >> 24), neg_m));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t *>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t *>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t *>(&h3);
+    reinterpret_cast<uint4 *>(dst + (size_t) block_index * QK_K)[lane] = out_v;
+}
+
+static __global__ void __launch_bounds__(128, 4)
+dequantize_block_q5_K_f16_vec(const void * __restrict__ vx, half * __restrict__ dst, const int64_t total_blocks) {
+    const int64_t block_index = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (block_index >= total_blocks) {
+        return;
+    }
+    const int lane  = (int) (threadIdx.x & 31u);
+    const int sb    = lane >> 2;
+    const int g     = sb >> 1;
+    const int is_hi = sb & 1;
+    const int j8    = (lane & 3) << 3;
+    const uint8_t * blk = (const uint8_t *) vx + (size_t) block_index * sizeof(block_q5_K);
+    const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+    __half2_raw dm_raw;
+    dm_raw.x = (unsigned short) (hdr.x & 0xFFFFu);
+    dm_raw.y = (unsigned short) (hdr.x >> 16);
+    const float2 dm = __half22float2(*reinterpret_cast<const __half2 *>(&dm_raw));
+    uint8_t sc = 0, mn = 0;
+    get_scale_min_k4_u32(sb, hdr.y, hdr.z, hdr.w, sc, mn);
+    const float d     = dm.x * (float) sc;
+    const float neg_m = -dm.y * (float) mn;
+    const uint2 q8 = __ldg(reinterpret_cast<const uint2 *>(blk + 48 + g * 32 + j8));
+    const uint2 h8 = __ldg(reinterpret_cast<const uint2 *>(blk + 16 + j8));
+    const uint32_t sh = is_hi ? 4u : 0u;
+    const uint32_t w0 = ((q8.x >> sh) & 0x0F0F0F0Fu) | (((h8.x >> sb) & 0x01010101u) << 4);
+    const uint32_t w1 = ((q8.y >> sh) & 0x0F0F0F0Fu) | (((h8.y >> sb) & 0x01010101u) << 4);
+    const __half2 h0 = __floats2half2_rn(fmaf(d, (float) (w0 & 0xFFu), neg_m),         fmaf(d, (float) ((w0 >> 8) & 0xFFu), neg_m));
+    const __half2 h1 = __floats2half2_rn(fmaf(d, (float) ((w0 >> 16) & 0xFFu), neg_m), fmaf(d, (float) (w0 >> 24), neg_m));
+    const __half2 h2 = __floats2half2_rn(fmaf(d, (float) (w1 & 0xFFu), neg_m),         fmaf(d, (float) ((w1 >> 8) & 0xFFu), neg_m));
+    const __half2 h3 = __floats2half2_rn(fmaf(d, (float) ((w1 >> 16) & 0xFFu), neg_m), fmaf(d, (float) (w1 >> 24), neg_m));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t *>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t *>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t *>(&h3);
+    reinterpret_cast<uint4 *>(dst + (size_t) block_index * QK_K)[lane] = out_v;
+}
+
+static __global__ void __launch_bounds__(128, 4)
+dequantize_block_q6_K_f16_vec(const void * __restrict__ vx, half * __restrict__ dst, const int64_t total_blocks) {
+    const int64_t block_index = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (block_index >= total_blocks) {
+        return;
+    }
+    const int lane   = (int) (threadIdx.x & 31u);
+    const int h      = lane >> 4;
+    const int chunk  = (lane >> 2) & 3;
+    const int j8     = (lane & 3) << 3;
+    const int is_off = j8 >> 4;
+    const uint8_t * blk    = (const uint8_t *) vx + (size_t) block_index * sizeof(block_q6_K);
+    const uint8_t * qlp    = blk + h * 64 + (chunk & 1) * 32 + j8;
+    const uint8_t * qhp    = blk + 128 + h * 32 + j8;
+    const int8_t  * scales = reinterpret_cast<const int8_t *>(blk + 192);
+    __half_raw d_raw;
+    d_raw.x = __ldg(reinterpret_cast<const uint16_t *>(blk + 208));
+    const float d  = __half2float(*reinterpret_cast<const half *>(&d_raw));
+    const float ds = d * (float) __ldg(scales + h * 8 + chunk * 2 + is_off);
+    const uint32_t ql_lo = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qlp + 0)) |
+                           ((uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qlp + 2)) << 16);
+    const uint32_t ql_hi = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qlp + 4)) |
+                           ((uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qlp + 6)) << 16);
+    const uint32_t qh_lo = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qhp + 0)) |
+                           ((uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qhp + 2)) << 16);
+    const uint32_t qh_hi = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qhp + 4)) |
+                           ((uint32_t) __ldg(reinterpret_cast<const uint16_t *>(qhp + 6)) << 16);
+    const uint32_t ql_sh = (uint32_t) ((chunk >> 1) << 2);
+    const uint32_t qh_sh = (uint32_t) (chunk << 1);
+    const uint32_t u_lo = ((ql_lo >> ql_sh) & 0x0F0F0F0Fu) | (((qh_lo >> qh_sh) & 0x03030303u) << 4);
+    const uint32_t u_hi = ((ql_hi >> ql_sh) & 0x0F0F0F0Fu) | (((qh_hi >> qh_sh) & 0x03030303u) << 4);
+    const __half2 h0 = __floats2half2_rn(ds * (float) ((int) (u_lo & 0xFFu) - 32),         ds * (float) ((int) ((u_lo >> 8) & 0xFFu) - 32));
+    const __half2 h1 = __floats2half2_rn(ds * (float) ((int) ((u_lo >> 16) & 0xFFu) - 32), ds * (float) ((int) (u_lo >> 24) - 32));
+    const __half2 h2 = __floats2half2_rn(ds * (float) ((int) (u_hi & 0xFFu) - 32),         ds * (float) ((int) ((u_hi >> 8) & 0xFFu) - 32));
+    const __half2 h3 = __floats2half2_rn(ds * (float) ((int) ((u_hi >> 16) & 0xFFu) - 32), ds * (float) ((int) (u_hi >> 24) - 32));
+    uint4 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out_v.y = *reinterpret_cast<const uint32_t *>(&h1);
+    out_v.z = *reinterpret_cast<const uint32_t *>(&h2);
+    out_v.w = *reinterpret_cast<const uint32_t *>(&h3);
+    reinterpret_cast<uint4 *>(dst + (size_t) block_index * QK_K)[lane] = out_v;
+}
+
+static bool ggml_cuda_deq_k_vec_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_DEQ_K_VEC") == nullptr ||
+                                atoi(getenv("GGML_CUDA_DEQ_K_VEC")) != 0;
+    return enabled;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 template<typename dst_t>
 static void dequantize_row_q4_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (nb > 0 && ggml_cuda_deq_k_vec_enabled() &&
+                (((uintptr_t) vx & 15) == 0) && (((uintptr_t) y & 15) == 0)) {
+            dequantize_block_q4_K_f16_vec<<<(nb + 3) / 4, 128, 0, stream>>>(vx, y, nb);
+            return;
+        }
+    }
+#endif
     dequantize_block_q4_K<<<nb, 32, 0, stream>>>(vx, y);
 }
 
 template<typename dst_t>
 static void dequantize_row_q5_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (nb > 0 && ggml_cuda_deq_k_vec_enabled() &&
+                (((uintptr_t) vx & 15) == 0) && (((uintptr_t) y & 15) == 0)) {
+            dequantize_block_q5_K_f16_vec<<<(nb + 3) / 4, 128, 0, stream>>>(vx, y, nb);
+            return;
+        }
+    }
+#endif
     dequantize_block_q5_K<<<nb, 64, 0, stream>>>(vx, y);
 }
 
 template<typename dst_t>
 static void dequantize_row_q6_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (std::is_same_v<dst_t, half>) {
+        if (nb > 0 && ggml_cuda_deq_k_vec_enabled() &&
+                (((uintptr_t) vx & 1) == 0) && (((uintptr_t) y & 15) == 0)) {
+            dequantize_block_q6_K_f16_vec<<<(nb + 3) / 4, 128, 0, stream>>>(vx, y, nb);
+            return;
+        }
+    }
+#endif
     dequantize_block_q6_K<<<nb, 64, 0, stream>>>(vx, y);
 }
 
